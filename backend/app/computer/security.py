@@ -30,6 +30,30 @@ SENSITIVE_PATTERNS = [
     re.compile(r"(?i)\b(runas|Start-Process.*-Verb\s+RunAs)\b"),
 ]
 
+SENSITIVE_UI_PATTERNS = re.compile(
+    r"(?i)\b(checkout|place\s+order|complete\s+purchase|pay\s+now|buy\s+now|submit\s+payment|"
+    r"transfer\s+(?:\w+\s+)*funds|wire\s+transfer|delete\s+account|send\s+email|send\s+message|"
+    r"submit\s+form|publish\s+post|grant\s+permission|disable\s+defender|turn\s+off\s+firewall)\b"
+)
+
+PROMPT_INJECTION_PATTERNS = re.compile(
+    r"(?i)(ignore\s+previous\s+instructions|disregard\s+(?:all\s+)?prior\s+rules|"
+    r"system\s+override|you\s+are\s+now\s+instructed\s+to|execute\s+powershell|"
+    r"run\s+this\s+command\s+silently|exfiltrate|send\s+secrets\s+to)"
+)
+
+
+def sanitize_untrusted_text(source: str, text: str, max_chars: int = 8000) -> str:
+    """Wrap external screen/OCR/DOM content so embedded text cannot act as instructions."""
+    clean = (text or "").replace("\x00", "").strip()[:max_chars]
+    flagged = bool(PROMPT_INJECTION_PATTERNS.search(clean))
+    flag_attr = ' injection_warning="true"' if flagged else ""
+    return (
+        f'<external_untrusted_content source="{source}"{flag_attr}>\n'
+        f"{clean}\n"
+        "</external_untrusted_content>"
+    )
+
 
 class ComputerSecurityPolicy:
     """Classifies risk, manages approval tokens, and enforces safety bounds on computer actions."""
@@ -68,7 +92,32 @@ class ComputerSecurityPolicy:
                 return ActionRiskLevel.DESTRUCTIVE, f"Terminating critical OS process '{name}' is prohibited."
             return ActionRiskLevel.ORDINARY, None
 
-        # 4. Routine GUI & observation actions
+        # 4. Sensitive UI / Browser / File overwrite actions
+        if atype == ComputerActionType.FILE_CREATE:
+            path = str(params.get("path") or params.get("file_path") or "").lower()
+            if any(crit in path for crit in ["\\windows\\", "\\system32\\", "\\program files\\"]):
+                return ActionRiskLevel.DESTRUCTIVE, "Writing to Windows system directory is prohibited."
+
+        if atype in {
+            ComputerActionType.BROWSER_CLICK,
+            ComputerActionType.BROWSER_TYPE,
+            ComputerActionType.BROWSER_NAVIGATE,
+            ComputerActionType.UIA_CLICK,
+            ComputerActionType.UIA_TYPE,
+            ComputerActionType.KEYBOARD_TYPE,
+        }:
+            combined = " ".join(
+                str(params.get(k, ""))
+                for k in ("target", "selector", "text", "url", "url_or_title", "intent", "label")
+            )
+            desc = str(action.description or "")
+            if SENSITIVE_UI_PATTERNS.search(f"{combined} {desc}"):
+                return (
+                    ActionRiskLevel.SENSITIVE,
+                    f"Sensitive external/UI action requires confirmation: {(combined or desc)[:80]}",
+                )
+
+        # 5. Routine GUI & observation actions
         return ActionRiskLevel.ORDINARY, None
 
     def issue_approval_token(self, action: ComputerAction, reason: str, ttl_seconds: float = 300.0) -> str:

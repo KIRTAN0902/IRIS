@@ -46,7 +46,23 @@ class ComputerActionType(str, Enum):
     WINDOW_FOCUS = "computer.window.focus"
     WINDOW_MINIMIZE = "computer.window.minimize"
     WINDOW_MAXIMIZE = "computer.window.maximize"
+    WINDOW_RESTORE = "computer.window.restore"
     WINDOW_CLOSE = "computer.window.close"
+    WINDOW_ACTIVE = "computer.window.active"
+
+    # UI Automation (Semantic Elements)
+    UIA_INSPECT = "computer.uia.inspect"
+    UIA_CLICK = "computer.uia.click"
+    UIA_TYPE = "computer.uia.type"
+
+    # Browser Automation (Mode A isolated / Mode B interactive)
+    BROWSER_NAVIGATE = "computer.browser.navigate"
+    BROWSER_SEARCH = "computer.browser.search"
+    BROWSER_CLICK = "computer.browser.click"
+    BROWSER_TYPE = "computer.browser.type"
+    BROWSER_EXTRACT = "computer.browser.extract"
+    BROWSER_TABS = "computer.browser.tabs"
+    BROWSER_SWITCH_TAB = "computer.browser.switch_tab"
 
     # Filesystem
     FILE_LIST = "computer.files.list"
@@ -118,6 +134,7 @@ class ComputerTaskRequest(BaseModel):
     auto_activate: bool = Field(default=True, description="Whether to activate a computer-control session if idle")
     timeout_seconds: float = Field(default=60.0, ge=2.0, le=300.0)
     verify_result: bool = Field(default=True, description="Whether to observe and verify the resulting state")
+    mode: str = Field(default="interactive", description="'background' (Mode A isolated) or 'interactive' (Mode B visible desktop)")
 
     def to_dict(self) -> dict[str, Any]:
         return self.model_dump()

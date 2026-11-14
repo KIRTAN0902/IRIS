@@ -10,7 +10,7 @@ from typing import Any
 import pyautogui
 import pyperclip
 
-from app.computer.native_ops import ensure_interactive_desktop
+from app.computer.native_ops import ensure_dpi_aware, ensure_interactive_desktop, is_desktop_locked
 from app.computer.session import KillSwitchTriggeredError, session_manager
 from app.core.logging import get_logger
 
@@ -18,17 +18,67 @@ logger = get_logger("iris.computer.gui_ops")
 
 # Fail-safe: moving mouse to corner won't crash the daemon
 pyautogui.FAILSAFE = False
-pyautogui.PAUSE = 0.05
+pyautogui.PAUSE = 0.03
 
 user32 = ctypes.windll.user32
+
+# Pointer-width ULONG_PTR for exact 64-bit / 32-bit SendInput ABI compatibility
+ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
 
 # Input injection constants
 INPUT_MOUSE = 0
 INPUT_KEYBOARD = 1
+INPUT_HARDWARE = 2
 KEYEVENTF_EXTENDEDKEY = 0x0001
 KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_UNICODE = 0x0004
 KEYEVENTF_SCANCODE = 0x0008
+
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", wintypes.LONG),
+        ("dy", wintypes.LONG),
+        ("mouseData", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD),
+        ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
+class HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", wintypes.DWORD),
+        ("wParamL", wintypes.WORD),
+        ("wParamH", wintypes.WORD),
+    ]
+
+
+class INPUT(ctypes.Structure):
+    class _INPUT(ctypes.Union):
+        _fields_ = [
+            ("mi", MOUSEINPUT),
+            ("ki", KEYBDINPUT),
+            ("hi", HARDWAREINPUT),
+        ]
+
+    _anonymous_ = ("_input",)
+    _fields_ = [("type", wintypes.DWORD), ("_input", _INPUT)]
 
 # Win32 Virtual Key Codes
 VK_MAP = {
@@ -77,14 +127,45 @@ class GuiOps:
     @staticmethod
     def get_screen_size() -> tuple[int, int]:
         """Return primary screen resolution (width, height)."""
+        ensure_dpi_aware()
         ensure_interactive_desktop()
         w = user32.GetSystemMetrics(0)
         h = user32.GetSystemMetrics(1)
         return (w, h)
 
     @staticmethod
+    def get_virtual_screen_bounds() -> tuple[int, int, int, int]:
+        """Return virtual desktop bounds (left, top, width, height) across all monitors."""
+        ensure_dpi_aware()
+        ensure_interactive_desktop()
+        vx = int(user32.GetSystemMetrics(SM_XVIRTUALSCREEN))
+        vy = int(user32.GetSystemMetrics(SM_YVIRTUALSCREEN))
+        vw = int(user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)) or int(user32.GetSystemMetrics(0))
+        vh = int(user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)) or int(user32.GetSystemMetrics(1))
+        return (vx, vy, max(1, vw), max(1, vh))
+
+    @staticmethod
+    def scale_screenshot_point(
+        x: int,
+        y: int,
+        image_width: int,
+        image_height: int,
+        monitor_left: int = 0,
+        monitor_top: int = 0,
+        monitor_width: int | None = None,
+        monitor_height: int | None = None,
+    ) -> tuple[int, int]:
+        """Convert coordinates measured inside a resized screenshot back to desktop pixel coordinates."""
+        mw = monitor_width or GuiOps.get_screen_size()[0]
+        mh = monitor_height or GuiOps.get_screen_size()[1]
+        sx = mw / max(1, image_width)
+        sy = mh / max(1, image_height)
+        return (int(round(monitor_left + x * sx)), int(round(monitor_top + y * sy)))
+
+    @staticmethod
     def get_mouse_position() -> tuple[int, int]:
         """Return current mouse pointer (x, y) coordinates."""
+        ensure_dpi_aware()
         ensure_interactive_desktop()
         pt = wintypes.POINT()
         user32.GetCursorPos(ctypes.byref(pt))
@@ -92,10 +173,12 @@ class GuiOps:
 
     @staticmethod
     def move_mouse(x: int, y: int, duration: float = 0.15) -> dict[str, Any]:
-        """Smoothly move mouse pointer to (x, y) screen coordinates."""
-        sw, sh = GuiOps.get_screen_size()
-        cx = max(0, min(sw - 1, int(x)))
-        cy = max(0, min(sh - 1, int(y)))
+        """Smoothly move mouse pointer to virtual-desktop (x, y) coordinates."""
+        if is_desktop_locked():
+            return {"success": False, "error": "Workstation is locked; mouse input blocked."}
+        vx, vy, vw, vh = GuiOps.get_virtual_screen_bounds()
+        cx = max(vx, min(vx + vw - 1, int(x)))
+        cy = max(vy, min(vy + vh - 1, int(y)))
         pyautogui.moveTo(cx, cy, duration=max(0.0, min(2.0, duration)))
         return {"success": True, "x": cx, "y": cy}
 
@@ -144,74 +227,103 @@ class GuiOps:
     # --- 2. Keyboard Operations ---
     @staticmethod
     def type_unicode_char(char: str) -> None:
-        """Type a single Unicode character using Win32 SendInput KEYEVENTF_UNICODE."""
-        for code_unit in char.encode("utf-16le"):
-            pass  # Handled below via ord
-        code = ord(char)
+        """Type a Unicode character (including surrogate pairs) using 64-bit safe Win32 SendInput."""
+        if not char:
+            return
+        raw = char.encode("utf-16-le")
+        code_units = [int.from_bytes(raw[i : i + 2], "little") for i in range(0, len(raw), 2)]
+        inputs_list = []
+        for unit in code_units:
+            inp_down = INPUT()
+            inp_down.type = INPUT_KEYBOARD
+            inp_down.ki = KEYBDINPUT(wVk=0, wScan=unit, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=0)
+            inp_up = INPUT()
+            inp_up.type = INPUT_KEYBOARD
+            inp_up.ki = KEYBDINPUT(wVk=0, wScan=unit, dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
+            inputs_list.extend([inp_down, inp_up])
 
-        class KEYBDINPUT(ctypes.Structure):
-            _fields_ = [
-                ("wVk", wintypes.WORD),
-                ("wScan", wintypes.WORD),
-                ("dwFlags", wintypes.DWORD),
-                ("time", wintypes.DWORD),
-                ("dwExtraInfo", ctypes.c_ulong),
-            ]
-
-        class INPUT(ctypes.Structure):
-            class _INPUT(ctypes.Union):
-                _fields_ = [("ki", KEYBDINPUT)]
-            _anonymous_ = ("_input",)
-            _fields_ = [("type", wintypes.DWORD), ("_input", _INPUT)]
-
-        # Key down
-        inp_down = INPUT()
-        inp_down.type = INPUT_KEYBOARD
-        inp_down.ki = KEYBDINPUT(wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=0)
-
-        # Key up
-        inp_up = INPUT()
-        inp_up.type = INPUT_KEYBOARD
-        inp_up.ki = KEYBDINPUT(wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
-
-        inputs = (INPUT * 2)(inp_down, inp_up)
-        user32.SendInput(2, inputs, ctypes.sizeof(INPUT))
+        arr = (INPUT * len(inputs_list))(*inputs_list)
+        sent = user32.SendInput(len(inputs_list), arr, ctypes.sizeof(INPUT))
+        if sent == 0:
+            raise OSError(f"SendInput returned 0 (lastError={ctypes.GetLastError()})")
 
     @staticmethod
-    def type_text(text: str, interval: float = 0.02, use_clipboard_fallback: bool = False) -> dict[str, Any]:
+    def type_text(text: str, interval: float = 0.015, use_clipboard_fallback: bool = False) -> dict[str, Any]:
         """Type text into the currently active / focused application.
-        
-        Uses native Win32 Unicode input synthesis for character-exact fidelity,
-        or clipboard paste for large multiline text blocks.
+
+        Uses native Win32 64-bit SendInput KEYEVENTF_UNICODE for character-exact fidelity,
+        or clipboard paste for large multiline text blocks with clipboard restoration.
         """
+        if is_desktop_locked():
+            return {"success": False, "error": "Workstation is locked; keyboard input blocked."}
         if not text:
             return {"success": True, "typed_chars": 0}
 
+        # Normalize CRLF
+        normalized = text.replace("\r\n", "\n")
+
+        # When operating in an isolated/sandboxed desktop where GetForegroundWindow() == 0,
+        # or if SendInput cannot reach an unfocused Edit/RichEdit control, type via child WM_CHAR if available.
+        fg_hwnd = int(user32.GetForegroundWindow() or 0)
+        if fg_hwnd == 0:
+            try:
+                import win32con
+                import win32gui
+
+                # Locate the top visible editable window or child Edit/RichEdit control
+                target_edit_hwnd = 0
+                def _find_top(hwnd: int, _lp: Any) -> bool:
+                    nonlocal target_edit_hwnd
+                    if target_edit_hwnd or not win32gui.IsWindowVisible(hwnd):
+                        return True
+                    def _find_child(chwnd: int, _clp: Any) -> bool:
+                        nonlocal target_edit_hwnd
+                        if target_edit_hwnd:
+                            return False
+                        cls = win32gui.GetClassName(chwnd).lower()
+                        if any(k in cls for k in ("richedit", "edit", "scintilla")):
+                            target_edit_hwnd = chwnd
+                            return False
+                        return True
+                    try:
+                        win32gui.EnumChildWindows(hwnd, _find_child, None)
+                    except Exception:
+                        pass
+                    return not target_edit_hwnd
+                win32gui.EnumWindows(_find_top, None)
+                if target_edit_hwnd:
+                    for ch in normalized:
+                        win32gui.SendMessage(target_edit_hwnd, win32con.WM_CHAR, ord("\r" if ch == "\n" else ch), 0)
+                        if interval > 0:
+                            time.sleep(min(interval, 0.005))
+                    return {"success": True, "method": "wm_char_child_control", "length": len(normalized)}
+            except Exception:
+                pass
+
         # If text is very long or multiline, clipboard paste is 100x faster and safer
-        if len(text) > 100 or "\n" in text or use_clipboard_fallback:
-            prev_clip = ""
+        if len(normalized) > 120 or "\n" in normalized or use_clipboard_fallback:
+            prev_clip = None
             try:
                 prev_clip = pyperclip.paste()
             except Exception:
                 pass
 
             try:
-                pyperclip.copy(text)
-                time.sleep(0.05)
+                pyperclip.copy(normalized)
+                time.sleep(0.06)
                 pyautogui.hotkey("ctrl", "v")
-                time.sleep(0.1)
-                return {"success": True, "method": "clipboard_paste", "length": len(text)}
+                time.sleep(0.15)
+                return {"success": True, "method": "clipboard_paste", "length": len(normalized)}
             finally:
-                # Restore previous clipboard after a brief delay
-                time.sleep(0.1)
+                time.sleep(0.12)
                 try:
-                    if prev_clip and prev_clip != text:
+                    if prev_clip is not None and prev_clip != normalized:
                         pyperclip.copy(prev_clip)
                 except Exception:
                     pass
 
         # Character-by-character typing with delay and active kill-switch check
-        for ch in text:
+        for ch in normalized:
             if session_manager.is_kill_switch_engaged:
                 raise KillSwitchTriggeredError("Typing aborted: Emergency kill-switch engaged.")
             if ch == "\n" or ch == "\r":
@@ -226,7 +338,7 @@ class GuiOps:
             if interval > 0:
                 time.sleep(interval)
 
-        return {"success": True, "method": "unicode_keystrokes", "length": len(text)}
+        return {"success": True, "method": "unicode_keystrokes", "length": len(normalized)}
 
     @staticmethod
     def press_key(key: str) -> dict[str, Any]:

@@ -66,7 +66,7 @@ class IrisSupervisor:
         # Computer control is strictly an IRIS Core tool, not a coworker
         inst_lower = instruction.lower()
         comp_phrases = {
-            "notepad", "calculator", "calc", "calc.exe", "type ", "click ", "press key", "press enter", "hotkey",
+            "notepad", "calculator", "calc", "calc.exe", "chrome", "edge", "browser", "type ", "click ", "press key", "press enter", "hotkey",
             "screenshot", "screen capture", "focus window", "close window", "minimize window",
             "maximize window", "computer control", "open application", "open app", "paste clipboard",
             "copy to clipboard", "clipboard", "switch between", "switch window", "observe screen",
@@ -269,6 +269,14 @@ class IrisSupervisor:
                 [{"tool_name": "emergency_computer_stop", "success": True, "summary": "Kill switch engaged"}],
             )
 
+        # Pattern 0: Open Notepad, type, and save to disk
+        if re.match(
+            r"(?i)^(?:open|launch)\s+notepad[\s,]+(?:and\s+)?(?:type|write)\s+.+[\s,]+(?:and\s+)?save\b",
+            user_message.strip(),
+            re.DOTALL,
+        ):
+            return self._fast_computer_task(user_message.strip())
+
         # Pattern 1: Open app and type
         comp_open_type_match = re.match(
             r"^(?:open|launch)\s+([a-zA-Z0-9_\-\.\s]+?)\s+(?:and\s+)?type\s+(.+)$",
@@ -280,6 +288,13 @@ class IrisSupervisor:
             text_target = comp_open_type_match.group(2).strip()
             if app_target.lower() in {"notepad", "calculator", "calc", "wordpad", "paint", "mspaint", "chrome", "edge"}:
                 return self._fast_computer_task(f"open {app_target} and type {text_target}")
+
+        # Pattern 1b: Chrome / Edge multi-step search, navigation, or comparison
+        if re.match(
+            r"(?i)^(?:open\s+(?:chrome|edge|browser)\s*(?:,?\s*and\s+)?|in\s+(?:chrome|edge|browser)\s+)(?:search|find|look\s*up|research|compare|go\s+to|navigate\s+to|visit)\b",
+            user_message.strip(),
+        ):
+            return self._fast_computer_task(user_message.strip())
 
         # Pattern 2: Open desktop app
         comp_open_match = re.match(
@@ -826,10 +841,20 @@ class IrisSupervisor:
 
         # F. Universal Dynamic Peer Action Dispatcher (Zero Hardcoding, Millisecond Execution)
         req_clean = norm_msg
-        app_launch_match = re.match(
-            r"^(?:open|launch|start|spawn|bring up)\s+(.+?)(?:\s+(?:on|in|at)\s+(?:my\s+)?(laptop|phone|pc|mobile|computer|workstation|desktop))?$",
-            req_clean,
-            re.IGNORECASE,
+        is_multistep_desktop = bool(
+            re.search(
+                r"(?i)(,|;|\bthen\b|\band\s+(?:wait|inspect|type|click|save|close|read|verify|list|capture)\b|\bui\s+automation\b)",
+                req_clean,
+            )
+        )
+        app_launch_match = (
+            None
+            if is_multistep_desktop
+            else re.match(
+                r"^(?:open|launch|start|spawn|bring up)\s+(.+?)(?:\s+(?:on|in|at)\s+(?:my\s+)?(laptop|phone|pc|mobile|computer|workstation|desktop))?$",
+                req_clean,
+                re.IGNORECASE,
+            )
         )
         if app_launch_match:
             raw_target_app = app_launch_match.group(1).strip()
@@ -1084,6 +1109,42 @@ class IrisSupervisor:
                 )
 
             if candidate_cmd and not any(candidate_cmd.lower().startswith(w) for w in ["app", "today", "tasks"]):
+                from app.computer.contracts import ActionRiskLevel, ComputerAction, ComputerActionType
+                from app.computer.security import security_policy as comp_security
+
+                comp_action = ComputerAction(
+                    action_type=ComputerActionType.SHELL_EXECUTE,
+                    params={"command": candidate_cmd},
+                    description=f"Execute command: {candidate_cmd[:60]}",
+                )
+                risk, reason = comp_security.classify_action(comp_action)
+                if risk == ActionRiskLevel.DESTRUCTIVE:
+                    return (
+                        AgentResponseSchema(
+                            thought="Blocked destructive shell command under computer security policy.",
+                            actions=[],
+                            message=f"🛑 **Blocked Destructive Command**: {reason}",
+                            actions_summary=["Blocked destructive command"],
+                            evidence=[f"Policy blocked: {candidate_cmd}"],
+                        ),
+                        [{"tool_name": "run_laptop_terminal_command", "success": False, "summary": reason or "Blocked"}],
+                    )
+                if risk == ActionRiskLevel.SENSITIVE:
+                    appr_token = comp_security.issue_approval_token(comp_action, reason or "Command requires HITL confirmation")
+                    return (
+                        AgentResponseSchema(
+                            thought="Sensitive command requires explicit HITL approval before execution.",
+                            actions=[],
+                            message=(
+                                f"⏸️ **Approval Required Before Continuing**\n\n{reason}\n\n"
+                                f"Reply `approve {appr_token}` or confirm explicitly in the UI to proceed."
+                            ),
+                            actions_summary=["Paused for HITL approval"],
+                            evidence=[f"Approval required token={appr_token}"],
+                        ),
+                        [{"tool_name": "run_laptop_terminal_command", "success": False, "approval_required": True, "approval_token": appr_token, "summary": reason}],
+                    )
+
                 if mrs.is_local_windows_host():
                     res = ms.execute_terminal_command(candidate_cmd)
                     output = (res.get("stdout") or res.get("stderr") or "Command executed.").strip()
@@ -1571,6 +1632,7 @@ class IrisSupervisor:
     def _fast_computer_task(
         self,
         instruction: str,
+        mode: str = "interactive",
     ) -> tuple[AgentResponseSchema, list[dict[str, Any]]]:
         """Execute a desktop computer control task directly through the ComputerControlEngine."""
         from app.computer.contracts import ComputerTaskRequest
@@ -1580,12 +1642,46 @@ class IrisSupervisor:
             instruction=instruction,
             auto_activate=True,
             verify_result=True,
+            mode=mode,
         )
         res = computer_engine.execute_task(req)
-        status_icon = "✅" if res.status == "success" else "❌"
-        msg = f"{status_icon} **Desktop Operation Completed**\n\n{res.summary}"
-        if res.verified and res.verification_summary:
-            msg += f"\n\n🔍 **Verification**: {res.verification_summary}"
+        if res.status == "approval_required":
+            status_icon = "⏸️"
+            msg = f"{status_icon} **Approval Required Before Continuing**\n\n{res.summary}"
+        else:
+            status_icon = "✅" if res.status == "success" else "❌"
+            msg = f"{status_icon} **Desktop Operation Completed**\n\n{res.summary}"
+            if res.verified and res.verification_summary:
+                msg += f"\n\n🔍 **Verification**: {res.verification_summary}"
+
+        # Include concise verified browser search / comparison summary when present
+        artifacts = res.artifacts or {}
+        compared = artifacts.get("compared_options") or []
+        results = artifacts.get("results") or []
+        if compared:
+            lines = []
+            scored: list[tuple[float, dict[str, Any]]] = []
+            for idx, opt in enumerate(compared[:5], start=1):
+                title = opt.get("title") or opt.get("url") or f"Option {idx}"
+                url = opt.get("url") or ""
+                raw_excerpt = (opt.get("page_excerpt") or opt.get("search_snippet") or "").strip()
+                snippet = raw_excerpt[:220]
+                lines.append(f"{idx}. **{title}** ({url})\n   {snippet}")
+                rating_match = re.search(r"\b([34]\.\d|5\.0)\b", f"{title} {raw_excerpt}")
+                score = float(rating_match.group(1)) if rating_match else 0.0
+                score += min(1.0, len(raw_excerpt) / 500.0)
+                scored.append((score, opt))
+            msg += "\n\n**Compared Results:**\n" + "\n".join(lines)
+            scored.sort(key=lambda item: item[0], reverse=True)
+            best_opt = scored[0][1]
+            best_title = best_opt.get("title") or best_opt.get("url") or "Option 1"
+            best_reason = (best_opt.get("page_excerpt") or best_opt.get("search_snippet") or "").strip()[:180]
+            msg += f"\n\n**Best Match from Extracted Pages:** **{best_title}** — {best_reason}"
+        elif results:
+            lines = []
+            for idx, item in enumerate(results[:5], start=1):
+                lines.append(f"{idx}. **{item.get('title', 'Result')}** — {item.get('url', '')}\n   {(item.get('snippet') or '')[:180]}")
+            msg += "\n\n**Search Results:**\n" + "\n".join(lines)
 
         return (
             AgentResponseSchema(
@@ -1617,10 +1713,10 @@ class IrisSupervisor:
 
         # Computer control is strictly an IRIS Core capability; never delegate to subagents
         comp_phrases = {
-            "notepad", "calculator", "calc", "type ", "click ", "press key", "press enter", "hotkey",
+            "notepad", "calculator", "calc", "chrome", "edge", "browser", "type ", "click ", "press key", "press enter", "hotkey",
             "computer control", "open application", "open app", "paste clipboard",
             "copy to clipboard", "switch window", "focus window", "switch between",
-            "observe screen", "describe screen"
+            "observe screen", "describe screen",
         }
         if any(p in msg for p in comp_phrases):
             return []

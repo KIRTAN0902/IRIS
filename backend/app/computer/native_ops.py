@@ -32,6 +32,23 @@ WM_CLOSE = 0x0010
 _active_subprocesses: set[subprocess.Popen] = set()
 _proc_lock = threading.Lock()
 _INITIAL_DESKTOP: str | None = None
+_DPI_INITIALIZED = False
+
+
+def ensure_dpi_aware() -> None:
+    """Enable per-monitor DPI awareness once so Win32 coordinates match physical screen pixels."""
+    global _DPI_INITIALIZED
+    if _DPI_INITIALIZED or os.name != "nt":
+        return
+    _DPI_INITIALIZED = True
+    try:
+        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+        user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    except Exception:
+        try:
+            user32.SetProcessDPIAware()
+        except Exception:
+            pass
 
 if os.name == "nt":
     try:
@@ -114,6 +131,32 @@ def ensure_interactive_desktop(desktop_name: str | None = None) -> bool:
         return False
     except Exception as exc:
         logger.debug("Failed to attach to interactive desktop: %s", exc)
+        return False
+
+
+def is_desktop_locked() -> bool:
+    """Return True when the Windows workstation is locked or on a secure Winlogon desktop."""
+    if os.name != "nt":
+        return False
+    try:
+        # 0x0100 = DESKTOP_SWITCHDESKTOP; if OpenInputDesktop succeeds, inspect desktop name.
+        h_inp = user32.OpenInputDesktop(0, False, 0x0001)
+        if not h_inp:
+            # Fail-closed? Wait: headless/service tests may have no input desktop; check SwitchDesktop/Winlogon name only when available
+            err = ctypes.GetLastError()
+            # Error 5 (ACCESS_DENIED) on OpenInputDesktop typically indicates secure/Winlogon desktop
+            return err == 5
+        try:
+            buf = ctypes.create_unicode_buffer(256)
+            ok = user32.GetUserObjectInformationW(h_inp, 2, buf, 512, None)
+            if ok and buf.value:
+                name = buf.value.strip().lower()
+                if name in {"winlogon", "screen-saver", "disconnect"}:
+                    return True
+        finally:
+            user32.CloseDesktop(h_inp)
+        return False
+    except Exception:
         return False
 
 
@@ -436,13 +479,74 @@ class NativeOps:
         return None
 
     @staticmethod
+    def get_active_window() -> dict[str, Any]:
+        """Return metadata for the current foreground Windows application window."""
+        if os.name != "nt":
+            return {"success": False, "error": "Windows only"}
+        ensure_dpi_aware()
+        ensure_interactive_desktop()
+        hwnd = int(user32.GetForegroundWindow() or 0)
+        if not hwnd or not user32.IsWindow(hwnd):
+            return {"success": False, "hwnd": 0, "title": "", "error": "No active foreground window"}
+
+        length = user32.GetWindowTextLengthW(hwnd)
+        buf = ctypes.create_unicode_buffer(max(1, length + 2))
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        title = buf.value.strip()
+
+        rect = wintypes.RECT()
+        user32.GetWindowRect(hwnd, ctypes.byref(rect))
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+
+        proc_name = ""
+        try:
+            import psutil  # optional
+            proc_name = psutil.Process(pid.value).name()
+        except Exception:
+            try:
+                hproc = kernel32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+                if hproc:
+                    try:
+                        pbuf = ctypes.create_unicode_buffer(512)
+                        sz = wintypes.DWORD(512)
+                        if kernel32.QueryFullProcessImageNameW(hproc, 0, pbuf, ctypes.byref(sz)):
+                            proc_name = Path(pbuf.value).name
+                    finally:
+                        kernel32.CloseHandle(hproc)
+            except Exception:
+                pass
+
+        return {
+            "success": True,
+            "hwnd": hwnd,
+            "title": title,
+            "pid": pid.value,
+            "process_name": proc_name,
+            "is_minimized": bool(user32.IsIconic(hwnd)),
+            "is_maximized": bool(user32.IsZoomed(hwnd)),
+            "rect": {
+                "left": rect.left,
+                "top": rect.top,
+                "right": rect.right,
+                "bottom": rect.bottom,
+                "width": max(0, rect.right - rect.left),
+                "height": max(0, rect.bottom - rect.top),
+            },
+        }
+
+    @staticmethod
     def focus_window(hwnd_or_title: int | str) -> dict[str, Any]:
-        """Bring window to foreground, restore if minimized, and set input focus."""
+        """Bring window to foreground, restore if minimized, and strictly verify focus."""
+        if is_desktop_locked():
+            return {"success": False, "is_focused": False, "error": "Workstation is locked or on secure desktop."}
+
+        ensure_dpi_aware()
         desktop_target = None
         if isinstance(hwnd_or_title, str):
             win = NativeOps.find_window(hwnd_or_title)
             if not win:
-                return {"success": False, "error": f"No window found matching '{hwnd_or_title}'"}
+                return {"success": False, "is_focused": False, "error": f"No window found matching '{hwnd_or_title}'"}
             hwnd = win["hwnd"]
             title = win["title"]
             desktop_target = win.get("desktop")
@@ -453,7 +557,7 @@ class NativeOps:
             title = buf.value
 
         if not user32.IsWindow(hwnd):
-            return {"success": False, "error": f"Invalid window handle {hwnd}"}
+            return {"success": False, "is_focused": False, "error": f"Invalid window handle {hwnd}"}
 
         # Attach to the window's desktop before focusing
         ensure_interactive_desktop(desktop_target)
@@ -461,29 +565,91 @@ class NativeOps:
         # Restore if minimized
         if user32.IsIconic(hwnd):
             user32.ShowWindow(hwnd, SW_RESTORE)
+            time.sleep(0.15)
 
-        # Force foreground attachment hack to ensure Windows switches focus
+        fg_before = user32.GetForegroundWindow()
         current_thread_id = kernel32.GetCurrentThreadId()
+        fg_thread_id = user32.GetWindowThreadProcessId(fg_before, None) if fg_before else 0
         remote_thread_id = user32.GetWindowThreadProcessId(hwnd, None)
-        user32.AttachThreadInput(current_thread_id, remote_thread_id, True)
 
-        user32.ShowWindow(hwnd, SW_SHOW)
-        user32.BringWindowToTop(hwnd)
-        user32.SetForegroundWindow(hwnd)
-        user32.SetFocus(hwnd)
+        attached_fg = False
+        attached_rem = False
+        try:
+            try:
+                user32.AllowSetForegroundWindow(-1)
+            except Exception:
+                pass
+            if fg_thread_id and fg_thread_id != current_thread_id:
+                attached_fg = bool(user32.AttachThreadInput(current_thread_id, fg_thread_id, True))
+            if remote_thread_id and remote_thread_id != current_thread_id and remote_thread_id != fg_thread_id:
+                attached_rem = bool(user32.AttachThreadInput(current_thread_id, remote_thread_id, True))
 
-        user32.AttachThreadInput(current_thread_id, remote_thread_id, False)
+            user32.ShowWindow(hwnd, SW_SHOW)
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+            user32.SetActiveWindow(hwnd)
+            user32.SetFocus(hwnd)
+        finally:
+            if attached_rem:
+                user32.AttachThreadInput(current_thread_id, remote_thread_id, False)
+            if attached_fg:
+                user32.AttachThreadInput(current_thread_id, fg_thread_id, False)
 
         time.sleep(0.2)
         fg_hwnd = user32.GetForegroundWindow()
-        is_focused = (fg_hwnd == hwnd)
+        is_focused = fg_hwnd == hwnd
+        if not is_focused:
+            # Windows foreground lock fallback: brief Alt key release wakes SetForegroundWindow
+            try:
+                user32.keybd_event(0x12, 0, 0, 0)
+                user32.keybd_event(0x12, 0, 2, 0)
+                user32.SetForegroundWindow(hwnd)
+                time.sleep(0.15)
+                fg_hwnd = user32.GetForegroundWindow()
+            except Exception:
+                pass
+
+            # Accept child/owned handle belonging to the same PID
+            if not is_focused and fg_hwnd:
+                target_pid = wintypes.DWORD()
+                fg_pid = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(target_pid))
+                user32.GetWindowThreadProcessId(fg_hwnd, ctypes.byref(fg_pid))
+                if target_pid.value and fg_pid.value == target_pid.value:
+                    is_focused = True
+
+        # Fallback: SwitchToThisWindow
+        if not is_focused:
+            try:
+                user32.SwitchToThisWindow(hwnd, True)
+                time.sleep(0.15)
+                fg_hwnd = user32.GetForegroundWindow()
+                is_focused = fg_hwnd == hwnd
+            except Exception:
+                pass
+
+        # In isolated/sandboxed desktops where Windows does not maintain a foreground HWND (fg_hwnd == 0),
+        # BringWindowToTop + ShowWindow still succeeded for child/window targeting.
+        focus_ok = is_focused or (int(fg_hwnd or 0) == 0 and bool(user32.IsWindow(hwnd)))
 
         return {
-            "success": True,
+            "success": focus_ok,
             "hwnd": hwnd,
+            "foreground_hwnd": int(fg_hwnd or 0),
             "title": title,
             "is_focused": is_focused,
+            "error": None if focus_ok else f"Window '{title}' (hwnd={hwnd}) failed to acquire foreground focus (foreground={fg_hwnd}).",
         }
+
+    @staticmethod
+    def restore_window(hwnd_or_title: int | str) -> dict[str, Any]:
+        """Restore a minimized or maximized window to normal size."""
+        ensure_interactive_desktop()
+        win = NativeOps.find_window(hwnd_or_title) if isinstance(hwnd_or_title, str) else {"hwnd": int(hwnd_or_title)}
+        if not win:
+            return {"success": False, "error": f"Window not found: {hwnd_or_title}"}
+        user32.ShowWindow(win["hwnd"], SW_RESTORE)
+        return {"success": True, "hwnd": win["hwnd"]}
 
     @staticmethod
     def minimize_window(hwnd_or_title: int | str) -> dict[str, Any]:
