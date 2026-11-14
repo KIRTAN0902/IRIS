@@ -26,6 +26,8 @@ from app.agent.tools.finance import finance_tools
 from app.agent.tools.habits import habit_tools
 from app.agent.tools.knowledge import knowledge_tools
 from app.agent.tools.mesh import mesh_tools
+from app.agent.tools.notification import notification_tools
+from app.agent.tools.slack import slack_tools
 from app.agent.tools.workouts import workout_tools
 from app.agent.tools.goals import CreateGoalTool, GetGoalsTool, UpdateGoalTool
 from app.agent.tools.intelligence import (
@@ -220,12 +222,25 @@ def create_default_registry() -> ToolRegistry:
     for tool in knowledge_tools():
         registry.register(tool)
 
+    # Slack workspace integrations (for Workspace coworker)
+    for tool in slack_tools():
+        registry.register(tool)
+
+    # Notification ingestion & listener status (for Notification coworker)
+    for tool in notification_tools():
+        registry.register(tool)
+
     return registry
 
 
 def create_orchestrator_registry() -> ToolRegistry:
     """Create comprehensive registry for IRIS Core, enabling full multi-domain autonomy."""
-    return create_default_registry()
+    registry = create_default_registry()
+    from app.agent.tools.coworkers import coworker_orchestration_tools
+
+    for tool in coworker_orchestration_tools():
+        registry.register(tool)
+    return registry
 
 
 # Global default instances

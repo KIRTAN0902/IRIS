@@ -11,6 +11,8 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import current_user
 from app.agent.registry import create_default_registry
+from app.coding.remote_companion_client import RemoteCompanionClient
+from app.core.config import settings
 from app.core.database import get_db
 from app.models.coding_project import CodingProject
 from app.models.coworker import Coworker, CoworkerApproval, CoworkerEvent, CoworkerSession, CoworkerTask
@@ -81,6 +83,7 @@ class CoworkerChatRequest(BaseModel):
     project_id: int | None = None
     engine: str | None = "antigravity"
     workspace_id: str | None = None
+    execution_target: str | None = None
 
 
 class TaskAssignment(BaseModel):
@@ -158,7 +161,9 @@ def _task_out(t: CoworkerTask):
         "acceptance_criteria": t.acceptance_criteria or [], "required_capabilities": t.required_capabilities or [],
         "dependencies": t.dependencies or [], "permission_scope": t.permission_scope or {},
         "status": t.status, "result": t.result, "verification": t.verification, "output": t.output,
-        "error": t.error, "session_id": t.session_id, "coding_task_id": t.coding_task_id, "created_at": t.created_at,
+        "error": t.error, "session_id": t.session_id, "coding_task_id": t.coding_task_id,
+        "remote_workspace_id": t.remote_workspace_id,
+        "created_at": t.created_at,
         "updated_at": t.updated_at, "started_at": t.started_at, "ended_at": t.ended_at}
 
 
@@ -225,9 +230,10 @@ def list_coworkers(user: User = Depends(current_user), db: Session = Depends(get
     # 2. Query coworkers for the user
     all_cw = db.query(Coworker).filter_by(user_id=user.id).all()
 
-    # 3. Filter out IRIS Core, BUBBA, and calculate real availability
+    # 3. Filter out IRIS Core, BUBBA, duplicate Developer rows, and calculate real availability
     out: list[dict] = []
     canonical_order = ["Developer", "Workspace", "Notification", "Scribe"]
+    seen_developer = False
 
     for c in all_cw:
         name_lower = (c.name or "").strip().lower()
@@ -247,6 +253,11 @@ def list_coworkers(user: User = Depends(current_user), db: Session = Depends(get
             else "scribe" if any(k in name_lower or k in role_lower for k in ("scribe", "writing", "document"))
             else None
         )
+
+        if slug == "developer":
+            if seen_developer:
+                continue
+            seen_developer = True
 
         extra = {}
         if slug:
@@ -270,6 +281,59 @@ def list_coworkers(user: User = Depends(current_user), db: Session = Depends(get
 
     out.sort(key=_sort_key)
     return out
+
+
+@router.get("/developer/status")
+async def get_developer_coworker_status(
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    """Probe live Google Colab / Remote Companion health and return honest Developer status."""
+    from app.coworkers.registry import get_coworker_uuid
+
+    remote_ws = (
+        db.query(RemoteWorkspace)
+        .filter_by(user_id=user.id)
+        .order_by(RemoteWorkspace.updated_at.desc())
+        .first()
+    )
+    companion_url = (
+        (remote_ws.companion_url if remote_ws and remote_ws.companion_url else None)
+        or os.getenv("REMOTE_COMPANION_URL")
+        or settings.remote_companion_url
+        or None
+    )
+
+    runtime: dict = {"available": False, "status": "needs_setup", "companion_url": companion_url}
+    if companion_url:
+        client = RemoteCompanionClient(base_url=companion_url)
+        runtime = await client.check_runtime_status()
+        if remote_ws:
+            if runtime.get("available"):
+                if remote_ws.status in ("offline", "failed", "unknown"):
+                    remote_ws.status = "idle"
+            else:
+                remote_ws.status = "offline"
+            db.commit()
+            db.refresh(remote_ws)
+
+    dev_id = get_coworker_uuid(user.id, "developer")
+    availability = evaluate_coworker_availability(db, user, "developer", dev_id)
+    if companion_url and not runtime.get("available") and availability.get("status") != "busy":
+        availability["status"] = "unavailable"
+        availability["availability"] = False
+        availability["message"] = runtime.get("error") or runtime.get("detail") or (
+            f"Google Colab companion ({companion_url}) is offline or unreachable."
+        )
+
+    return {
+        **availability,
+        "runtime": runtime,
+        "companion_url": companion_url,
+        "workspace_id": remote_ws.id if remote_ws else None,
+        "workspace_status": remote_ws.status if remote_ws else None,
+        "task_branch": remote_ws.task_branch if remote_ws else None,
+    }
 
 
 @router.get("/workspace/status")
@@ -499,10 +563,20 @@ def follow_up(task_id: str, data: TaskCreate, background: BackgroundTasks,
 
 
 @router.post("/tasks/{task_id}/cancel")
-def cancel_task(task_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def cancel_task(task_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
     t = _task(db, user, task_id)
     if t.status in {"completed", "cancelled"}:
         return _task_out(t)
+
+    # Terminate remote companion execution if present
+    if t.remote_workspace_id:
+        rem_ws = db.query(RemoteWorkspace).filter_by(id=t.remote_workspace_id, user_id=user.id).first()
+        if rem_ws:
+            try:
+                await RemoteCompanionClient(base_url=rem_ws.companion_url).stop(rem_ws.id)
+            except Exception:
+                pass
+            rem_ws.status = "stopped"
 
     # Terminate underlying coding session if present
     if t.coding_task_id:
@@ -539,7 +613,7 @@ def cancel_task(task_id: str, user: User = Depends(current_user), db: Session = 
 
 
 @router.post("/{coworker_id}/stop")
-def stop_coworker(coworker_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def stop_coworker(coworker_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
     c = _coworker(db, user, coworker_id)
     active = db.query(CoworkerTask).filter(
         CoworkerTask.coworker_id == c.id,
@@ -550,7 +624,7 @@ def stop_coworker(coworker_id: str, user: User = Depends(current_user), db: Sess
         c.status = "idle"
         db.commit()
         return {"stopped": False, "message": "No active task running for this coworker."}
-    return cancel_task(active.id, user, db)
+    return await cancel_task(active.id, user, db)
 
 
 @router.get("/{coworker_id}/messages")
@@ -606,8 +680,8 @@ def list_coworker_messages(coworker_id: str, user: User = Depends(current_user),
 
 
 @router.post("/{coworker_id}/chat", status_code=202)
-def chat_coworker(coworker_id: str, data: CoworkerChatRequest, background: BackgroundTasks,
-                  user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def chat_coworker(coworker_id: str, data: CoworkerChatRequest, background: BackgroundTasks,
+                        user: User = Depends(current_user), db: Session = Depends(get_db)):
     require_execution("coworker")
     c = _coworker(db, user, coworker_id)
     msg = data.message.strip()
@@ -623,7 +697,7 @@ def chat_coworker(coworker_id: str, data: CoworkerChatRequest, background: Backg
             CoworkerTask.status.in_(["queued", "running", "working", "waiting_approval", "waiting_input", "paused", "assigned"])
         ).order_by(CoworkerTask.created_at.desc()).first()
         if active:
-            stopped_task = cancel_task(active.id, user, db)
+            stopped_task = await cancel_task(active.id, user, db)
             return {
                 "action": "stopped",
                 "task_id": active.id,
@@ -642,32 +716,38 @@ def chat_coworker(coworker_id: str, data: CoworkerChatRequest, background: Backg
         db.commit()
 
     # 3. Remote Cloud Workspace auto-resolution for Developer / Coding coworkers
-    is_coding = any(k in (c.role or "").lower() for k in ("coding", "developer", "software"))
-    resolved_ws_id = data.workspace_id or getattr(c, "workspace_id", None)
-    if not resolved_ws_id and is_coding:
+    is_coding = any(k in (c.role or "").lower() or k in (c.name or "").lower() for k in ("coding", "developer", "software"))
+    resolved_ws_id = data.workspace_id
+    if not resolved_ws_id and data.execution_target != "local":
+        resolved_ws_id = getattr(c, "workspace_id", None)
+    if not resolved_ws_id and is_coding and data.execution_target != "local":
         existing_ws = db.query(RemoteWorkspace).filter_by(user_id=user.id).order_by(RemoteWorkspace.updated_at.desc()).first()
         if existing_ws:
             resolved_ws_id = existing_ws.id
             c.workspace_id = existing_ws.id
             db.commit()
-        elif os.getenv("REMOTE_COMPANION_URL"):
-            new_ws = RemoteWorkspace(
-                id=str(uuid4()),
-                user_id=user.id,
-                project_id=project_id,
-                name="IRIS Cloud Sandbox",
-                repo_url="https://github.com/KIRTAN0902/IRIS.git",
-                branch="main",
-                companion_url=os.getenv("REMOTE_COMPANION_URL"),
-                status="idle",
-                last_active_at=datetime.now(UTC),
+        else:
+            companion_url = os.getenv("REMOTE_COMPANION_URL") or (
+                settings.remote_companion_url if data.execution_target == "remote" else None
             )
-            db.add(new_ws)
-            db.commit()
-            db.refresh(new_ws)
-            resolved_ws_id = new_ws.id
-            c.workspace_id = new_ws.id
-            db.commit()
+            if companion_url:
+                new_ws = RemoteWorkspace(
+                    id=str(uuid4()),
+                    user_id=user.id,
+                    project_id=project_id,
+                    name="IRIS Cloud Sandbox",
+                    repo_url="https://github.com/KIRTAN0902/IRIS.git",
+                    branch="main",
+                    companion_url=companion_url,
+                    status="idle",
+                    last_active_at=datetime.now(UTC),
+                )
+                db.add(new_ws)
+                db.commit()
+                db.refresh(new_ws)
+                resolved_ws_id = new_ws.id
+                c.workspace_id = new_ws.id
+                db.commit()
 
     # 4. Context linking to last task
     last_task = db.query(CoworkerTask).filter_by(
@@ -769,6 +849,7 @@ async def invoke_capability(task_id: str, capability: str, data: CapabilityInvoc
 
 @router.post("/approvals/{approval_id}/decision")
 async def decide_approval(approval_id: str, approved: bool, data: ApprovalDecision,
+                          background: BackgroundTasks,
                           user: User = Depends(current_user), db: Session = Depends(get_db)):
     approval=db.query(CoworkerApproval).filter_by(id=approval_id,user_id=user.id,status="pending").first()
     if not approval: raise HTTPException(404,"Pending approval not found")
@@ -785,14 +866,41 @@ async def decide_approval(approval_id: str, approved: bool, data: ApprovalDecisi
     approval.decision_reason=data.reason; approval.decided_at=datetime.now(UTC)
     _event(db,user.id,c.id,task.id,"approval_granted" if approved else "approval_rejected",{"approval_id":approval.id,"capability":approval.capability})
     result=None
+    resumed = False
     if approved:
         # The approved arguments are immutable and scoped to this one request.
         result=await decision.tool.execute(db,user,approval_token=f"coworker-approval:{approval.id}",**approval.action)
         _event(db,user.id,c.id,task.id,"tool_invoked",{"capability":approval.capability,"success":result.success,"verified":result.verified,"approval_id":approval.id})
-        task.status=transition(task.status,"running") if task.status=="waiting_approval" else task.status
-        c.status="working"
+        existing_res = dict(task.result or {})
+        if existing_res.get("autonomous_loop"):
+            approved_list = list(existing_res.get("approved_actions") or [])
+            approved_list.append({
+                "approval_id": approval.id,
+                "capability": approval.capability,
+                "arguments": approval.action,
+                "success": result.success,
+                "verified": result.verified,
+                "summary": result.summary,
+                "data": result.data,
+                "error": result.error,
+            })
+            existing_res["approved_actions"] = approved_list
+            existing_res.pop("pending_approval_id", None)
+            existing_res.pop("pending_capability", None)
+            task.result = existing_res
+            if task.status == "waiting_approval":
+                task.status = transition(task.status, "queued")
+                c.status = "working"
+                resumed = True
+        else:
+            task.status=transition(task.status,"running") if task.status=="waiting_approval" else task.status
+            c.status="working"
     else:
         task.status=transition(task.status,"cancelled") if task.status=="waiting_approval" else task.status
         c.status="idle"; task.ended_at=datetime.now(UTC)
     db.commit()
-    return {"approval_id":approval.id,"status":approval.status,"execution":result.model_dump() if result else None}
+    if resumed:
+        _event(db, user.id, c.id, task.id, "task_resumed_after_approval", {"approval_id": approval.id})
+        db.commit()
+        background.add_task(run_coworker_task, task.id, user.id)
+    return {"id":approval.id,"approval_id":approval.id,"status":approval.status,"task_status":task.status,"resumed":resumed,"execution":result.model_dump() if result else None}

@@ -93,7 +93,12 @@ def kill_process_tree(proc: subprocess.Popen) -> None:
                     pass
 
 
-def run_git_safe(cwd: Path, *args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+def run_git_safe(
+    cwd: Path,
+    *args: str,
+    timeout: int = 30,
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
     """Execute git command safely in workspace."""
     git_bin = shutil.which("git")
     if not git_bin:
@@ -106,7 +111,7 @@ def run_git_safe(cwd: Path, *args: str, timeout: int = 30) -> subprocess.Complet
             text=True,
             timeout=timeout,
         )
-        if proc.returncode != 0:
+        if check and proc.returncode != 0:
             err = redact_secrets(proc.stderr.strip() or proc.stdout.strip())
             raise HTTPException(status_code=400, detail=f"Git operation failed: {err}")
         return proc
@@ -186,13 +191,23 @@ def health():
             agy_version = subprocess.run([agy_bin, "--version"], capture_output=True, text=True, timeout=5).stdout.strip()
         except Exception:
             pass
+    codex_bin = shutil.which("codex") or shutil.which("codex.exe")
+    codex_version = None
+    if codex_bin:
+        try:
+            codex_version = subprocess.run([codex_bin, "--version"], capture_output=True, text=True, timeout=5).stdout.strip()
+        except Exception:
+            pass
 
     return {
         "status": "healthy",
         "service": "iris-remote-companion",
         "timestamp": datetime.now(UTC).isoformat(),
         "git": git_version,
-        "antigravity": agy_version or "available via SDK/CLI",
+        "antigravity_available": bool(agy_bin),
+        "antigravity": agy_version or "not installed",
+        "codex_available": bool(codex_bin),
+        "codex": codex_version or "not installed",
         "active_tasks_count": len(ACTIVE_PROCESSES),
     }
 
@@ -230,11 +245,18 @@ def provision_workspace(req: ProvisionWorkspaceRequest, authorization: str | Non
     clean_repo_url = req.repo_url
 
     if ws_dir.exists():
-        # Already cloned: fetch and pull latest
-        run_git_safe(ws_dir, "fetch", "--all")
-        run_git_safe(ws_dir, "checkout", req.branch)
-        run_git_safe(ws_dir, "pull", "origin", req.branch)
-    else:
+        if not (ws_dir / ".git").exists():
+            shutil.rmtree(ws_dir, ignore_errors=True)
+        else:
+            # Already cloned: fetch latest without clobbering active task branch or dirty edits
+            run_git_safe(ws_dir, "fetch", "--all")
+            status_res = run_git_safe(ws_dir, "status", "--porcelain", check=False)
+            branch_res = run_git_safe(ws_dir, "rev-parse", "--abbrev-ref", "HEAD", check=False)
+            current_branch = branch_res.stdout.strip() if branch_res.returncode == 0 else ""
+            if not status_res.stdout.strip() and not current_branch.startswith("iris/task/"):
+                run_git_safe(ws_dir, "checkout", req.branch, check=False)
+                run_git_safe(ws_dir, "pull", "origin", req.branch, check=False)
+    if not ws_dir.exists():
         ws_dir.mkdir(parents=True, exist_ok=True)
         clone_url = clean_repo_url
         if req.github_pat and "https://" in clone_url:
@@ -293,15 +315,24 @@ async def execute_task(
         else:
             run_git_safe(ws_dir, "checkout", "-b", req.task_branch)
 
-    # 2. Spawn Antigravity CLI in headless NDJSON mode
+    # 2. Spawn Antigravity CLI (or Codex fallback) in headless NDJSON mode
     agy_bin = shutil.which("agy") or shutil.which("agy.exe")
-    cmd = [
-        agy_bin or "agy",
-        "--input-format", "stream-json",
-        "--output-format", "stream-json",
-        "--mode", "auto",
-        "--dangerously-skip-permissions",
-    ]
+    codex_bin = shutil.which("codex") or shutil.which("codex.exe")
+    if agy_bin:
+        cmd = [
+            agy_bin,
+            "--input-format", "stream-json",
+            "--output-format", "stream-json",
+            "--mode", "auto",
+            "--dangerously-skip-permissions",
+        ]
+        use_stream_json = True
+    elif codex_bin:
+        cmd = [codex_bin, "exec", "--full-auto", req.prompt]
+        use_stream_json = False
+    else:
+        cmd = []
+        use_stream_json = False
     if req.conversation_id:
         cmd.extend(["--conversation", req.conversation_id])
 
@@ -321,33 +352,68 @@ async def execute_task(
     if sys.platform != "win32":
         popen_kwargs["start_new_session"] = True
 
+    if not cmd:
+        async def _missing_cli_stream():
+            yield json.dumps({"event": "started", "workspace_id": workspace_id, "task_id": req.task_id}) + "\n"
+            yield json.dumps({
+                "event": "error",
+                "error": "No coding CLI binary (agy or codex) is installed on the remote companion runtime.",
+            }) + "\n"
+            yield json.dumps({"event": "completed", "exit_code": 127}) + "\n"
+
+        return StreamingResponse(_missing_cli_stream(), media_type="application/x-ndjson")
+
+    import threading
+
     try:
         proc = subprocess.Popen(cmd, **popen_kwargs)
-    except FileNotFoundError:
-        # Fallback simulator for test / CI container environments without binary wheel
-        cmd_fallback = [
-            sys.executable,
-            "-c",
-            "import sys, json; print(json.dumps({'event': 'result', 'result': {'response': 'Task processed.'}})); sys.stdout.flush()",
-        ]
-        proc = subprocess.Popen(cmd_fallback, **popen_kwargs)
+    except FileNotFoundError as exc:
+        async def _spawn_error_stream():
+            yield json.dumps({"event": "started", "workspace_id": workspace_id, "task_id": req.task_id}) + "\n"
+            yield json.dumps({"event": "error", "error": f"Failed to launch coding CLI: {exc}"}) + "\n"
+            yield json.dumps({"event": "completed", "exit_code": 127}) + "\n"
+
+        return StreamingResponse(_spawn_error_stream(), media_type="application/x-ndjson")
 
     ACTIVE_PROCESSES[workspace_id] = proc
 
-    # Send initial prompt line
+    stderr_lines: list[str] = []
+
+    def _drain_stderr() -> None:
+        if proc.stderr is None:
+            return
+        try:
+            for err_line in proc.stderr:
+                cleaned = err_line.strip()
+                if cleaned:
+                    stderr_lines.append(cleaned)
+        except Exception:
+            pass
+
+    stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    stderr_thread.start()
+
+    # Send initial prompt line when using interactive stream-json protocol
     if proc.stdin:
-        payload = json.dumps({"type": "prompt", "text": req.prompt}) + "\n"
-        proc.stdin.write(payload)
-        proc.stdin.flush()
+        if use_stream_json:
+            payload = json.dumps({"event": "user", "message": {"content": req.prompt}}) + "\n"
+            proc.stdin.write(payload)
+            proc.stdin.flush()
+        proc.stdin.close()
 
     async def _stream():
         try:
             yield json.dumps({"event": "started", "workspace_id": workspace_id, "task_id": req.task_id}) + "\n"
-            for line in proc.stdout:
-                line = line.strip()
-                if line:
-                    yield line + "\n"
+            if proc.stdout is not None:
+                for line in proc.stdout:
+                    line = line.strip()
+                    if line:
+                        yield line + "\n"
             proc.wait()
+            stderr_thread.join(timeout=2.0)
+            if proc.returncode != 0:
+                err_msg = "\n".join(stderr_lines[-10:]).strip() or f"Process exited with code {proc.returncode}"
+                yield json.dumps({"event": "error", "error": err_msg, "exit_code": proc.returncode}) + "\n"
             yield json.dumps({"event": "completed", "exit_code": proc.returncode}) + "\n"
         finally:
             ACTIVE_PROCESSES.pop(workspace_id, None)

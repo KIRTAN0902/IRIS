@@ -10,7 +10,13 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.api.deps import current_user
-from app.coding.remote_companion_client import RemoteCompanionClient, RemoteCompanionError
+from app.coding.remote_companion_client import (
+    RemoteCompanionAuthError,
+    RemoteCompanionClient,
+    RemoteCompanionError,
+    RemoteCompanionUnavailableError,
+)
+from app.core.config import settings
 from app.core.database import get_db
 from app.models.coding_project import CodingProject
 from app.models.remote_workspace import RemoteWorkspace
@@ -75,7 +81,7 @@ async def create_workspace(
         name=req.name.strip(),
         repo_url=req.repo_url.strip(),
         branch=req.branch.strip(),
-        companion_url=req.companion_url or os.getenv("REMOTE_COMPANION_URL"),
+        companion_url=(req.companion_url or os.getenv("REMOTE_COMPANION_URL")),
         status="idle",
         last_active_at=datetime.now(UTC),
     )
@@ -83,25 +89,53 @@ async def create_workspace(
     db.commit()
     db.refresh(ws)
 
-    # If companion is configured, provision in background or synchronous call
-    client = _get_client(ws)
-    try:
-        res = await client.provision_workspace(
-            workspace_id=ws.id,
-            repo_url=ws.repo_url,
-            branch=ws.branch,
-            github_pat=req.github_pat,
-        )
-        ws.base_commit_sha = res.get("base_commit_sha")
-        ws.current_commit_sha = res.get("base_commit_sha")
-        ws.status = "idle"
-        db.commit()
-        db.refresh(ws)
-    except Exception:
-        # Keep workspace recorded as idle/offline even if companion is sleeping
-        pass
+    # If companion URL is configured, attempt initial provision
+    if ws.companion_url:
+        client = _get_client(ws)
+        try:
+            res = await client.provision_workspace(
+                workspace_id=ws.id,
+                repo_url=ws.repo_url,
+                branch=ws.branch,
+                github_pat=req.github_pat,
+            )
+            ws.base_commit_sha = res.get("base_commit_sha")
+            ws.current_commit_sha = res.get("base_commit_sha")
+            ws.status = "idle"
+            db.commit()
+            db.refresh(ws)
+        except Exception:
+            # Keep workspace recorded as idle even if companion is currently sleeping
+            pass
 
     return ws
+
+
+@router.get("/{workspace_id}/health")
+async def get_workspace_health(
+    workspace_id: str,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    """Probe live companion health and update stored workspace availability status."""
+    ws = db.query(RemoteWorkspace).filter_by(id=workspace_id, user_id=user.id).first()
+    if not ws:
+        raise HTTPException(status_code=404, detail="Workspace not found.")
+
+    client = _get_client(ws)
+    runtime = await client.check_runtime_status()
+    if runtime.get("available"):
+        if ws.status in ("offline", "failed", "unknown"):
+            ws.status = "idle"
+    else:
+        ws.status = "offline"
+    db.commit()
+    db.refresh(ws)
+    return {
+        "workspace_id": ws.id,
+        "workspace_status": ws.status,
+        **runtime,
+    }
 
 
 @router.get("/{workspace_id}")
@@ -222,6 +256,14 @@ async def recover_workspace(
             "branch": target_branch,
             "version": ws.checkpoint_version,
         }
+    except RemoteCompanionUnavailableError as e:
+        ws.status = "offline"
+        db.commit()
+        raise HTTPException(status_code=503, detail=f"Remote runtime unavailable: {e}")
+    except RemoteCompanionAuthError as e:
+        ws.status = "failed"
+        db.commit()
+        raise HTTPException(status_code=502, detail=f"Remote companion authentication error: {e}")
     except Exception as e:
         ws.status = "failed"
         db.commit()

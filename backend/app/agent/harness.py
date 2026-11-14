@@ -225,6 +225,8 @@ class AgentHarness:
                     )
                     state = _RunState()
                 except Exception as exc:
+                    if getattr(exc, "is_coworker_interrupt", False):
+                        raise
                     if state.actions_executed:
                         logger.warning("Native tool loop failed after actions ran: %s", exc)
                         return await self._recover(provider, state) or self._salvage(state, "native_tools")
@@ -241,6 +243,8 @@ class AgentHarness:
                     provider, db, user, system_prompt, history, user_message, state
                 )
             except Exception as exc:
+                if getattr(exc, "is_coworker_interrupt", False):
+                    raise
                 if state.actions_executed:
                     logger.warning("Structured loop failed after actions ran: %s", exc)
                     return self._salvage(state, "structured_json")

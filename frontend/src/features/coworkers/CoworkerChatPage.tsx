@@ -5,9 +5,22 @@ import { api } from "@/api/client";
 import { Button } from "@/components/ui/Button";
 import { CoworkerChatView, type Coworker, type Project } from "./CoworkerChatView";
 
-export function CoworkerChatPage() {
-  const { coworkerId } = useParams<{ coworkerId: string }>();
+type CoworkerChatPageProps = {
+  coworkerId?: string;
+  onBack?: () => void;
+};
+
+export function CoworkerChatPage({ coworkerId: propCoworkerId, onBack }: CoworkerChatPageProps = {}) {
+  const { coworkerId: routeCoworkerId } = useParams<{ coworkerId: string }>();
+  const coworkerId = propCoworkerId ?? routeCoworkerId;
   const navigate = useNavigate();
+  const handleBack = () => {
+    if (onBack) {
+      onBack();
+    } else {
+      navigate("/coworkers");
+    }
+  };
 
   const [coworker, setCoworker] = useState<Coworker | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
@@ -142,7 +155,7 @@ export function CoworkerChatPage() {
             <Button variant="outline" onClick={() => void loadData()}>
               <RefreshCw size={14} className="mr-1.5" /> Retry
             </Button>
-            <Button onClick={() => navigate("/coworkers")}>
+            <Button onClick={handleBack}>
               <ArrowLeft size={14} className="mr-1.5" /> Back to Coworkers
             </Button>
           </div>
@@ -161,7 +174,7 @@ export function CoworkerChatPage() {
         onRefreshCoworkers={handleRefreshCoworker}
         onRefreshProjects={handleRefreshProjects}
         onOpenSettings={() => setEditing((v) => !v)}
-        onBack={() => navigate("/coworkers")}
+        onBack={handleBack}
       />
 
       {/* Coworker Profile & Settings Modal */}

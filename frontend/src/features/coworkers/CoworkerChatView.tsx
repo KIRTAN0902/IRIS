@@ -153,6 +153,14 @@ export function CoworkerChatView({
   const [newRemoteBranch, setNewRemoteBranch] = useState("main");
   const [newRemoteCompanionUrl, setNewRemoteCompanionUrl] = useState("");
   const [recoveringWs, setRecoveringWs] = useState(false);
+  const [devStatus, setDevStatus] = useState<{
+    status: string;
+    availability: boolean;
+    message?: string;
+    companion_url?: string | null;
+    runtime?: { available?: boolean; status?: string; error?: string | null };
+  } | null>(null);
+  const [resumingTaskId, setResumingTaskId] = useState<string | null>(null);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const recognitionRef = useRef<any>(null);
@@ -175,8 +183,36 @@ export function CoworkerChatView({
 
   const isCodingCoworker = useMemo(() => {
     const role = (coworker.role || "").toLowerCase();
-    return role.includes("coding") || role === "developer" || role === "software developer";
-  }, [coworker.role]);
+    const name = (coworker.name || "").toLowerCase();
+    return role.includes("coding") || role.includes("software") || role === "developer" || name === "developer";
+  }, [coworker.role, coworker.name]);
+
+  const fetchDeveloperStatus = useCallback(async () => {
+    if (!isCodingCoworker) return;
+    try {
+      const res = await api.get<typeof devStatus>("/coworkers/developer/status");
+      setDevStatus(res);
+    } catch {
+      setDevStatus({ status: "unavailable", availability: false, message: "Unable to query Developer runtime status." });
+    }
+  }, [isCodingCoworker]);
+
+  useEffect(() => {
+    void fetchDeveloperStatus();
+  }, [fetchDeveloperStatus]);
+
+  const handleResumeTask = async (taskId: string) => {
+    setResumingTaskId(taskId);
+    try {
+      await api.post(`/coworkers/tasks/${taskId}/run`);
+      await fetchMessages();
+      await onRefreshCoworkers();
+    } catch (err) {
+      console.error("Failed to resume interrupted task:", err);
+    } finally {
+      setResumingTaskId(null);
+    }
+  };
 
   const activeProject = useMemo(() => {
     return projects.find((p) => p.id === activeProjectId) ?? null;
@@ -289,6 +325,7 @@ export function CoworkerChatView({
         message: text,
         project_id: activeProjectId,
         workspace_id: executionTarget === "remote" ? selectedRemoteWorkspaceId : undefined,
+        execution_target: isCodingCoworker ? executionTarget : undefined,
         engine: isCodingCoworker ? selectedEngine : undefined,
       });
       await fetchMessages();
@@ -797,17 +834,39 @@ export function CoworkerChatView({
 
             {/* Remote Cloud Endpoint & Status */}
             <div className="rounded-xl border border-line bg-ops-panel p-3.5 space-y-2 text-xs">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <span className="font-semibold text-ink flex items-center gap-1.5">
                   <Cloud size={13} className="text-emerald-700" /> Remote Companion
                 </span>
-                <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-800">
-                  Ready (https://irisforgecode.dpdns.org)
-                </span>
+                {(() => {
+                  const runtimeUp = devStatus?.runtime?.available;
+                  const statusText = devStatus
+                    ? runtimeUp
+                      ? `Connected (${devStatus.companion_url || "remote"})`
+                      : `Offline (${devStatus.companion_url || "remote"})`
+                    : "Checking runtime...";
+                  const badgeClass = runtimeUp
+                    ? "bg-emerald-100 text-emerald-800"
+                    : "bg-amber-100 text-amber-800";
+                  return (
+                    <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${badgeClass}`}>
+                      {statusText}
+                    </span>
+                  );
+                })()}
               </div>
               <p className="text-[11px] text-ink-dim">
-                Permanent Cloudflare Tunnel connected to Google Colab / Docker container.
+                {devStatus?.message || "Permanent Cloudflare Tunnel connected to Google Colab companion."}
               </p>
+              <div className="flex items-center justify-end">
+                <button
+                  type="button"
+                  onClick={() => void fetchDeveloperStatus()}
+                  className="text-[11px] text-ai hover:underline font-medium cursor-pointer inline-flex items-center gap-1"
+                >
+                  <RefreshCw size={11} /> Refresh Live Health
+                </button>
+              </div>
               {remoteWorkspaces.length > 0 && (
                 <div className="pt-2 border-t border-line/60 flex items-center justify-between text-[11px]">
                   <span className="text-ink-dim">Sandbox: {remoteWorkspaces[0].name} ({remoteWorkspaces[0].branch})</span>
@@ -993,11 +1052,34 @@ export function CoworkerChatView({
                       </div>
                     )}
 
-                    {/* Error display */}
-                    {turn.error && (
-                      <div className="flex items-start gap-2 rounded-xl bg-red-50 p-3 text-xs text-red-800 border border-red-200">
-                        <AlertCircle size={15} className="mt-0.5 shrink-0" />
-                        <span>{turn.error}</span>
+                    {/* Error display & Interrupted recovery */}
+                    {(turn.error || turn.status === "interrupted" || turn.status === "completed_with_issues") && (
+                      <div className={`flex flex-col gap-2 rounded-xl p-3 text-xs border ${
+                        turn.status === "interrupted" || turn.status === "completed_with_issues"
+                          ? "bg-amber-50 text-amber-900 border-amber-200"
+                          : "bg-red-50 text-red-800 border-red-200"
+                      }`}>
+                        <div className="flex items-start gap-2">
+                          <AlertCircle size={15} className="mt-0.5 shrink-0" />
+                          <span>
+                            {turn.error || (turn.status === "completed_with_issues"
+                              ? "Task completed with warnings; review output and diff carefully."
+                              : "Task execution was interrupted.")}
+                          </span>
+                        </div>
+                        {turn.status === "interrupted" && turn.task_id && (
+                          <div className="flex justify-end">
+                            <Button
+                              variant="outline"
+                              disabled={resumingTaskId === turn.task_id}
+                              onClick={() => void handleResumeTask(turn.task_id!)}
+                              className="h-7 px-2.5 text-xs bg-white"
+                            >
+                              <RefreshCw size={12} className={`mr-1 ${resumingTaskId === turn.task_id ? "animate-spin" : ""}`} />
+                              {resumingTaskId === turn.task_id ? "Resuming..." : "Resume Interrupted Task"}
+                            </Button>
+                          </div>
+                        )}
                       </div>
                     )}
 

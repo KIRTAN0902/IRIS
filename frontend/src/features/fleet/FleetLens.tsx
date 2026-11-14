@@ -192,7 +192,7 @@ export function FleetLens() {
               </div>
             }
           >
-            <CoworkerChatPage />
+            <CoworkerChatPage coworkerId={selectedCoworkerId} onBack={() => setSelectedCoworkerId(null)} />
           </Suspense>
         </div>
       </div>

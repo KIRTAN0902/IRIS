@@ -12,6 +12,7 @@ The specialized coworkers are registered, managed extensions under IRIS Core:
 from __future__ import annotations
 
 import os
+import shutil
 from datetime import datetime, timezone
 from typing import Any
 import uuid
@@ -20,8 +21,28 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.logging import get_logger
-from app.models.coworker import Coworker, CoworkerTask
+from app.models.coworker import (
+    Coworker,
+    CoworkerApproval,
+    CoworkerEvent,
+    CoworkerSession,
+    CoworkerTask,
+)
+from app.models.remote_workspace import RemoteWorkspace
 from app.models.user import User
+
+_DEVELOPER_ALIAS_VALUES = {
+    "developer",
+    "coding coworker",
+    "coding co-worker",
+    "software developer",
+    "software engineering",
+}
+
+
+def is_developer_coworker_row(c: Coworker) -> bool:
+    """Return True if a Coworker row represents a canonical or legacy Developer coworker."""
+    return (c.name or "").strip().lower() in _DEVELOPER_ALIAS_VALUES or (c.role or "").strip().lower() in _DEVELOPER_ALIAS_VALUES
 
 logger = get_logger("iris.coworkers.registry")
 
@@ -214,14 +235,76 @@ def evaluate_coworker_availability(
 
     # 2. Domain-specific genuine availability checks
     if slug == "developer":
-        # Check execution environment (antigravity, codex, or companion URL)
-        has_remote = bool(os.getenv("REMOTE_COMPANION_URL"))
-        has_cli = bool(os.getenv("ANTIGRAVITY_PATH") or os.getenv("CODEX_PATH"))
+        remote_ws = (
+            db.query(RemoteWorkspace)
+            .filter_by(user_id=user.id)
+            .order_by(RemoteWorkspace.updated_at.desc())
+            .first()
+        )
+        companion_url = (
+            (remote_ws.companion_url if remote_ws and remote_ws.companion_url else None)
+            or os.getenv("REMOTE_COMPANION_URL")
+            or settings.remote_companion_url
+            or None
+        )
+        has_cli = bool(
+            os.getenv("ANTIGRAVITY_PATH")
+            or os.getenv("CODEX_PATH")
+            or shutil.which("agy")
+            or shutil.which("agy.exe")
+            or shutil.which("codex")
+            or shutil.which("codex.exe")
+        )
+        if remote_ws and remote_ws.status in ("offline", "failed"):
+            return {
+                "status": "unavailable",
+                "availability": False,
+                "message": (
+                    f"Google Colab Developer runtime is {remote_ws.status}"
+                    + (f" ({companion_url})" if companion_url else "")
+                    + ". Start or reconnect the Colab companion notebook before executing remote coding tasks."
+                ),
+                "execution_target": "remote",
+                "companion_url": companion_url,
+                "remote_workspace_id": remote_ws.id,
+                "remote_status": remote_ws.status,
+                "local_fallback_available": has_cli,
+            }
+        if remote_ws or companion_url:
+            return {
+                "status": "ready",
+                "availability": True,
+                "message": (
+                    f"Connected target: Google Colab companion ({companion_url})"
+                    if companion_url
+                    else "Remote workspace configured"
+                ),
+                "execution_target": "remote",
+                "companion_url": companion_url,
+                "remote_workspace_id": remote_ws.id if remote_ws else None,
+                "remote_status": remote_ws.status if remote_ws else "configured",
+                "local_fallback_available": has_cli,
+            }
+        if has_cli:
+            return {
+                "status": "ready",
+                "availability": True,
+                "message": "Ready for local repository analysis, implementation, and git operations",
+                "execution_target": "local",
+                "companion_url": None,
+                "remote_workspace_id": None,
+                "remote_status": None,
+                "local_fallback_available": True,
+            }
         return {
-            "status": "ready",
-            "availability": True,
-            "message": "Ready for repository analysis, implementation, and git operations",
-            "execution_target": "remote" if has_remote else "local",
+            "status": "needs_setup",
+            "availability": False,
+            "message": "Configure Google Colab companion URL or local coding CLI to enable Developer execution.",
+            "execution_target": "none",
+            "companion_url": None,
+            "remote_workspace_id": None,
+            "remote_status": None,
+            "local_fallback_available": False,
         }
 
     elif slug == "workspace":
@@ -331,7 +414,26 @@ def ensure_specialized_coworkers(db: Session, user: User) -> list[Coworker]:
         coworker_id = get_coworker_uuid(user.id, slug)
         existing = db.query(Coworker).filter_by(id=coworker_id, user_id=user.id).first()
 
-        if existing is None:
+        duplicates: list[Coworker] = []
+        if slug == "developer":
+            all_user_rows = db.query(Coworker).filter_by(user_id=user.id).all()
+            dev_rows = [r for r in all_user_rows if is_developer_coworker_row(r)]
+            if existing is None and dev_rows:
+                # Prefer row already bound to a workspace or project, else earliest created
+                dev_rows_sorted = sorted(
+                    dev_rows,
+                    key=lambda r: (
+                        0 if r.workspace_id else 1,
+                        0 if r.project_id else 1,
+                        r.created_at or datetime.min.replace(tzinfo=timezone.utc),
+                    ),
+                )
+                primary = dev_rows_sorted[0]
+                existing = primary
+                duplicates = [r for r in dev_rows if r.id != primary.id]
+            else:
+                duplicates = [r for r in dev_rows if r.id != coworker_id]
+        elif existing is None:
             # Check by role/name in case ID differs
             existing = (
                 db.query(Coworker)
@@ -359,12 +461,34 @@ def ensure_specialized_coworkers(db: Session, user: User) -> list[Coworker]:
             existing = c
         else:
             # Sync metadata to ensure canonical source of truth
+            existing.name = spec["name"]
+            existing.role = spec["role"]
             existing.description = spec["description"]
             existing.specialisation = spec["specialisation"]
             existing.responsibilities = spec["responsibilities"]
             existing.system_instructions = spec["system_instructions"]
             existing.allowed_capabilities = spec["allowed_capabilities"]
             existing.permission_profile = spec["permission_profile"]
+
+        for dup in duplicates:
+            if not existing.workspace_id and dup.workspace_id:
+                existing.workspace_id = dup.workspace_id
+            if not existing.project_id and dup.project_id:
+                existing.project_id = dup.project_id
+            db.query(CoworkerTask).filter_by(coworker_id=dup.id).update(
+                {"coworker_id": existing.id}, synchronize_session=False
+            )
+            db.query(CoworkerSession).filter_by(coworker_id=dup.id).update(
+                {"coworker_id": existing.id}, synchronize_session=False
+            )
+            db.query(CoworkerEvent).filter_by(coworker_id=dup.id).update(
+                {"coworker_id": existing.id}, synchronize_session=False
+            )
+            db.query(CoworkerApproval).filter_by(coworker_id=dup.id).update(
+                {"coworker_id": existing.id}, synchronize_session=False
+            )
+            db.delete(dup)
+            logger.info("Consolidated duplicate %s coworker row %s into %s", slug, dup.id, existing.id)
 
         coworkers.append(existing)
 
