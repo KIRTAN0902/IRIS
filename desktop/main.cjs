@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Tray, Menu, globalShortcut, ipcMain, shell, Notification, protocol, net, dialog } = require('electron');
+const { app, BrowserWindow, Tray, Menu, globalShortcut, ipcMain, shell, Notification, protocol, net, dialog, powerMonitor } = require('electron');
 const path = require('path');
 const os = require('os');
 const http = require('http');
@@ -199,6 +199,7 @@ function createWindow() {
       nodeIntegration: false,
       contextIsolation: true,
       spellcheck: true,
+      backgroundThrottling: false,
     },
   });
 
@@ -326,6 +327,107 @@ function writeSecureSentinel(source = 'electron_global') {
   }
 }
 
+function getLocalDeviceKey() {
+  try {
+    const keyFile = path.join(getSecureSentinelDir(), 'device.key');
+    if (fs.existsSync(keyFile)) {
+      return fs.readFileSync(keyFile, 'utf-8').trim();
+    }
+  } catch (e) {}
+  return process.env.IRIS_COMPANION_SECRET || '';
+}
+
+function postLocalBackendJson(apiPath, bodyObj = {}) {
+  try {
+    const postData = JSON.stringify(bodyObj);
+    const headers = {
+      'Content-Type': 'application/json',
+      'Content-Length': Buffer.byteLength(postData),
+    };
+    const devKey = getLocalDeviceKey();
+    if (devKey) headers['X-Computer-Auth-Token'] = devKey;
+
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port: 8000,
+        path: apiPath,
+        method: 'POST',
+        headers,
+        timeout: 3000,
+      },
+      (res) => {
+        res.resume();
+        log(`POST ${apiPath} -> status ${res.statusCode}`);
+      }
+    );
+    req.on('error', (err) => log(`POST ${apiPath} error: ${err.message}`));
+    req.write(postData);
+    req.end();
+  } catch (err) {
+    log(`postLocalBackendJson(${apiPath}) failed: ${err}`);
+  }
+}
+
+let wakeWordPausedByUser = false;
+let wakeStreamReq = null;
+let wakeStreamRetryTimer = null;
+
+function startWakeWordEventStream() {
+  if (isQuitting) return;
+  try {
+    if (wakeStreamReq) {
+      try { wakeStreamReq.destroy(); } catch {}
+      wakeStreamReq = null;
+    }
+    const req = http.get(
+      {
+        hostname: '127.0.0.1',
+        port: 8000,
+        path: '/api/voice/wake-word/stream',
+        headers: { Accept: 'text/event-stream' },
+      },
+      (res) => {
+        if (res.statusCode !== 200) {
+          res.resume();
+          wakeStreamRetryTimer = setTimeout(startWakeWordEventStream, 4000);
+          return;
+        }
+        let buf = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          buf += chunk;
+          const lines = buf.split('\n');
+          buf = lines.pop() || '';
+          for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (!line.startsWith('data:')) continue;
+            try {
+              const evt = JSON.parse(line.slice(5).trim());
+              if (evt && evt.type === 'wake_detected') {
+                log(`Wake-word detected by companion stream (command="${evt.command_text || ''}")`);
+                showWindow();
+                if (mainWindow && !mainWindow.isDestroyed()) {
+                  mainWindow.webContents.send('wake-word-detected', evt);
+                }
+              }
+            } catch {}
+          }
+        });
+        res.on('end', () => {
+          if (!isQuitting) wakeStreamRetryTimer = setTimeout(startWakeWordEventStream, 3000);
+        });
+      }
+    );
+    req.on('error', () => {
+      if (!isQuitting) wakeStreamRetryTimer = setTimeout(startWakeWordEventStream, 4000);
+    });
+    wakeStreamReq = req;
+  } catch {
+    if (!isQuitting) wakeStreamRetryTimer = setTimeout(startWakeWordEventStream, 4000);
+  }
+}
+
 function resetEmergencyKillSwitch() {
   log('[EMERGENCY KILL SWITCH] Resetting kill switch...');
   // 1. Remove sentinel file safely
@@ -340,34 +442,8 @@ function resetEmergencyKillSwitch() {
     log(`Warning: Failed to remove emergency signal file: ${err.message}`);
   }
 
-  // 2. HTTP dispatch to backend with companion auth token
-  try {
-    const postData = JSON.stringify({});
-    const req = http.request(
-      {
-        hostname: '127.0.0.1',
-        port: 8000,
-        path: '/api/computer/kill-switch/reset',
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(postData),
-          'X-Computer-Auth-Token': 'iris_colab_secret_2026',
-        },
-        timeout: 3000,
-      },
-      (res) => {
-        log(`Kill switch reset HTTP response: status ${res.statusCode}`);
-      }
-    );
-    req.on('error', (err) => {
-      log(`Kill switch reset HTTP request error: ${err.message}`);
-    });
-    req.write(postData);
-    req.end();
-  } catch (err) {
-    log(`Kill switch reset invocation error: ${err}`);
-  }
+  // 2. HTTP dispatch to backend with local device key token
+  postLocalBackendJson('/api/computer/kill-switch/reset', {});
 }
 
 function triggerEmergencyKillSwitch(source = 'electron_global') {
@@ -448,6 +524,32 @@ function createTray() {
       label: '🚨 EMERGENCY KILL-SWITCH (Ctrl+Alt+K)',
       type: 'normal',
       click: () => triggerEmergencyKillSwitch('tray_menu'),
+    },
+    {
+      label: 'Pause / Resume "Hey IRIS" Wake-Word',
+      type: 'checkbox',
+      checked: !wakeWordPausedByUser,
+      click: (menuItem) => {
+        wakeWordPausedByUser = !menuItem.checked;
+        postLocalBackendJson('/api/voice/wake-word/configure', { paused: wakeWordPausedByUser });
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('wake-word-toggled', { paused: wakeWordPausedByUser });
+        }
+      },
+    },
+    {
+      label: 'Start IRIS at Windows Login',
+      type: 'checkbox',
+      checked: Boolean(app.getLoginItemSettings().openAtLogin),
+      click: (menuItem) => {
+        const enable = Boolean(menuItem.checked);
+        app.setLoginItemSettings({
+          openAtLogin: enable,
+          path: process.execPath,
+          args: [REPO_ROOT],
+        });
+        log(`Updated Windows auto-start login item: ${enable}`);
+      },
     },
     { type: 'separator' },
     {
@@ -587,6 +689,28 @@ ipcMain.handle('computer-reset-kill-switch', async (event) => {
   return true;
 });
 
+ipcMain.handle('desktop-get-status', async (event) => {
+  if (!isTrustedIpcSender(event)) return null;
+  const backendUp = await checkUrl(BACKEND_URL);
+  return {
+    backendUp,
+    autoStart: Boolean(app.getLoginItemSettings().openAtLogin),
+    wakeWordPaused: wakeWordPausedByUser,
+    platform: process.platform,
+  };
+});
+
+ipcMain.handle('desktop-set-autostart', async (event, enabled) => {
+  if (!isTrustedIpcSender(event)) return false;
+  const enable = Boolean(enabled);
+  app.setLoginItemSettings({
+    openAtLogin: enable,
+    path: process.execPath,
+    args: [REPO_ROOT],
+  });
+  return Boolean(app.getLoginItemSettings().openAtLogin);
+});
+
 app.whenReady().then(() => {
   // Register custom protocol handler for native iris://app execution
   protocol.handle('iris', async (request) => {
@@ -640,6 +764,7 @@ app.whenReady().then(() => {
 
   createWindow();
   createTray();
+  startWakeWordEventStream();
 
   globalShortcut.register('Alt+I', () => {
     toggleWindow();
@@ -664,6 +789,22 @@ app.whenReady().then(() => {
     triggerEmergencyKillSwitch('global_shortcut_pause');
   });
 
+  // Pause wake-word & active computer session if Windows workstation locks
+  try {
+    powerMonitor.on('lock-screen', () => {
+      log('Workstation locked: pausing wake-word listener for privacy.');
+      postLocalBackendJson('/api/voice/wake-word/configure', { paused: true });
+    });
+    powerMonitor.on('unlock-screen', () => {
+      log('Workstation unlocked: restoring wake-word preference (paused=' + wakeWordPausedByUser + ').');
+      if (!wakeWordPausedByUser) {
+        postLocalBackendJson('/api/voice/wake-word/configure', { paused: false });
+      }
+    });
+  } catch (err) {
+    log('powerMonitor listener registration failed: ' + err.message);
+  }
+
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
     else showWindow();
@@ -674,6 +815,11 @@ app.on('before-quit', () => {
   isQuitting = true;
   if (watchdogTimer) clearInterval(watchdogTimer);
   if (distWatcher) distWatcher.close();
+  if (wakeStreamRetryTimer) clearTimeout(wakeStreamRetryTimer);
+  if (wakeStreamReq) {
+    try { wakeStreamReq.destroy(); } catch {}
+    wakeStreamReq = null;
+  }
   clearTimeout(rendererRecoveryResetTimer);
 });
 

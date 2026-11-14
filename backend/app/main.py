@@ -52,10 +52,17 @@ async def lifespan(app: FastAPI):
     from app.coding.persistence import persist_headless_loop, persist_headless_sessions
     from app.services.agy_bridge import agy_manager
     from app.services.mesh_relay_service import relay_daemon
+    from app.voice.wake_word import wake_word_service
 
     agy_manager.start(asyncio.get_running_loop())
     session_persistence_task = asyncio.create_task(persist_headless_loop())
     await relay_daemon.start()
+    try:
+        import os
+        if os.name == "nt":
+            wake_word_service.start(spawn_worker=True)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("wake_word_startup_skipped error=%s", exc)
 
     # Durable knowledge jobs run off the request path and survive restarts via
     # leased database rows. Serverless deployments never start this loop and
@@ -90,6 +97,10 @@ async def lifespan(app: FastAPI):
     await agy_manager.shutdown()
     headless_manager.shutdown()
     await relay_daemon.stop()
+    try:
+        wake_word_service.stop()
+    except Exception:
+        pass
 
 
 def create_app() -> FastAPI:

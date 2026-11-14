@@ -16,9 +16,12 @@ from pydantic import BaseModel, Field
 from app.ai import voice
 from app.api.deps import current_user
 from app.core.config import settings
+from app.core.database import get_db
 from app.core.errors import AppError
 from app.core.logging import get_logger
 from app.models.user import User
+from app.voice.wake_word import list_input_microphones, wake_word_service
+from sqlalchemy.orm import Session
 
 logger = get_logger("iris.api.voice")
 
@@ -348,3 +351,152 @@ async def voice_live_websocket(
             await websocket.close(code=status.WS_1011_INTERNAL_ERROR)
         except Exception:
             pass
+
+
+# --- Local 'HEY IRIS' Wake-Word Endpoints ------------------------------------
+
+
+class WakeWordConfigureIn(BaseModel):
+    enabled: bool | None = None
+    paused: bool | None = None
+    sensitivity: float | None = Field(default=None, ge=0.25, le=0.99)
+    microphone_id: str | None = None
+
+
+class WakeWordTriggerIn(BaseModel):
+    transcript: str = Field(default="hey iris")
+    confidence: float = Field(default=0.95, ge=0.0, le=1.0)
+    execute_command: bool = Field(default=True)
+
+
+class WakeWordStateIn(BaseModel):
+    state: str = Field(..., description="standby | listening | thinking | speaking | paused | disabled | error")
+    reason: str | None = None
+
+
+@router.get("/microphones")
+def get_microphones(_: User = Depends(current_user)) -> dict:
+    """List available Windows microphone input devices."""
+    mics = list_input_microphones()
+    return {"microphones": mics, "count": len(mics)}
+
+
+@router.get("/wake-word/status")
+def wake_word_status(_: User = Depends(current_user)) -> dict:
+    """Return offline 'HEY IRIS' wake-word state, privacy indicators, mic selection, and telemetry."""
+    return wake_word_service.get_status()
+
+
+@router.post("/wake-word/configure")
+def configure_wake_word(payload: WakeWordConfigureIn, _: User = Depends(current_user)) -> dict:
+    """Configure wake-word enable/disable, pause/resume, sensitivity threshold, or microphone device."""
+    return wake_word_service.configure(
+        enabled=payload.enabled,
+        paused=payload.paused,
+        sensitivity=payload.sensitivity,
+        microphone_id=payload.microphone_id,
+        spawn_worker=True,
+    )
+
+
+@router.post("/wake-word/state")
+def update_wake_word_state(payload: WakeWordStateIn, _: User = Depends(current_user)) -> dict:
+    """Synchronize the voice interaction lifecycle state across companion, backend, and sphere UI."""
+    try:
+        return wake_word_service.set_interaction_state(payload.state, reason=payload.reason)
+    except ValueError as exc:
+        raise AppError(f"Unsupported wake-word state '{payload.state}'.") from exc
+
+
+@router.post("/wake-word/trigger")
+async def trigger_wake_word(
+    payload: WakeWordTriggerIn,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Evaluate a local wake-word transcript ('HEY IRIS ...') and optionally route any trailing command through IRIS Core."""
+    eval_res = wake_word_service.evaluate_and_trigger(
+        transcript=payload.transcript,
+        confidence=payload.confidence,
+    )
+    if not eval_res.get("triggered"):
+        return {**eval_res, "executed": False}
+
+    event = eval_res.get("event") or {}
+    cmd_text = event.get("command_text")
+    if cmd_text and payload.execute_command:
+        wake_word_service.set_interaction_state("thinking", reason="executing_voice_command")
+        try:
+            from app.agent.supervisor import IrisSupervisor
+
+            sup = IrisSupervisor()
+            resp, actions = await sup.process(db=db, user=user, user_message=cmd_text)
+            wake_word_service.set_interaction_state("speaking", reason="delivering_response")
+            wake_word_service.set_interaction_state("standby", reason="turn_completed")
+            return {
+                **eval_res,
+                "executed": True,
+                "command": cmd_text,
+                "response": resp.message,
+                "actions": actions,
+            }
+        except Exception as exc:
+            wake_word_service.set_interaction_state("standby", reason="execution_failed")
+            return {**eval_res, "executed": False, "error": str(exc)}
+
+    return {**eval_res, "executed": False}
+
+
+@router.websocket("/wake-word/events")
+async def wake_word_events_ws(websocket: WebSocket) -> None:
+    """Stream real-time wake-word detections and state transitions to the UI/Electron shell."""
+    await websocket.accept()
+    loop = asyncio.get_running_loop()
+    queue = wake_word_service.subscribe(loop)
+    try:
+        await websocket.send_json({"type": "snapshot", "status": wake_word_service.get_status()})
+        while True:
+            try:
+                evt = await asyncio.wait_for(queue.get(), timeout=20.0)
+                await websocket.send_json(evt)
+            except TimeoutError:
+                await websocket.send_json({"type": "heartbeat", "state": wake_word_service.get_status()["state"]})
+    except WebSocketDisconnect:
+        pass
+    finally:
+        wake_word_service.unsubscribe(queue)
+
+
+@router.get("/wake-word/stream")
+async def wake_word_events_sse(request: Request) -> StreamingResponse:
+    """HTTP Server-Sent Events stream of wake-word transitions for Electron background companion."""
+    import json
+
+    loop = asyncio.get_running_loop()
+    queue = wake_word_service.subscribe(loop)
+
+    async def event_gen():
+        idle_ticks = 0
+        try:
+            snap = {"type": "snapshot", "status": wake_word_service.get_status()}
+            yield f"data: {json.dumps(snap)}\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    evt = await asyncio.wait_for(queue.get(), timeout=1.0)
+                    idle_ticks = 0
+                    yield f"data: {json.dumps(evt)}\n\n"
+                except TimeoutError:
+                    idle_ticks += 1
+                    if idle_ticks >= 15:
+                        idle_ticks = 0
+                        yield f"data: {json.dumps({'type': 'heartbeat', 'state': wake_word_service.get_status()['state']})}\n\n"
+        finally:
+            wake_word_service.unsubscribe(queue)
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )

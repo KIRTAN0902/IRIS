@@ -44,9 +44,15 @@ export function PersistentIrisSphere() {
     (location.pathname === "/" || location.pathname === "");
 
   const active = voice.phase !== "off";
+  const wakeActive = Boolean(voice.wakeWord?.privacy_mic_listening);
+  const wakePaused = Boolean(voice.wakeWord?.paused);
   const label =
     voice.phase === "off"
-      ? "Ready · tap to speak"
+      ? wakeActive
+        ? '"Hey IRIS" · Standby'
+        : wakePaused
+        ? '"Hey IRIS" · Paused'
+        : "Ready · tap to speak"
       : voice.phase === "paused"
       ? "Paused · tap to resume"
       : voice.phase === "listening"
@@ -138,6 +144,16 @@ export function PersistentIrisSphere() {
           )}
         />
         <span className="capitalize">{label}</span>
+        {!active && voice.wakeWord?.enabled && (
+          <button
+            type="button"
+            onClick={() => void voice.toggleWakeWordPause()}
+            className="pointer-events-auto ml-1 underline decoration-ops-line-bright underline-offset-2 text-ink-faint hover:text-ink cursor-pointer"
+            aria-label={wakePaused ? "Resume Hey IRIS wake word" : "Pause Hey IRIS wake word"}
+          >
+            {wakePaused ? "Resume Mic" : "Mute Mic"}
+          </button>
+        )}
         {active && (
           <button
             onClick={voice.end}

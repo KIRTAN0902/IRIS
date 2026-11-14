@@ -324,12 +324,55 @@ export interface VoiceStatus {
   live?: { enabled: boolean; model: string | null; voice: string | null };
 }
 
+export interface MicrophoneDevice {
+  id: string;
+  index: number;
+  name: string;
+  channels: number;
+  is_default: boolean;
+}
+
+export interface WakeWordStatus {
+  wake_phrase: string;
+  offline: boolean;
+  enabled: boolean;
+  paused: boolean;
+  state: "disabled" | "standby" | "listening" | "thinking" | "speaking" | "paused" | "error";
+  sensitivity: number;
+  cooldown_seconds: number;
+  selected_microphone: string | null;
+  available_microphones: MicrophoneDevice[];
+  privacy_mic_listening: boolean;
+  telemetry: {
+    wake_count: number;
+    false_reject_count: number;
+    mic_error_count: number;
+    mic_reconnect_count: number;
+    avg_wake_latency_ms: number;
+    last_wake_at: string | null;
+    backend_rss_mb: number;
+    wake_worker_rss_mb: number;
+    wake_worker_running: boolean;
+  };
+  last_error: string | null;
+}
+
 export const voiceApi = {
   status: () => api.get<VoiceStatus>("/voice/status"),
   transcribe: (audio: Blob) => api.postBlob<{ text: string }>("/voice/transcribe", audio),
   speak: (text: string) => api.postForBlob("/voice/speak", { text }),
   /** Raw 16-bit mono PCM streamed as it is generated; rate in the X-Sample-Rate header. */
   speakStream: (text: string) => api.postForStream("/voice/speak/stream", { text }),
+  wakeWordStatus: () => api.get<WakeWordStatus>("/voice/wake-word/status"),
+  configureWakeWord: (payload: {
+    enabled?: boolean;
+    paused?: boolean;
+    sensitivity?: number;
+    microphone_id?: string;
+  }) => api.post<WakeWordStatus>("/voice/wake-word/configure", payload),
+  setWakeWordState: (state: string, reason?: string) =>
+    api.post<WakeWordStatus>("/voice/wake-word/state", { state, reason }),
+  microphones: () => api.get<{ microphones: MicrophoneDevice[]; count: number }>("/voice/microphones"),
 };
 
 // --- Memories & Context Layer ------------------------------------------------

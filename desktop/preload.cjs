@@ -10,6 +10,18 @@ contextBridge.exposeInMainWorld('irisDesktop', {
   selectProjectDirectory: () => ipcRenderer.invoke('coding-select-directory'),
   triggerKillSwitch: (source) => ipcRenderer.invoke('computer-trigger-kill-switch', source),
   resetKillSwitch: () => ipcRenderer.invoke('computer-reset-kill-switch'),
+  getDesktopStatus: () => ipcRenderer.invoke('desktop-get-status'),
+  setAutoStart: (enabled) => ipcRenderer.invoke('desktop-set-autostart', Boolean(enabled)),
+  onWakeWordToggled: (callback) => {
+    const handler = (_event, data) => callback(data);
+    ipcRenderer.on('wake-word-toggled', handler);
+    return () => ipcRenderer.removeListener('wake-word-toggled', handler);
+  },
+  onWakeWordDetected: (callback) => {
+    const handler = (_event, data) => callback(data);
+    ipcRenderer.on('wake-word-detected', handler);
+    return () => ipcRenderer.removeListener('wake-word-detected', handler);
+  },
   onKillSwitchEngaged: (callback) => {
     const handler = (_event, data) => callback(data);
     ipcRenderer.on('computer-kill-switch-engaged', handler);
