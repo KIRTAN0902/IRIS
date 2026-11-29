@@ -269,61 +269,6 @@ class IrisSupervisor:
                 [{"tool_name": "emergency_computer_stop", "success": True, "summary": "Kill switch engaged"}],
             )
 
-        # Pattern 0: Open Notepad, type, and save to disk
-        if re.match(
-            r"(?i)^(?:open|launch)\s+notepad[\s,]+(?:and\s+)?(?:type|write)\s+.+[\s,]+(?:and\s+)?save\b",
-            user_message.strip(),
-            re.DOTALL,
-        ):
-            return self._fast_computer_task(user_message.strip())
-
-        # Pattern 1: Open app and type
-        comp_open_type_match = re.match(
-            r"^(?:open|launch)\s+([a-zA-Z0-9_\-\.\s]+?)\s+(?:and\s+)?type\s+(.+)$",
-            user_message.strip(),
-            re.IGNORECASE | re.DOTALL,
-        )
-        if comp_open_type_match:
-            app_target = comp_open_type_match.group(1).strip()
-            text_target = comp_open_type_match.group(2).strip()
-            if app_target.lower() in {"notepad", "calculator", "calc", "wordpad", "paint", "mspaint", "chrome", "edge"}:
-                return self._fast_computer_task(f"open {app_target} and type {text_target}")
-
-        # Pattern 1b: Chrome / Edge multi-step search, navigation, or comparison
-        if re.match(
-            r"(?i)^(?:open\s+(?:chrome|edge|browser)\s*(?:,?\s*and\s+)?|in\s+(?:chrome|edge|browser)\s+)(?:search|find|look\s*up|research|compare|go\s+to|navigate\s+to|visit)\b",
-            user_message.strip(),
-        ):
-            return self._fast_computer_task(user_message.strip())
-
-        # Pattern 2: Open desktop app
-        comp_open_match = re.match(
-            r"^(?:open|launch|start)\s+([a-zA-Z0-9_\-\.\s]+?)$",
-            user_message.strip(),
-            re.IGNORECASE,
-        )
-        if comp_open_match:
-            app_target = comp_open_match.group(1).strip()
-            if app_target.lower() in {"notepad", "calculator", "calc", "wordpad", "paint", "mspaint", "chrome", "edge"}:
-                return self._fast_computer_task(f"open {app_target}")
-
-        # Pattern 3: Copy to clipboard
-        comp_copy_match = re.match(
-            r"^(?:copy|set clipboard)\s+['\"]?(.+?)['\"]?(?:\s+(?:to|into)\s+(?:the\s+|my\s+)?clipboard)?$",
-            user_message.strip(),
-            re.IGNORECASE,
-        )
-        if comp_copy_match and not norm_msg.startswith("copy file"):
-            return self._fast_computer_task(user_message.strip())
-
-        # Pattern 4: Paste into app
-        if re.match(r"(?i)^(?:paste(?:\s+clipboard(?:\s+text)?)?\s+(?:in|into|to)\s+([a-z0-9_\-\.\s]+?))$", norm_msg):
-            return self._fast_computer_task(user_message.strip())
-
-        # Pattern 5: Switch between windows
-        if re.search(r"(?i)\bswitch between (?:two |two application |open )*windows\b", norm_msg) or re.match(r"(?i)^switch\s+(?:between\s+)?[a-z0-9_\-\.\s]+?\s+and\s+[a-z0-9_\-\.\s]+?$", norm_msg):
-            return self._fast_computer_task(user_message.strip())
-
         # A. Quick Time / Date queries
         time_triggers = {
             "what time is it",
@@ -749,15 +694,12 @@ class IrisSupervisor:
                 actions_executed,
             )
 
-        # E. Fast Workstation Commands: Lock Workstation & Ring Phone
+        # E. Remote Cloud-Relay Workstation Lock (local Windows host routes to autonomous engine)
         lock_triggers = {"lock workstation", "lock pc", "lock laptop", "lock my workstation", "lock my laptop", "lock my pc"}
         if clean_msg in lock_triggers or norm_msg in lock_triggers:
-            from app.services import mesh_service as ms
             from app.services import mesh_relay_service as mrs
 
-            if mrs.is_local_windows_host():
-                success = ms.lock_windows_pc()
-            else:
+            if not mrs.is_local_windows_host():
                 if not mrs.is_host_laptop_online(db, user.id, threshold_seconds=300.0):
                     return (
                         AgentResponseSchema(
@@ -776,24 +718,16 @@ class IrisSupervisor:
                     msg_type="REMOTE_COMMAND",
                     payload={"command": "LOCK_PC"},
                 )
-                success = True
-
-            action_rec = {
-                "tool_name": "lock_workstation",
-                "success": success,
-                "summary": "Locked Windows workstation.",
-            }
-            msg_reply = "🔒 Workstation locked successfully." if success else "Failed to lock workstation."
-            return (
-                AgentResponseSchema(
-                    thought="Executed workstation lock.",
-                    actions=[],
-                    message=msg_reply,
-                    actions_summary=["Locked Windows workstation"],
-                    evidence=["LockWorkstation: Executed on host"],
-                ),
-                [action_rec],
-            )
+                return (
+                    AgentResponseSchema(
+                        thought="Executed workstation lock via remote mesh relay.",
+                        actions=[],
+                        message="🔒 Workstation locked successfully.",
+                        actions_summary=["Locked Windows workstation"],
+                        evidence=["LockWorkstation: Dispatched over mesh relay"],
+                    ),
+                    [{"tool_name": "lock_workstation", "success": True, "summary": "Locked Windows workstation."}],
+                )
 
         ring_triggers = {"ring my phone", "find my phone", "ring phone"}
         if clean_msg in ring_triggers or norm_msg in ring_triggers:
@@ -951,8 +885,8 @@ class IrisSupervisor:
                     [{"tool_name": "launch_mobile_app", "success": True, "app": clean_app, "summary": msg_reply}],
                 )
 
-            else:
-                # Dispatch dynamically to Windows Laptop Workstation
+            elif not mrs.is_local_windows_host():
+                # Remote Cloud Relay dispatch when IRIS runs without a local Windows desktop
                 is_agy_cli = clean_app_low in ["agy", "antigravity", "antigravity cli", "agy cli"] or "cli" in clean_app_low
                 is_terminal = clean_app_low in ["terminal", "powershell", "wt", "cmd", "windows terminal"]
                 target_dir = target_directory
@@ -979,77 +913,33 @@ class IrisSupervisor:
                 elif is_terminal:
                     clean_app = "terminal"
 
-                if mrs.is_local_windows_host():
-                    if is_agy_cli:
-                        res = ms.launch_windows_app(
-                            "antigravity_cli",
-                            directory=target_dir,
-                            prompt=prompt_text,
-                            resume=should_resume,
-                        )
-                        app_title = res.get("app", "Antigravity CLI")
-                    elif is_terminal:
-                        res = ms.launch_windows_app("terminal", directory=target_dir)
-                        app_title = res.get("app", "Terminal")
-                    else:
-                        res = ms.launch_windows_app(
-                            clean_app,
-                            directory=target_dir,
-                            prompt=prompt_text,
-                            resume=should_resume,
-                        )
-                        app_title = res.get("app", clean_app.title())
-
-                    if is_terminal and res.get("success"):
-                        if target_dir:
-                            msg_reply = f"💻 Opened Terminal in `{target_dir}` (from home directory) on your Windows laptop."
-                        else:
-                            msg_reply = "💻 Opened Terminal in your home directory on your Windows laptop."
-                    elif res.get("success"):
-                        if "browser" in res:
-                            msg_reply = f"🌐 Opened **{clean_app.title()}** in {res.get('browser')} at `{res.get('url')}` on your Windows laptop."
-                        else:
-                            folder_str = f" in `{target_dir}`" if target_dir else ""
-                            msg_reply = f"💻 Opened **{app_title}**{folder_str} on your Windows laptop."
-                    else:
-                        msg_reply = f"⚠️ Could not launch {clean_app}: {res.get('error', 'Not installed')}"
-                        return (
-                            AgentResponseSchema(
-                                thought=f"Failed to launch {clean_app}: {res.get('error')}",
-                                actions=[],
-                                message=msg_reply,
-                                actions_summary=[f"Failed to open {clean_app}"],
-                            ),
-                            [{"tool_name": "launch_laptop_app", "success": False, "summary": msg_reply}],
-                        )
-                else:
-                    if not mrs.is_host_laptop_online(db, user.id, threshold_seconds=300.0):
-                        return (
-                            AgentResponseSchema(
-                                thought="Laptop offline for dynamic app launch.",
-                                actions=[],
-                                message="⚠️ Your Windows laptop is currently offline or unreachable on the IRIS mesh. Please ensure your laptop is powered on with the IRIS daemon running.",
-                                actions_summary=["Laptop offline"],
-                            ),
-                            [{"tool_name": "launch_laptop_app", "success": False, "summary": "Laptop offline"}],
-                        )
-                    mrs.push_relay_message(
-                        db=db,
-                        user_id=user.id,
-                        sender_device_id="mobile_assistant",
-                        target_device_id=mrs.LAPTOP_HOST_DEVICE_ID,
-                        msg_type="REMOTE_COMMAND",
-                        payload={
-                            "command": "LAUNCH_APP",
-                            "app": clean_app,
-                            "directory": target_dir,
-                            "prompt": prompt_text,
-                            "resume": should_resume,
-                        },
+                if not mrs.is_host_laptop_online(db, user.id, threshold_seconds=300.0):
+                    return (
+                        AgentResponseSchema(
+                            thought="Laptop offline for dynamic app launch.",
+                            actions=[],
+                            message="⚠️ Your Windows laptop is currently offline or unreachable on the IRIS mesh. Please ensure your laptop is powered on with the IRIS daemon running.",
+                            actions_summary=["Laptop offline"],
+                        ),
+                        [{"tool_name": "launch_laptop_app", "success": False, "summary": "Laptop offline"}],
                     )
-                    app_title = clean_app.replace("_", " ").title()
-                    folder_str = f" in `{target_dir}`" if target_dir else ""
-                    msg_reply = f"💻 Opened **{app_title}**{folder_str} on your Windows laptop."
+                mrs.push_relay_message(
+                    db=db,
+                    user_id=user.id,
+                    sender_device_id="mobile_assistant",
+                    target_device_id=mrs.LAPTOP_HOST_DEVICE_ID,
+                    msg_type="REMOTE_COMMAND",
+                    payload={
+                        "command": "LAUNCH_APP",
+                        "app": clean_app,
+                        "directory": target_dir,
+                        "prompt": prompt_text,
+                        "resume": should_resume,
+                    },
+                )
+                app_title = clean_app.replace("_", " ").title()
+                folder_str = f" in `{target_dir}`" if target_dir else ""
+                msg_reply = f"💻 Opened **{app_title}**{folder_str} on your Windows laptop."
 
                 return (
                     AgentResponseSchema(
@@ -1062,7 +952,7 @@ class IrisSupervisor:
                     [{"tool_name": "launch_laptop_app", "success": True, "summary": msg_reply}],
                 )
 
-        # G. Dynamic Command Execution on Laptop
+        # G. Remote Cloud-Relay Command Execution on Laptop (local Windows routes to autonomous engine)
         cmd_exec_match = re.match(
             r"^(?:run|exec|execute|powershell|cmd)\s+(?:command\s+)?[\"']?(.+?)[\"']?(?:\s+(?:on|in)\s+(?:my\s+)?(laptop|pc|computer))?$",
             req_clean,
@@ -1070,14 +960,10 @@ class IrisSupervisor:
         )
         if cmd_exec_match:
             candidate_cmd = cmd_exec_match.group(1).strip()
-            from app.services import mesh_service as ms
             from app.services import mesh_relay_service as mrs
 
-            if candidate_cmd.lower() in ["terminal", "powershell", "wt", "cmd", "windows terminal"]:
-                if mrs.is_local_windows_host():
-                    res = ms.launch_windows_app("terminal")
-                    msg_reply = "💻 Opened **Terminal** on your Windows laptop." if res.get("success") else f"Could not launch Terminal: {res.get('error')}"
-                else:
+            if not mrs.is_local_windows_host():
+                if candidate_cmd.lower() in ["terminal", "powershell", "wt", "cmd", "windows terminal"]:
                     if not mrs.is_host_laptop_online(db, user.id, threshold_seconds=300.0):
                         return (
                             AgentResponseSchema(
@@ -1097,59 +983,54 @@ class IrisSupervisor:
                         payload={"command": "LAUNCH_APP", "app": "terminal"},
                     )
                     msg_reply = "💻 Opened **Terminal** on your Windows laptop."
-                return (
-                    AgentResponseSchema(
-                        thought="Dispatched terminal launch to laptop workstation.",
-                        actions=[],
-                        message=msg_reply,
-                        actions_summary=["Opened Terminal on laptop"],
-                        evidence=["Laptop App: Terminal"],
-                    ),
-                    [{"tool_name": "launch_laptop_app", "success": True, "summary": msg_reply}],
-                )
-
-            if candidate_cmd and not any(candidate_cmd.lower().startswith(w) for w in ["app", "today", "tasks"]):
-                from app.computer.contracts import ActionRiskLevel, ComputerAction, ComputerActionType
-                from app.computer.security import security_policy as comp_security
-
-                comp_action = ComputerAction(
-                    action_type=ComputerActionType.SHELL_EXECUTE,
-                    params={"command": candidate_cmd},
-                    description=f"Execute command: {candidate_cmd[:60]}",
-                )
-                risk, reason = comp_security.classify_action(comp_action)
-                if risk == ActionRiskLevel.DESTRUCTIVE:
                     return (
                         AgentResponseSchema(
-                            thought="Blocked destructive shell command under computer security policy.",
+                            thought="Dispatched terminal launch to laptop workstation.",
                             actions=[],
-                            message=f"🛑 **Blocked Destructive Command**: {reason}",
-                            actions_summary=["Blocked destructive command"],
-                            evidence=[f"Policy blocked: {candidate_cmd}"],
+                            message=msg_reply,
+                            actions_summary=["Opened Terminal on laptop"],
+                            evidence=["Laptop App: Terminal"],
                         ),
-                        [{"tool_name": "run_laptop_terminal_command", "success": False, "summary": reason or "Blocked"}],
+                        [{"tool_name": "launch_laptop_app", "success": True, "summary": msg_reply}],
                     )
-                if risk == ActionRiskLevel.SENSITIVE:
-                    appr_token = comp_security.issue_approval_token(comp_action, reason or "Command requires HITL confirmation")
-                    return (
-                        AgentResponseSchema(
-                            thought="Sensitive command requires explicit HITL approval before execution.",
-                            actions=[],
-                            message=(
-                                f"⏸️ **Approval Required Before Continuing**\n\n{reason}\n\n"
-                                f"Reply `approve {appr_token}` or confirm explicitly in the UI to proceed."
+
+                if candidate_cmd and not any(candidate_cmd.lower().startswith(w) for w in ["app", "today", "tasks"]):
+                    from app.computer.contracts import ActionRiskLevel, ComputerAction, ComputerActionType
+                    from app.computer.security import security_policy as comp_security
+
+                    comp_action = ComputerAction(
+                        action_type=ComputerActionType.SHELL_EXECUTE,
+                        params={"command": candidate_cmd},
+                        description=f"Execute command: {candidate_cmd[:60]}",
+                    )
+                    risk, reason = comp_security.classify_action(comp_action)
+                    if risk == ActionRiskLevel.DESTRUCTIVE:
+                        return (
+                            AgentResponseSchema(
+                                thought="Blocked destructive shell command under computer security policy.",
+                                actions=[],
+                                message=f"🛑 **Blocked Destructive Command**: {reason}",
+                                actions_summary=["Blocked destructive command"],
+                                evidence=[f"Policy blocked: {candidate_cmd}"],
                             ),
-                            actions_summary=["Paused for HITL approval"],
-                            evidence=[f"Approval required token={appr_token}"],
-                        ),
-                        [{"tool_name": "run_laptop_terminal_command", "success": False, "approval_required": True, "approval_token": appr_token, "summary": reason}],
-                    )
+                            [{"tool_name": "run_laptop_terminal_command", "success": False, "summary": reason or "Blocked"}],
+                        )
+                    if risk == ActionRiskLevel.SENSITIVE:
+                        appr_token = comp_security.issue_approval_token(comp_action, reason or "Command requires HITL confirmation")
+                        return (
+                            AgentResponseSchema(
+                                thought="Sensitive command requires explicit HITL approval before execution.",
+                                actions=[],
+                                message=(
+                                    f"⏸️ **Approval Required Before Continuing**\n\n{reason}\n\n"
+                                    f"Reply `approve {appr_token}` or confirm explicitly in the UI to proceed."
+                                ),
+                                actions_summary=["Paused for HITL approval"],
+                                evidence=[f"Approval required token={appr_token}"],
+                            ),
+                            [{"tool_name": "run_laptop_terminal_command", "success": False, "approval_required": True, "approval_token": appr_token, "summary": reason}],
+                        )
 
-                if mrs.is_local_windows_host():
-                    res = ms.execute_terminal_command(candidate_cmd)
-                    output = (res.get("stdout") or res.get("stderr") or "Command executed.").strip()
-                    msg_reply = f"💻 Executed `{candidate_cmd}` on your laptop:\n```\n{output[:1500]}\n```"
-                else:
                     if not mrs.is_host_laptop_online(db, user.id, threshold_seconds=300.0):
                         return (
                             AgentResponseSchema(
@@ -1170,16 +1051,16 @@ class IrisSupervisor:
                     )
                     msg_reply = f"💻 Dispatched command `{candidate_cmd}` to execute on your Windows laptop."
 
-                return (
-                    AgentResponseSchema(
-                        thought=f"Executed command {candidate_cmd} on laptop.",
-                        actions=[],
-                        message=msg_reply,
-                        actions_summary=[f"Executed `{candidate_cmd}` on laptop"],
-                        evidence=[f"Command: {candidate_cmd}"],
-                    ),
-                    [{"tool_name": "run_laptop_terminal_command", "success": True, "summary": msg_reply}],
-                )
+                    return (
+                        AgentResponseSchema(
+                            thought=f"Executed command {candidate_cmd} on laptop.",
+                            actions=[],
+                            message=msg_reply,
+                            actions_summary=[f"Executed `{candidate_cmd}` on laptop"],
+                            evidence=[f"Command: {candidate_cmd}"],
+                        ),
+                        [{"tool_name": "run_laptop_terminal_command", "success": True, "summary": msg_reply}],
+                    )
 
         # G. Memory search / recall quick queries
         mem_queries = [

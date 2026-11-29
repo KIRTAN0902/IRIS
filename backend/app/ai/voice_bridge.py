@@ -11,10 +11,12 @@ import asyncio
 import logging
 import time
 from typing import Any, Callable
+import uuid
 
 from sqlalchemy.orm import Session
 
 from app.agent.supervisor import IrisSupervisor
+from app.computer.autonomous_loop import AutonomousLaptopLoop
 from app.devices.android.executor import android_device_executor
 from app.devices.contracts import DeviceExecutionRequest, DeviceType
 from app.devices.registry import default_registry
@@ -37,11 +39,129 @@ class UnifiedVoiceBridge:
         user: User,
         client_ws: Any | None = None,
         correlation_id: str = "",
+        live_session: Any | None = None,
     ) -> None:
         self.db_factory = db_factory
         self.user = user
         self.client_ws = client_ws
         self.correlation_id = correlation_id or f"voice_corr_{int(time.time() * 1000)}"
+        self._live_session = live_session
+        self._live_send_lock = asyncio.Lock()
+        self._pending_approvals: dict[str, dict[str, Any]] = {}
+        self._autonomous_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._loop_factory: Callable[..., AutonomousLaptopLoop] | None = None
+
+    def attach_live_session(self, session: Any) -> None:
+        """Attach an active Gemini Live session for mid-session status and approval prompts."""
+        self._live_session = session
+
+    def detach_live_session(self) -> None:
+        """Detach Gemini Live session and cancel active background tasks/pending approvals."""
+        self._live_session = None
+        for task in list(self._autonomous_tasks.values()):
+            if not task.done():
+                task.cancel()
+        self._autonomous_tasks.clear()
+        for entry in list(self._pending_approvals.values()):
+            entry["approved"] = False
+            ev = entry.get("event")
+            if isinstance(ev, asyncio.Event):
+                ev.set()
+        self._pending_approvals.clear()
+
+    async def voice_notify(self, msg: str) -> None:
+        """Inject concise progress or completion updates into the active Gemini Live session."""
+        text = (msg or "").strip()
+        if not text:
+            return
+        if self._live_session is not None:
+            try:
+                from google.genai import types
+
+                async with self._live_send_lock:
+                    await self._live_session.send_client_content(
+                        turns=[
+                            types.Content(
+                                role="user",
+                                parts=[types.Part.from_text(text=f"[IRIS STATUS] {text}")],
+                            )
+                        ],
+                        turn_complete=True,
+                    )
+            except Exception as exc:
+                logger.debug("Failed sending live session notification: %s", exc)
+        if self.client_ws is not None:
+            try:
+                await self.client_ws.send_json({"type": "autonomous_status", "message": text})
+            except Exception:
+                pass
+
+    async def request_voice_approval(
+        self,
+        prompt: str,
+        approval_token: str,
+        timeout_seconds: float = 120.0,
+    ) -> bool:
+        """Pause autonomous execution until the user verbally approves/declines the token."""
+        event = asyncio.Event()
+        entry: dict[str, Any] = {"event": event, "approved": False, "prompt": prompt}
+        self._pending_approvals[approval_token] = entry
+        await self.voice_notify(
+            f"Approval required (token: {approval_token}). {prompt} "
+            "Ask the user for verbal yes or no confirmation and then call resolve_pending_approval."
+        )
+        try:
+            await asyncio.wait_for(event.wait(), timeout=timeout_seconds)
+            return bool(entry.get("approved", False))
+        except TimeoutError:
+            logger.warning("Timed out waiting for voice approval token %s", approval_token)
+            return False
+        finally:
+            self._pending_approvals.pop(approval_token, None)
+
+    async def dispatch_autonomous_task(self, goal: str, context: str = "") -> dict[str, Any]:
+        """Start an autonomous Windows laptop control loop asynchronously without blocking audio."""
+        clean_goal = (goal or "").strip()
+        if not clean_goal:
+            return {"status": "error", "error": "Goal must not be empty."}
+
+        if self._loop_factory is not None:
+            loop = self._loop_factory(
+                voice_notify=self.voice_notify,
+                request_voice_approval=self.request_voice_approval,
+            )
+        else:
+            loop = AutonomousLaptopLoop(
+                voice_notify=self.voice_notify,
+                request_voice_approval=self.request_voice_approval,
+            )
+
+        task_id = f"auto_{uuid.uuid4().hex[:10]}"
+        task = asyncio.create_task(loop.run(goal=clean_goal, context=context or ""))
+        self._autonomous_tasks[task_id] = task
+
+        def _on_done(done_task: asyncio.Task[Any]) -> None:
+            self._autonomous_tasks.pop(task_id, None)
+            if done_task.cancelled():
+                return
+            exc = done_task.exception()
+            if exc is not None:
+                logger.exception("Autonomous task %s crashed: %s", task_id, exc)
+
+        task.add_done_callback(_on_done)
+        return {"status": "started", "task_id": task_id, "goal": clean_goal}
+
+    async def resolve_pending_approval(self, approval_token: str, approved: bool) -> dict[str, Any]:
+        """Resolve a paused Class C/D approval request from the user's spoken confirmation."""
+        token = (approval_token or "").strip()
+        entry = self._pending_approvals.get(token)
+        if not entry:
+            return {"status": "not_found", "approval_token": token, "approved": False}
+        entry["approved"] = bool(approved)
+        ev = entry.get("event")
+        if isinstance(ev, asyncio.Event):
+            ev.set()
+        return {"status": "resolved", "approval_token": token, "approved": bool(approved)}
 
     # --- Core Universal Capabilities -----------------------------------------
 
@@ -284,27 +404,20 @@ class UnifiedVoiceBridge:
     def get_callable_tools(self) -> list[Callable[..., Any]]:
         """Returns the list of typed functions to pass into Google GenAI LiveConnectConfig."""
         return [
-            self.execute_iris_command,
-            self.open_application,
-            self.get_battery_status,
-            self.lock_workstation,
-            self.manage_daily_tasks,
+            self.dispatch_autonomous_task,
+            self.resolve_pending_approval,
+            self.launch_mobile_app,
             self.inspect_current_screen,
             self.query_screen_followup,
-            # Legacy function definitions for models configured with legacy tools
-            self.launch_laptop_app,
-            self.launch_mobile_app,
-            self.execute_terminal_command,
-            self.get_laptop_status,
-            self.lock_laptop,
-            self.create_daily_task,
-            self.get_today_tasks,
-            self.complete_task,
+            self.manage_daily_tasks,
+            self.execute_iris_command,
         ]
 
-    async def dispatch_tool_call(self, name: str, args: dict[str, Any]) -> str:
+    async def dispatch_tool_call(self, name: str, args: dict[str, Any]) -> Any:
         """Dispatches an intercepted tool call by name to the unified capability method."""
-        tool_map = {
+        tool_map: dict[str, Callable[..., Any]] = {
+            "dispatch_autonomous_task": self.dispatch_autonomous_task,
+            "resolve_pending_approval": self.resolve_pending_approval,
             "execute_iris_command": self.execute_iris_command,
             "open_application": self.open_application,
             "get_battery_status": self.get_battery_status,

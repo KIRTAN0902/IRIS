@@ -230,7 +230,9 @@ async def voice_live_websocket(
             "Only switch language if the user explicitly and unambiguously asks you to.\n"
             "Speak with a natural, concise, intelligent, and warm tone suitable for real-time speech.\n"
             "Keep your responses direct, conversational, and grounded in the user's real situation, tasks, and schedule below.\n"
-            "When the user asks you to open or launch an application, create a daily task, check today's tasks, complete a task, run a command, check status, lock the laptop, or look at/inspect their mobile screen, ALWAYS use your registered tools to execute the action immediately.\n\n"
+            "When the user asks you to perform any Windows laptop, desktop, OS, browser, file, or application task, ALWAYS call dispatch_autonomous_task(goal, context) so it runs asynchronously without blocking speech.\n"
+            "When you receive an [IRIS STATUS] approval request containing an approval_token, ask the user for verbal yes/no confirmation and then call resolve_pending_approval(approval_token, approved).\n"
+            "For Android phone app launches, screen inspection, or daily tasks, use launch_mobile_app, inspect_current_screen, query_screen_followup, manage_daily_tasks, or execute_iris_command.\n\n"
             f"{pm_text}\n\n"
             f"{situation_text}\n"
         )
@@ -263,6 +265,8 @@ async def voice_live_websocket(
         })
 
         async with client.aio.live.connect(model=model_name, config=live_config) as session:
+            bridge.attach_live_session(session)
+
             async def client_to_gemini():
                 while True:
                     msg = await websocket.receive()
@@ -317,7 +321,7 @@ async def voice_live_websocket(
                                 types.FunctionResponse(
                                     name=fc.name,
                                     id=fc.id,
-                                    response={"result": res_val},
+                                    response=res_val if isinstance(res_val, dict) else {"result": res_val},
                                 )
                             )
                         try:
@@ -339,9 +343,12 @@ async def voice_live_websocket(
 
             t1 = asyncio.create_task(client_to_gemini())
             t2 = asyncio.create_task(gemini_to_client())
-            done, pending = await asyncio.wait([t1, t2], return_when=asyncio.FIRST_COMPLETED)
-            for task in pending:
-                task.cancel()
+            try:
+                done, pending = await asyncio.wait([t1, t2], return_when=asyncio.FIRST_COMPLETED)
+                for task in pending:
+                    task.cancel()
+            finally:
+                bridge.detach_live_session()
     except WebSocketDisconnect:
         logger.info("Voice live websocket disconnected by client")
     except Exception as exc:

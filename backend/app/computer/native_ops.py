@@ -31,8 +31,20 @@ WM_CLOSE = 0x0010
 
 _active_subprocesses: set[subprocess.Popen] = set()
 _proc_lock = threading.Lock()
+_UIA_NODE_CACHE: dict[str, dict[str, Any]] = {}
+_uia_cache_lock = threading.Lock()
+_TRIVIAL_UIA_CHROME_NAMES = frozenset(
+    {"minimize", "maximize", "restore", "close", "system", "title bar", ""}
+)
 _INITIAL_DESKTOP: str | None = None
 _DPI_INITIALIZED = False
+
+
+def get_cached_uia_node(target_id: str) -> dict[str, Any] | None:
+    """Return cached UIA node metadata (including bounding center coordinates) by compact ID."""
+    with _uia_cache_lock:
+        node = _UIA_NODE_CACHE.get(str(target_id or "").strip())
+        return dict(node) if node else None
 
 
 def ensure_dpi_aware() -> None:
@@ -764,3 +776,128 @@ class NativeOps:
             return {"success": True, "path": str(target), "type": "file", "bytes": len(content or "")}
         except Exception as exc:
             return {"success": False, "error": f"Failed to create file/dir: {exc}"}
+
+
+def get_compact_uia_tree(max_nodes: int = 80) -> dict[str, Any]:
+    """Return focused window title, process name, and token-efficient interactive UIA nodes.
+
+    Falls back to ``{"needs_vision": True, "nodes": []}`` when the foreground
+    window has no usable UI Automation tree (e.g. canvas, game, or locked screen).
+    """
+    if os.name != "nt" or is_desktop_locked():
+        return {
+            "window_title": "",
+            "process_name": "",
+            "hwnd": 0,
+            "needs_vision": True,
+            "nodes": [],
+        }
+
+    active = NativeOps.get_active_window()
+    if not active.get("success") or not active.get("hwnd"):
+        return {
+            "window_title": "",
+            "process_name": "",
+            "hwnd": 0,
+            "needs_vision": True,
+            "nodes": [],
+        }
+
+    hwnd = int(active["hwnd"])
+    title = str(active.get("title") or "")
+    proc_name = str(active.get("process_name") or "")
+
+    try:
+        from app.computer.screen_perception import ScreenPerception
+
+        uia = ScreenPerception.inspect_ui_tree(
+            hwnd_or_title=hwnd,
+            max_elements=max(1, int(max_nodes)),
+        )
+    except Exception as exc:
+        logger.debug("Compact UIA inspection failed for hwnd=%s: %s", hwnd, exc)
+        return {
+            "window_title": title,
+            "process_name": proc_name,
+            "hwnd": hwnd,
+            "needs_vision": True,
+            "nodes": [],
+        }
+
+    if not uia.get("success"):
+        return {
+            "window_title": title,
+            "process_name": proc_name,
+            "hwnd": hwnd,
+            "needs_vision": True,
+            "nodes": [],
+        }
+
+    raw_elements = uia.get("elements") or []
+    nodes: list[dict[str, Any]] = []
+    cache_entries: dict[str, dict[str, Any]] = {}
+
+    for el in raw_elements:
+        if len(nodes) >= max_nodes:
+            break
+        raw_name = str(el.get("name") or "").strip()
+        raw_val = str(el.get("value") or "").strip()
+        raw_aid = str(el.get("automation_id") or "").strip()
+        if not raw_name and not raw_val and not raw_aid:
+            continue
+
+        raw_type = str(el.get("control_type") or "").strip()
+        role = raw_type.split(".")[-1] if raw_type else "Control"
+        if not role:
+            role = "Control"
+        name = raw_name[:120]
+        value = raw_val[:160]
+        enabled = bool(el.get("is_enabled", True))
+        node_id = f"u{len(nodes)}"
+
+        nodes.append(
+            {
+                "id": node_id,
+                "role": role,
+                "name": name,
+                "value": value,
+                "enabled": enabled,
+            }
+        )
+        rect = el.get("rect") or {}
+        cache_entries[node_id] = {
+            "id": node_id,
+            "hwnd": hwnd,
+            "role": role,
+            "name": name,
+            "rect": rect,
+            "center_x": rect.get("center_x"),
+            "center_y": rect.get("center_y"),
+        }
+
+    with _uia_cache_lock:
+        _UIA_NODE_CACHE.clear()
+        _UIA_NODE_CACHE.update(cache_entries)
+
+    if not nodes or (
+        len(nodes) <= 4
+        and all(n["name"].lower() in _TRIVIAL_UIA_CHROME_NAMES for n in nodes)
+    ):
+        return {
+            "window_title": title,
+            "process_name": proc_name,
+            "hwnd": hwnd,
+            "needs_vision": True,
+            "nodes": [],
+        }
+
+    return {
+        "window_title": title,
+        "process_name": proc_name,
+        "hwnd": hwnd,
+        "needs_vision": False,
+        "nodes": nodes,
+    }
+
+
+NativeOps.get_compact_uia_tree = staticmethod(get_compact_uia_tree)

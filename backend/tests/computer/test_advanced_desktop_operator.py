@@ -284,13 +284,13 @@ def test_08_wake_word_api_end_to_end_and_kill_switch_recovery(client):
 
     r_trig = client.post(
         "/api/voice/wake-word/trigger",
-        json={"transcript": "Hey IRIS copy wake word verified to clipboard", "confidence": 0.94, "execute_command": True},
+        json={"transcript": "Hey IRIS what time is it", "confidence": 0.94, "execute_command": True},
     )
     assert r_trig.status_code == 200
     body = r_trig.json()
     assert body["triggered"] is True
     assert body["executed"] is True
-    assert "clipboard" in body["response"].lower()
+    assert "currently" in body["response"].lower()
 
     # Kill-switch aborts active browser/computer operations cleanly and recovers upon reset
     from app.computer.session import KillSwitchTriggeredError
