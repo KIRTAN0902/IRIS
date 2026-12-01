@@ -118,6 +118,25 @@ def build_daily_review_context(db: Session, user, *, local_date) -> dict:
             "actual_duration": t.actual_duration,
         }
 
+    standing_profile = ""
+    knowledge_context = ""
+    try:
+        from app.knowledge.profile import get_standing_operator_profile
+        from app.knowledge.retrieval import knowledge_retrieval
+
+        standing_profile = get_standing_operator_profile(
+            db, user.id, principal="iris_core", max_tokens=400
+        )
+        knowledge_context = knowledge_retrieval.build_context(
+            db,
+            user_id=user.id,
+            query="daily review goals blockers priorities work style",
+            principal="iris_core",
+            limit=5,
+        )
+    except Exception:
+        pass
+
     return {
         "date": local_date.isoformat(),
         "completed_tasks": [task_brief(t) for t in completed_tasks],
@@ -130,6 +149,8 @@ def build_daily_review_context(db: Session, user, *, local_date) -> dict:
             "blockers": review_row.blockers if review_row else None,
         },
         "startup_metrics": startup_metrics,
+        "standing_operator_profile": standing_profile,
+        "knowledge_context": knowledge_context,
     }
 
 
@@ -193,6 +214,26 @@ def build_startup_analysis_context(db: Session, user, *, startup_id: int | None 
         for g in goal_rows
     ]
 
+    standing_profile = ""
+    startup_kb = ""
+    try:
+        from app.knowledge.profile import get_standing_operator_profile
+        from app.knowledge.retrieval import knowledge_retrieval
+
+        standing_profile = get_standing_operator_profile(
+            db, user.id, principal="iris_core", max_tokens=400
+        )
+        q = f"startup {(startup.name if startup else '')} icp pricing outreach leads decisions".strip()
+        startup_kb = knowledge_retrieval.build_context(
+            db,
+            user_id=user.id,
+            query=q,
+            principal="iris_core",
+            limit=6,
+        )
+    except Exception:
+        pass
+
     return {
         "startup": {
             "name": startup.name,
@@ -206,6 +247,8 @@ def build_startup_analysis_context(db: Session, user, *, startup_id: int | None 
         "weekly_trends": trends["weeks"],
         "startup_goals": startup_goals,
         "recent_experiments": experiments,
+        "standing_operator_profile": standing_profile,
+        "knowledge_context": startup_kb,
     }
 
 

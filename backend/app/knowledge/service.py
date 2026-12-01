@@ -306,6 +306,7 @@ class KnowledgeService:
         )
         db.flush()
         self.mark_node_dirty(db, user_id, node.id)
+        self._maybe_invalidate_profile_for_node(user_id, node)
         return node
 
     def archive_node(self, db: Session, user_id: int, node_id: str) -> KnowledgeNode:
@@ -316,8 +317,10 @@ class KnowledgeService:
         node.archived_at = utcnow()
         for claim in node.claims:
             claim.archived_at = claim.archived_at or utcnow()
+            self._maybe_invalidate_profile_for_claim(user_id, claim, node=node)
         self._record_version(db, user_id, "node", node.id, "archive", node_snapshot(node), actor="user")
         self.mark_node_dirty(db, user_id, node.id)
+        self._maybe_invalidate_profile_for_node(user_id, node)
         db.flush()
         return node
 
@@ -326,6 +329,9 @@ class KnowledgeService:
         if not node:
             return False
         snapshot = node_snapshot(node)
+        self._maybe_invalidate_profile_for_node(user_id, node)
+        for claim in list(node.claims):
+            self._maybe_invalidate_profile_for_claim(user_id, claim, node=node)
         node.status = "deleted"
         node.archived_at = utcnow()
         self._record_version(db, user_id, "node", node.id, "delete", snapshot, actor="user")
@@ -540,6 +546,7 @@ class KnowledgeService:
             extraction_method=kwargs["extraction_method"],
         )
         self._record_version(db, user_id, "claim", claim.id, "create", claim_snapshot(claim))
+        self._maybe_invalidate_profile_for_claim(user_id, claim, node=node)
         return claim
 
     def _add_evidence(
@@ -619,6 +626,7 @@ class KnowledgeService:
             actor=actor,
         )
         self.mark_claim_dirty(db, user_id, claim)
+        self._maybe_invalidate_profile_for_claim(user_id, claim)
         return claim
 
     def supersede_claim(
@@ -675,6 +683,8 @@ class KnowledgeService:
         db.flush()
         self.mark_claim_dirty(db, user_id, old)
         self.mark_claim_dirty(db, user_id, new)
+        self._maybe_invalidate_profile_for_claim(user_id, old)
+        self._maybe_invalidate_profile_for_claim(user_id, new)
         knowledge_metrics.increment("claims_superseded")
         return old
 
@@ -688,6 +698,7 @@ class KnowledgeService:
             db, user_id, "claim", claim.id, "archive", claim_snapshot(claim), actor="user"
         )
         self.mark_claim_dirty(db, user_id, claim)
+        self._maybe_invalidate_profile_for_claim(user_id, claim)
         db.flush()
         return claim
 
@@ -695,6 +706,7 @@ class KnowledgeService:
         claim = self.get_claim(db, user_id, claim_id, principal="user")
         if not claim:
             return False
+        self._maybe_invalidate_profile_for_claim(user_id, claim)
         self._record_version(
             db, user_id, "claim", claim.id, "delete", claim_snapshot(claim), actor="user"
         )
@@ -1312,5 +1324,202 @@ class KnowledgeService:
         db.flush()
         return grant
 
+    def _maybe_invalidate_profile_for_node(self, user_id: int, node: KnowledgeNode | None) -> None:
+        if node is None:
+            return
+        from app.knowledge.profile import maybe_invalidate_standing_profile
+
+        maybe_invalidate_standing_profile(
+            user_id,
+            node_type=node.node_type,
+            metadata=node.metadata_json,
+        )
+
+    def _maybe_invalidate_profile_for_claim(
+        self,
+        user_id: int,
+        claim: KnowledgeClaim | None,
+        *,
+        node: KnowledgeNode | None = None,
+    ) -> None:
+        if claim is None:
+            return
+        from app.knowledge.profile import maybe_invalidate_standing_profile
+
+        resolved_node = node or claim.node
+        combined_meta = {
+            **((resolved_node.metadata_json or {}) if resolved_node is not None else {}),
+            **(claim.metadata_json or {}),
+        }
+        maybe_invalidate_standing_profile(
+            user_id,
+            claim_type=claim.claim_type,
+            node_type=resolved_node.node_type if resolved_node is not None else None,
+            metadata=combined_meta,
+            category=claim.category,
+        )
+
+    def merge_nodes(
+        self,
+        db: Session,
+        user_id: int,
+        source_node_id: str,
+        target_node_id: str,
+        *,
+        actor: str = "iris",
+    ) -> dict[str, Any]:
+        """Merge duplicate ``source_node`` into ``target_node`` and archive source."""
+        if source_node_id == target_node_id:
+            raise KnowledgeError("Source and target knowledge nodes must differ.")
+        source = self.get_node(db, user_id, source_node_id, principal="user")
+        target = self.get_node(db, user_id, target_node_id, principal="user")
+        if not source or not target:
+            raise KnowledgeError("Source or target knowledge node not found.")
+
+        merged_aliases = list(
+            dict.fromkeys(
+                [*(target.aliases or []), source.canonical_name, *(source.aliases or [])]
+            )
+        )
+        target.aliases = [a for a in merged_aliases if a and a != target.canonical_name]
+        if not target.description and source.description:
+            target.description = source.description
+
+        moved_claims = 0
+        for claim in list(source.claims):
+            claim.node_id = target.id
+            moved_claims += 1
+            self._maybe_invalidate_profile_for_claim(user_id, claim, node=target)
+
+        moved_relationships = 0
+        existing_edges = {
+            (r.source_node_id, r.target_node_id, r.relationship_type)
+            for r in db.query(KnowledgeRelationship)
+            .filter(
+                KnowledgeRelationship.user_id == user_id,
+                or_(
+                    KnowledgeRelationship.source_node_id == target.id,
+                    KnowledgeRelationship.target_node_id == target.id,
+                ),
+            )
+            .all()
+        }
+        for rel in (
+            db.query(KnowledgeRelationship)
+            .filter(
+                KnowledgeRelationship.user_id == user_id,
+                or_(
+                    KnowledgeRelationship.source_node_id == source.id,
+                    KnowledgeRelationship.target_node_id == source.id,
+                ),
+            )
+            .all()
+        ):
+            new_src = target.id if rel.source_node_id == source.id else rel.source_node_id
+            new_dst = target.id if rel.target_node_id == source.id else rel.target_node_id
+            if new_src == new_dst or (new_src, new_dst, rel.relationship_type) in existing_edges:
+                db.delete(rel)
+                continue
+            rel.source_node_id = new_src
+            rel.target_node_id = new_dst
+            existing_edges.add((new_src, new_dst, rel.relationship_type))
+            moved_relationships += 1
+
+        now = utcnow()
+        source.status = "archived"
+        source.archived_at = now
+        source.metadata_json = {**(source.metadata_json or {}), "merged_into_node_id": target.id}
+        target.updated_at = now
+        db.flush()
+        self._record_version(
+            db,
+            user_id,
+            "node",
+            target.id,
+            "merge",
+            {
+                "source_node_id": source.id,
+                "source_name": source.canonical_name,
+                "target_node_id": target.id,
+                "moved_claims": moved_claims,
+                "moved_relationships": moved_relationships,
+            },
+            actor=actor,
+        )
+        self.mark_node_dirty(db, user_id, target.id)
+        self._maybe_invalidate_profile_for_node(user_id, source)
+        self._maybe_invalidate_profile_for_node(user_id, target)
+        return {
+            "source_node_id": source.id,
+            "target_node_id": target.id,
+            "target_name": target.canonical_name,
+            "moved_claims": moved_claims,
+            "moved_relationships": moved_relationships,
+        }
+
+    def list_reviews(
+        self,
+        db: Session,
+        user_id: int,
+        *,
+        status: str = "open",
+        limit: int = 20,
+    ) -> list[KnowledgeReview]:
+        q = db.query(KnowledgeReview).filter(KnowledgeReview.user_id == user_id)
+        if status:
+            q = q.filter(KnowledgeReview.status == status)
+        return q.order_by(KnowledgeReview.created_at.desc()).limit(max(1, min(limit, 50))).all()
+
+    def resolve_review(
+        self,
+        db: Session,
+        user_id: int,
+        review_id: str,
+        *,
+        resolution: str = "resolved",
+        winning_claim_id: str | None = None,
+        losing_claim_id: str | None = None,
+        note: str | None = None,
+        actor: str = "iris",
+    ) -> KnowledgeReview:
+        review = (
+            db.query(KnowledgeReview)
+            .filter(KnowledgeReview.id == review_id, KnowledgeReview.user_id == user_id)
+            .first()
+        )
+        if not review:
+            raise KnowledgeError("Knowledge review not found.")
+
+        details = dict(review.details or {})
+        now = utcnow()
+        if winning_claim_id and losing_claim_id and winning_claim_id != losing_claim_id:
+            self.supersede_claim(
+                db,
+                user_id,
+                losing_claim_id,
+                winning_claim_id,
+                reason=note or f"review:{review_id}",
+                actor=actor,
+            )
+            details["winning_claim_id"] = winning_claim_id
+            details["losing_claim_id"] = losing_claim_id
+        elif winning_claim_id:
+            win_claim = self.get_claim(db, user_id, winning_claim_id, principal="user")
+            if win_claim:
+                win_claim.verification_status = VerificationStatus.VERIFIED.value
+                win_claim.updated_at = now
+                self._maybe_invalidate_profile_for_claim(user_id, win_claim)
+                details["winning_claim_id"] = winning_claim_id
+
+        review.status = "dismissed" if resolution.lower() == "dismissed" else "resolved"
+        review.resolved_at = now
+        if note:
+            details["resolution_note"] = note[:500]
+        details["resolved_by"] = actor
+        review.details = details
+        db.flush()
+        return review
+
 
 knowledge_service = KnowledgeService()
+

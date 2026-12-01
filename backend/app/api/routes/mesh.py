@@ -956,7 +956,8 @@ async def execute_laptop_terminal(
     to the Windows laptop daemon and returns the laptop's actual execution output.
     """
     if mrs.is_local_windows_host():
-        return ms.execute_terminal_command(
+        return await asyncio.to_thread(
+            ms.execute_terminal_command,
             command=req.command,
             cwd=req.working_dir,
             timeout=req.timeout,
@@ -1036,7 +1037,8 @@ async def launch_remote_application(
 ):
     """Launches or focuses a desktop application or interactive CLI on the Windows laptop."""
     if mrs.is_local_windows_host():
-        return ms.launch_windows_app(
+        return await asyncio.to_thread(
+            ms.launch_windows_app,
             app_name=app,
             argument=argument,
             directory=directory,

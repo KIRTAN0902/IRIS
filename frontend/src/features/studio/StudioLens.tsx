@@ -31,7 +31,6 @@ import { Skeleton } from "@/components/ui/Overlay";
 import { cn, fmtTime } from "@/lib/format";
 import type { ChatMessageOut } from "@/types/api";
 import { useLensStore } from "@/stores/lensStore";
-import { captureCurrentScreen } from "@/lib/screenCapture";
 import { api } from "@/api/client";
 import { useQuery } from "@tanstack/react-query";
 
@@ -49,19 +48,27 @@ const SUGGESTIONS = [
   "Search the knowledge vault for recent decisions.",
 ];
 
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    parts.push(String.fromCharCode(...bytes.subarray(i, i + chunkSize)));
+  }
+  return btoa(parts.join(""));
+}
+
 export function StudioLens() {
   const [params, setParams] = useSearchParams();
   const activeId = Number(params.get("c")) || null;
   const voice = useVoiceSession();
 
-  const {
-    studioInspectorOpen,
-    toggleStudioInspector,
-    historyDrawerOpen,
-    setHistoryDrawerOpen,
-    setActiveLens,
-    setHorizonTab,
-  } = useLensStore();
+  const studioInspectorOpen = useLensStore((s) => s.studioInspectorOpen);
+  const toggleStudioInspector = useLensStore((s) => s.toggleStudioInspector);
+  const historyDrawerOpen = useLensStore((s) => s.historyDrawerOpen);
+  const setHistoryDrawerOpen = useLensStore((s) => s.setHistoryDrawerOpen);
+  const setActiveLens = useLensStore((s) => s.setActiveLens);
+  const setHorizonTab = useLensStore((s) => s.setHorizonTab);
 
   useEffect(() => {
     if (voice.conversationId && !activeId) {
@@ -181,6 +188,7 @@ function ConversationArea({
   const handleCaptureScreen = async () => {
     try {
       setCapturingScreen(true);
+      const { captureCurrentScreen } = await import("@/lib/screenCapture");
       const res = await captureCurrentScreen();
       if (res) {
         setImages((prev) => [
@@ -214,10 +222,13 @@ function ConversationArea({
     const imagePayloads: { image_base64: string; mime_type: string }[] = [];
     for (const img of images) {
       const buf = await img.file.arrayBuffer();
-      const b64 = btoa(
-        new Uint8Array(buf).reduce((data, byte) => data + String.fromCharCode(byte), ""),
-      );
-      imagePayloads.push({ image_base64: b64, mime_type: img.file.type });
+      imagePayloads.push({
+        image_base64: arrayBufferToBase64(buf),
+        mime_type: img.file.type,
+      });
+      if (img.preview.startsWith("blob:")) {
+        URL.revokeObjectURL(img.preview);
+      }
     }
 
     setInput("");
@@ -310,7 +321,12 @@ function ConversationArea({
                   />
                   <button
                     type="button"
-                    onClick={() => setImages((prev) => prev.filter((x) => x.id !== img.id))}
+                    onClick={() => {
+                      if (img.preview.startsWith("blob:")) {
+                        URL.revokeObjectURL(img.preview);
+                      }
+                      setImages((prev) => prev.filter((x) => x.id !== img.id));
+                    }}
                     className="absolute -top-1.5 -right-1.5 rounded-full bg-critical text-white p-0.5 shadow-xs cursor-pointer"
                   >
                     <X size={10} />
@@ -478,7 +494,7 @@ function ContextInspector({
   });
 
   const coworkerTasks = useQuery({
-    queryKey: ["coworker-active-tasks"],
+    queryKey: ["coworkers"],
     queryFn: () => api.get<any[]>("/coworkers"),
     staleTime: 15_000,
   });

@@ -294,6 +294,16 @@ def update_memory(
 
     db.commit()
     db.refresh(mem)
+    try:
+        from app.knowledge.migration import archive_knowledge_for_memory, sync_memory_to_knowledge
+
+        if mem.is_active:
+            sync_memory_to_knowledge(db, mem, commit=True)
+        else:
+            archive_knowledge_for_memory(db, user_id=user.id, memory_id=mem.id)
+            db.commit()
+    except Exception:
+        pass
     return mem
 
 

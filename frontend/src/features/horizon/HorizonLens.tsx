@@ -33,7 +33,8 @@ const DiaryPage = lazy(() => import("@/features/diary/DiaryPage").then((m) => ({
 const TodayPage = lazy(() => import("@/features/today/TodayPage").then((m) => ({ default: m.TodayPage })));
 
 export function HorizonLens() {
-  const { horizonTab, setHorizonTab } = useLensStore();
+  const horizonTab = useLensStore((s) => s.horizonTab);
+  const setHorizonTab = useLensStore((s) => s.setHorizonTab);
 
   return (
     <div className="flex h-[calc(100vh-3.5rem)] w-full flex-col overflow-hidden">

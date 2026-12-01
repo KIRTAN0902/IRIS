@@ -102,11 +102,18 @@ async def reason_over_context(
     if not provider.enabled:
         return fallback, "DETERMINISTIC"
 
-    context_json = json.dumps(context, default=str)
+    volatile_ctx = dict(context)
+    standing_profile = (volatile_ctx.pop("standing_operator_profile", "") or "").strip()
+    system_prompt = (
+        f"{DECISION_SYSTEM_PROMPT}\n\n{standing_profile}"
+        if standing_profile
+        else DECISION_SYSTEM_PROMPT
+    )
+    context_json = json.dumps(volatile_ctx, default=str)
 
     try:
         result = await provider.generate_structured(
-            system=DECISION_SYSTEM_PROMPT,
+            system=system_prompt,
             prompt=f"CONTEXT (JSON):\n```json\n{context_json}\n```\n\nWhat should I do right now?",
             schema=DecisionRecommendationOut,
         )

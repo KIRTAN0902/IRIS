@@ -223,10 +223,73 @@ def observe_work_patterns(db: Session, user: User, lookback_days: int = 45) -> d
 # --- Assembly & rendering -------------------------------------------------------------
 
 
+def _knowledge_stated_claims(
+    db: Session, user_id: int, *, principal: str = "iris_core", limit: int = 12
+) -> list[dict[str, Any]]:
+    """Return bounded, permission-filtered profile-relevant KB claims for the personal model."""
+    try:
+        from app.knowledge.retrieval import knowledge_retrieval
+        from app.knowledge.types import NodeType, redact_credentials
+
+        res = knowledge_retrieval.search(
+            db,
+            user_id=user_id,
+            query="preferences decisions goals priorities constraints",
+            principal=principal,
+            node_types=(
+                NodeType.PREFERENCE.value,
+                NodeType.DECISION.value,
+                NodeType.GOAL.value,
+            ),
+            limit=limit,
+        )
+        items: list[dict[str, Any]] = []
+        for item in res.get("results", []):
+            text = redact_credentials(item.get("claim_text") or "").strip()
+            if not text or text == "[REDACTED_CREDENTIAL]":
+                continue
+            items.append(
+                {
+                    "id": item.get("claim_id"),
+                    "category": (item.get("node_type") or item.get("claim_type") or "KNOWLEDGE").upper(),
+                    "key": item.get("node_name"),
+                    "content": text,
+                }
+            )
+        return items
+    except Exception:
+        return []
+
+
 def build_personal_model(
-    db: Session, user: User, *, memory_limit: int = 25, lookback_days: int = 45
+    db: Session,
+    user: User,
+    *,
+    memory_limit: int = 25,
+    lookback_days: int = 45,
+    principal: str = "iris_core",
 ) -> dict[str, Any]:
     from app.intelligence.context import FactProvider, PreferenceProvider
+
+    stated = _stated_memories(db, user.id, memory_limit)
+    seen = {" ".join((m.get("content") or "").lower().split()) for m in stated}
+    for kb_item in _knowledge_stated_claims(db, user.id, principal=principal, limit=12):
+        norm = " ".join((kb_item.get("content") or "").lower().split())
+        if norm and norm not in seen:
+            seen.add(norm)
+            stated.append(kb_item)
+            if len(stated) >= memory_limit:
+                break
+
+    standing_profile = ""
+    try:
+        from app.knowledge.profile import get_standing_operator_profile
+
+        standing_profile = get_standing_operator_profile(
+            db, user.id, principal=principal, max_tokens=450
+        )
+    except Exception:
+        standing_profile = ""
 
     return {
         "name": user.name,
@@ -234,7 +297,8 @@ def build_personal_model(
         "facts": FactProvider().provide_context(user),
         "preferences": PreferenceProvider().provide_context(user),
         "weekly_routine": weekly_routine(db, user.id),
-        "stated": _stated_memories(db, user.id, memory_limit),
+        "standing_profile": standing_profile,
+        "stated": stated,
         "observed": observe_work_patterns(db, user, lookback_days),
         "behavior": observe_behavior(db, user),
     }
@@ -252,8 +316,13 @@ def _flatten(value: Any, limit: int = 220) -> str:
     return text if len(text) <= limit else text[: limit - 3] + "..."
 
 
-def render_personal_model(pm: dict[str, Any], detail: str = "standard") -> str:
+def render_personal_model(
+    pm: dict[str, Any], detail: str = "standard", *, include_standing_profile: bool = True
+) -> str:
     lines = [f"WHO {pm['name'].upper()} IS (personal model; stated + observed):"]
+
+    if include_standing_profile and pm.get("standing_profile"):
+        lines.append(pm["standing_profile"])
 
     facts = pm.get("facts") or {}
     has_routine = bool(pm.get("weekly_routine"))

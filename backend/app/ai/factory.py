@@ -94,7 +94,7 @@ def _common_kwargs() -> dict:
 
 LEGACY_MODEL_MIGRATIONS: dict[str, str] = {
     "nvidia/nemotron-3-ultra-550b-a55b": NVIDIA_DEFAULT_MODEL,
-    "gemini-2.5-flash": "gemini-3.5-flash",
+    "gemini-2.5-flash": "gemini-3.8-flash",
 }
 
 
@@ -118,13 +118,13 @@ def create_ai_provider(provider_name: str | None = None, model: str | None = Non
         return MockProvider(name="mock", model=_resolve_model(model, settings.ai_model, default="mock-model"))
 
     if name == "gemini":
-        resolved_model = _resolve_model(model, settings.ai_model, settings.gemini_model, default="gemini-3.5-flash")
+        resolved_model = _resolve_model(model, settings.ai_model, settings.gemini_model, default="gemini-3.8-flash")
         resolved_fallback = _first(settings.ai_fallback_model, settings.gemini_fallback_model)
         if not resolved_fallback or resolved_fallback == resolved_model:
             resolved_fallback = (
-                "gemini-3.1-flash-lite"
-                if resolved_model != "gemini-3.1-flash-lite"
-                else "gemma-4-26b-a4b-it"
+                "gemini-3.5-flash-lite"
+                if resolved_model != "gemini-3.5-flash-lite"
+                else "gemini-3.1-flash-lite"
             )
         return GeminiProvider(
             api_key=_first(settings.ai_api_key, settings.gemini_api_key),
@@ -219,3 +219,10 @@ def reset_ai_provider() -> None:
     """Reset the cached AI provider instance so it will be re-created on next access."""
     global _CURRENT_PROVIDER
     _CURRENT_PROVIDER = None
+    try:
+        from app.knowledge.profile import invalidate_standing_profile_cache
+
+        invalidate_standing_profile_cache()
+    except Exception:
+        pass
+

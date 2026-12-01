@@ -524,10 +524,14 @@ export function useVoiceConversation(onUtterance: (text: string) => Promise<stri
           s.processor = processor;
           s.muteGain = muteGain;
 
-          let loudCount = 0;
+          let loudMs = 0;
           processor.onaudioprocess = (e) => {
-            if (!s.active || ws.readyState !== WebSocket.OPEN) return;
+            if (!s.active || s.paused || ws.readyState !== WebSocket.OPEN) {
+              s.level = 0;
+              return;
+            }
             const input = e.inputBuffer.getChannelData(0);
+            const chunkMs = (input.length / (ctx.sampleRate || 48000)) * 1000;
             let sum = 0;
             for (let i = 0; i < input.length; i++) sum += input[i] * input[i];
             const rms = Math.sqrt(sum / input.length);
@@ -536,17 +540,17 @@ export function useVoiceConversation(onUtterance: (text: string) => Promise<stri
             // Barge-in detection while IRIS is speaking
             if (activeSources.length > 0) {
               if (rms > Math.max(0.08, s.floor * 4)) {
-                loudCount++;
-                if (loudCount * 50 >= BARGE_IN_MS) {
+                loudMs += chunkMs;
+                if (loudMs >= BARGE_IN_MS) {
                   s.bargedIn = true;
                   s.interrupt?.();
-                  loudCount = 0;
+                  loudMs = 0;
                 }
               } else {
-                loudCount = 0;
+                loudMs = 0;
               }
             } else {
-              loudCount = 0;
+              loudMs = 0;
               s.floor = s.floor * 0.98 + rms * 0.02;
               // Stream PCM chunk to Gemini Live WebSocket
               const downsampled = downsampleTo24k(input, ctx.sampleRate);
@@ -786,6 +790,9 @@ export function useVoiceConversation(onUtterance: (text: string) => Promise<stri
     if (phase === "listening") {
       s.paused = true;
       s.stream?.getAudioTracks().forEach((track) => { track.enabled = false; });
+      if (s.live && s.ws && s.ws.readyState === WebSocket.OPEN) {
+        s.ws.send(JSON.stringify({ type: "audio_stream_end" }));
+      }
       setPhase("paused");
     } else if (phase === "paused") {
       s.paused = false;

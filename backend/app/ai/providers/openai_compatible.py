@@ -66,6 +66,7 @@ class OpenAICompatibleProvider(AIProvider):
         temperature: float | None = None,
         max_tokens: int | None = None,
         max_retries: int = 2,
+        fast_fail_on_429: bool = False,
         extra_body: dict[str, Any] | None = None,
         extra_headers: dict[str, str] | None = None,
         label: str | None = None,
@@ -83,6 +84,7 @@ class OpenAICompatibleProvider(AIProvider):
         if max_tokens is not None:
             self._caps.max_output_tokens = max_tokens
         self._max_retries = max(0, max_retries)
+        self._fast_fail_on_429 = fast_fail_on_429
         self._extra_body = extra_body or {}
         self._extra_headers = extra_headers or {}
 
@@ -317,6 +319,14 @@ class OpenAICompatibleProvider(AIProvider):
                     cause=exc,
                     category="provider_failure",
                 ) from exc
+
+            if response.status_code == 429 and self._fast_fail_on_429:
+                logger.info(
+                    "AI request hit 429 on %s/%s; failing fast to fallback quota bucket",
+                    self._name,
+                    self._model,
+                )
+                return response
 
             if response.status_code in _RETRYABLE_STATUS and attempt < max_retries:
                 delay = _retry_delay(response, attempt)

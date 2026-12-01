@@ -7,7 +7,8 @@ const SettingsPage = lazy(() =>
 );
 
 export function SettingsOverlay() {
-  const { settingsOpen, setSettingsOpen } = useLensStore();
+  const settingsOpen = useLensStore((s) => s.settingsOpen);
+  const setSettingsOpen = useLensStore((s) => s.setSettingsOpen);
 
   if (!settingsOpen) return null;
 

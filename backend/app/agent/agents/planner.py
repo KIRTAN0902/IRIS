@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from app.agent.agents.base_agent import BaseSubAgent
 from app.agent.tools.goals import CreateGoalTool, GetGoalsTool, UpdateGoalTool
+from app.agent.tools.knowledge import readonly_knowledge_tools
 from app.agent.tools.schedule import (
     CreateRecurringScheduleTool,
     CreateTimeBlockTool,
@@ -45,6 +46,8 @@ CAPABILITIES:
 3. Goals & Strategic Alignment:
    - Review user milestones and quarterly goals using `get_goals`.
    - Create or update goals using `create_goal` and `update_goal`.
+4. Read-Only Knowledge Base Lookup:
+   - Query project decisions, study syllabi, and strategic context using `search_knowledge` and `vault_note(action="read")`.
 
 OPERATING RULES:
 - Ground every schedule change in real time slots; avoid overlapping commitments.
@@ -78,6 +81,7 @@ class PlannerAgent(BaseSubAgent):
             GetGoalsTool(),
             CreateGoalTool(),
             UpdateGoalTool(),
+            *readonly_knowledge_tools(principal="coworker:planner"),
         ]
         super().__init__(
             name="Planner",

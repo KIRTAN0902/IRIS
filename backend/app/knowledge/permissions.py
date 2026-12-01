@@ -97,16 +97,27 @@ PRINCIPAL_POLICIES: dict[str, PrincipalPolicy] = {
         allowed_access_levels=frozenset({AccessLevel.SHARED.value}),
         can_write=False,
     ),
-    "coworker:scribe": PrincipalPolicy(
-        name="coworker:scribe",
-        description="Documentation and summarisation over shareable project knowledge.",
+    "coworker:planner": PrincipalPolicy(
+        name="coworker:planner",
+        description="Read-only schedule, goal, project and decision knowledge for planning.",
         allowed_node_types=frozenset(
-            {"project", "document", "decision", "goal", "concept", "technology", "event", "topic"}
+            {"project", "goal", "decision", "event", "document", "concept", "topic"}
         ),
-        allowed_categories=frozenset({"projects", "decisions", "goals", "learning", "work"}),
+        allowed_categories=frozenset({"projects", "decisions", "goals", "learning", "work", "daily"}),
         max_sensitivity=Sensitivity.ORDINARY.value,
         allowed_access_levels=frozenset({AccessLevel.SHARED.value}),
         can_write=False,
+    ),
+    "coworker:scribe": PrincipalPolicy(
+        name="coworker:scribe",
+        description="Documentation, note curation and summarisation over shareable project knowledge.",
+        allowed_node_types=frozenset(
+            {"project", "document", "decision", "goal", "concept", "technology", "event", "topic"}
+        ),
+        allowed_categories=frozenset({"projects", "decisions", "goals", "learning", "work", "general"}),
+        max_sensitivity=Sensitivity.ORDINARY.value,
+        allowed_access_levels=frozenset({AccessLevel.SHARED.value}),
+        can_write=True,
     ),
     "coworker:researcher": PrincipalPolicy(
         name="coworker:researcher",

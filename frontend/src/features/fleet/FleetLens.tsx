@@ -1,4 +1,5 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useMemo, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
   ArrowRight,
@@ -76,60 +77,74 @@ export type Approval = {
   status: string;
 };
 
-const STATUS_FILTERS = [
-  { id: "all", label: "All Specialists (4)" },
-  { id: "ready", label: "Ready & Active" },
-  { id: "needs_setup", label: "Needs Setup" },
-] as const;
-
 export function FleetLens() {
-  const { selectedCoworkerId, setSelectedCoworkerId } = useLensStore();
+  const qc = useQueryClient();
+  const selectedCoworkerId = useLensStore((s) => s.selectedCoworkerId);
+  const setSelectedCoworkerId = useLensStore((s) => s.setSelectedCoworkerId);
 
-  const [coworkers, setCoworkers] = useState<Coworker[]>([]);
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [approvals, setApprovals] = useState<Approval[]>([]);
   const [search, setSearch] = useState("");
   const [selectedFilter, setSelectedFilter] = useState<string>("all");
-  const [error, setError] = useState("");
-  const [loading, setLoading] = useState(true);
+  const [actionError, setActionError] = useState("");
 
-  const refresh = useCallback(async () => {
-    try {
-      setLoading(true);
-      setError("");
-      const [cs, ps, aps] = await Promise.all([
-        api.get<Coworker[]>("/coworkers"),
-        api.get<Project[]>("/coding/projects"),
-        api.get<Approval[]>("/coworkers/approvals"),
-      ]);
-      // Ensure IRIS Core and BUBBA are never shown, only the 4 canonical specialists
-      const validSpecialists = cs.filter(
+  const coworkersQuery = useQuery({
+    queryKey: ["coworkers"],
+    queryFn: () => api.get<Coworker[]>("/coworkers"),
+    staleTime: 15_000,
+  });
+
+  const projectsQuery = useQuery({
+    queryKey: ["coding-projects"],
+    queryFn: () => api.get<Project[]>("/coding/projects"),
+    staleTime: 30_000,
+  });
+
+  const approvalsQuery = useQuery({
+    queryKey: ["coworker-approvals", "pending"],
+    queryFn: () => api.get<Approval[]>("/coworkers/approvals?status=pending"),
+    staleTime: 10_000,
+    refetchInterval: 20_000,
+  });
+
+  const coworkers = useMemo(
+    () =>
+      (coworkersQuery.data ?? []).filter(
         (c) =>
           !c.name.toLowerCase().includes("iris core") &&
           !c.name.toLowerCase().includes("bubba") &&
           c.id !== "00000000-0000-0000-0000-000000000001",
-      );
-      setCoworkers(validSpecialists);
-      setProjects(ps);
-      setApprovals(aps);
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+      ),
+    [coworkersQuery.data],
+  );
+  const projects = projectsQuery.data ?? [];
+  const approvals = approvalsQuery.data ?? [];
+  const loading = coworkersQuery.isFetching || approvalsQuery.isFetching;
+  const error =
+    actionError ||
+    (coworkersQuery.error ? String(coworkersQuery.error) : "") ||
+    (approvalsQuery.error ? String(approvalsQuery.error) : "");
 
-  useEffect(() => {
-    void refresh();
-  }, [refresh]);
+  const statusFilters = [
+    { id: "all", label: `All Specialists (${coworkers.length})` },
+    { id: "ready", label: "Ready & Active" },
+    { id: "needs_setup", label: "Needs Setup" },
+  ] as const;
+
+  const refresh = async () => {
+    setActionError("");
+    await Promise.all([
+      qc.invalidateQueries({ queryKey: ["coworkers"] }),
+      qc.invalidateQueries({ queryKey: ["coding-projects"] }),
+      qc.invalidateQueries({ queryKey: ["coworker-approvals"] }),
+    ]);
+  };
 
   const act = async (fn: () => Promise<unknown>) => {
-    setError("");
+    setActionError("");
     try {
       await fn();
       await refresh();
     } catch (e) {
-      setError(String(e));
+      setActionError(String(e));
     }
   };
 
@@ -230,7 +245,7 @@ export function FleetLens() {
               <div className="flex items-center gap-2">
                 <h1 className="text-2xl font-bold tracking-tight text-ink">Specialized Coworkers</h1>
                 <span className="rounded-full bg-ops-raised px-2 py-0.5 text-[11px] font-semibold text-ink-dim border border-ops-line">
-                  4 Active Fleet Roles
+                  {coworkers.length} Active Fleet Role{coworkers.length === 1 ? "" : "s"}
                 </span>
               </div>
               <p className="text-xs text-ink-dim mt-0.5">
@@ -333,7 +348,7 @@ export function FleetLens() {
         </div>
 
         <div className="flex items-center gap-1.5 overflow-x-auto pb-1 sm:pb-0 scrollbar-none">
-          {STATUS_FILTERS.map((f) => (
+          {statusFilters.map((f) => (
             <button
               key={f.id}
               onClick={() => setSelectedFilter(f.id)}

@@ -390,7 +390,11 @@ def get_speech_to_text() -> SpeechToText | None:
     resilient fallback to Gemini transcribe.
     """
     name = (settings.ai_stt_provider or "none").lower()
-    gemini_stt = GeminiSpeechToText("gemini-3.5-transcribe", _gemini_key()) if _gemini_key() else None
+    if name == "none":
+        return None
+
+    key = _gemini_key()
+    gemini_fallback_stt = GeminiSpeechToText("gemini-3.5-transcribe", key) if key else None
 
     if name == "groq" and settings.groq_api_key:
         groq_model = (
@@ -400,11 +404,11 @@ def get_speech_to_text() -> SpeechToText | None:
         )
         return ResilientSpeechToText(
             primary=GroqSpeechToText(api_key=settings.groq_api_key, model=groq_model),
-            fallback=gemini_stt,
+            fallback=gemini_fallback_stt,
         )
 
-    if name == "gemini" and gemini_stt:
-        return gemini_stt
+    if name == "gemini" and key:
+        return GeminiSpeechToText(settings.ai_stt_model or "gemini-3.5-transcribe", key)
 
     if name == "openai_compatible" and settings.ai_voice_base_url:
         return OpenAICompatibleSpeechToText(
@@ -415,10 +419,10 @@ def get_speech_to_text() -> SpeechToText | None:
     if settings.groq_api_key and name in {"auto", "default", ""}:
         return ResilientSpeechToText(
             primary=GroqSpeechToText(api_key=settings.groq_api_key, model="whisper-large-v3-turbo"),
-            fallback=gemini_stt,
+            fallback=gemini_fallback_stt,
         )
 
-    return gemini_stt
+    return gemini_fallback_stt
 
 
 def get_text_to_speech() -> TextToSpeech | None:

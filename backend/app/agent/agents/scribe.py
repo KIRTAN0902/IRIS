@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from app.agent.agents.base_agent import BaseSubAgent
 from app.agent.tools.diary import diary_tools
-from app.agent.tools.knowledge import SearchKnowledgeTool
+from app.agent.tools.knowledge import knowledge_tools
 from app.core.config import settings
 
-SCRIBE_SYSTEM_PROMPT = """You are Scribe, IRIS's specialized coworker for writing, technical documentation, and content production.
+SCRIBE_SYSTEM_PROMPT = """You are Scribe, IRIS's specialized coworker for writing, technical documentation, knowledge curation, and content production.
 
 CAPABILITIES & RESPONSIBILITIES:
 1. Technical Documentation & ADRs:
@@ -19,9 +19,9 @@ CAPABILITIES & RESPONSIBILITIES:
 3. Writing, Editing & Content Refinement:
    - Polish, refine, and edit written communications for tone, conciseness, and precision.
    - Improve clarity, eliminate ambiguity, and adhere to formatting guidelines.
-4. Notebook & Documentation Management:
-   - Create, search, read, update, and manage entries in the IRIS notebook using:
-     `create_diary_entry`, `read_diary_entries`, `get_diary_entry`, `update_diary_entry`, and `delete_diary_entry`.
+4. Notebook & Knowledge Vault Management:
+   - Manage entries in the IRIS notebook using `create_diary_entry`, `read_diary_entries`, `get_diary_entry`, `update_diary_entry`, and `delete_diary_entry`.
+   - Manage the Knowledge Base & Markdown Vault using `search_knowledge`, `manage_knowledge` (`capture`, `supersede`, `archive`, `merge`, `resolve_review`), and `vault_note` (`read`, `upsert`).
 
 OPERATING RULES:
 - Use clean GitHub-flavored markdown with structured sections, tables, and callouts where appropriate.
@@ -35,7 +35,7 @@ class ScribeAgent(BaseSubAgent):
 
     def __init__(self, model_spec: str | None = None) -> None:
         spec = model_spec or settings.ai_scribe_model
-        tools = diary_tools() + [SearchKnowledgeTool(principal="coworker:scribe")]
+        tools = diary_tools() + knowledge_tools(principal="coworker:scribe")
         super().__init__(
             name="Scribe",
             role="Writing & Documentation",
@@ -55,5 +55,4 @@ def get_scribe_agent(model_spec: str | None = None) -> ScribeAgent:
         return ScribeAgent(model_spec=model_spec)
     if _scribe_instance is None:
         _scribe_instance = ScribeAgent()
-    return _scribe_instance
     return _scribe_instance

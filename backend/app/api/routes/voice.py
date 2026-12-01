@@ -183,6 +183,71 @@ async def speak_stream(payload: SpeakIn, _: User = Depends(current_user)) -> Res
     )
 
 
+def _build_live_connect_config(
+    *,
+    language: str,
+    voice_name: str,
+    system_instruction: str,
+    tools_list: list,
+):
+    """Build Gemini Live config with sliding-window compression, session resumption, and explicit VAD."""
+    from google.genai import types
+
+    kwargs: dict = {
+        "response_modalities": ["AUDIO"],
+        "speech_config": types.SpeechConfig(
+            language_code=language,
+            voice_config=types.VoiceConfig(
+                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice_name)
+            ),
+        ),
+        "system_instruction": types.Content(parts=[types.Part.from_text(text=system_instruction)]),
+        "tools": tools_list,
+    }
+    if hasattr(types, "ContextWindowCompressionConfig") and hasattr(types, "SlidingWindow"):
+        kwargs["context_window_compression"] = types.ContextWindowCompressionConfig(
+            trigger_tokens=24_000,
+            sliding_window=types.SlidingWindow(target_tokens=12_000),
+        )
+    if hasattr(types, "SessionResumptionConfig"):
+        kwargs["session_resumption"] = types.SessionResumptionConfig(transparent=True)
+    if "explicit_vad_signal" in getattr(types.LiveConnectConfig, "model_fields", {}):
+        kwargs["explicit_vad_signal"] = True
+    return types.LiveConnectConfig(**kwargs)
+
+
+def _load_live_voice_context() -> tuple[User | None, str, str, str]:
+    """Load user, Standing Operator Profile, personal model, and situation snapshot synchronously in a worker thread."""
+    from app.core.database import SessionLocal
+    from app.core.security import get_current_user
+    from app.intelligence.personal_model import build_personal_model, render_personal_model
+    from app.intelligence.situation import build_situation, render_situation
+    from app.knowledge.profile import get_standing_operator_profile
+
+    user_name = "Kirtan"
+    situation_text = ""
+    pm_text = ""
+    user: User | None = None
+    with SessionLocal() as db:
+        user = get_current_user(db)
+        if user:
+            db.expunge(user)
+            user_name = user.name or "Kirtan"
+            standing_profile = ""
+            try:
+                standing_profile = get_standing_operator_profile(
+                    db, user.id, principal="iris_core", max_tokens=400
+                )
+            except Exception:
+                standing_profile = ""
+            sit = build_situation(db, user)
+            situation_text = render_situation(sit, detail="compact")
+            pm = build_personal_model(db, user)
+            compact_pm = render_personal_model(pm, detail="compact", include_standing_profile=False)
+            pm_text = f"{standing_profile}\n\n{compact_pm}".strip() if standing_profile else compact_pm
+    return user, user_name, pm_text, situation_text
+
+
 @router.websocket("/live")
 async def voice_live_websocket(
     websocket: WebSocket,
@@ -196,43 +261,35 @@ async def voice_live_websocket(
 
     try:
         from google.genai import types
+        from app.core.database import SessionLocal
 
         language = _live_language(websocket)
         voice_name = _live_voice(websocket)
         language_label = "English (India)" if language == "en-IN" else f"English ({language})"
 
+        user: User | None = None
         user_name = "Kirtan"
         situation_text = ""
         pm_text = ""
         try:
-            from app.core.database import SessionLocal
-            from app.core.security import get_current_user
-            from app.intelligence.personal_model import build_personal_model, render_personal_model
-            from app.intelligence.situation import build_situation, render_situation
-
-            with SessionLocal() as db:
-                user = get_current_user(db)
-                if user:
-                    user_name = user.name or "Kirtan"
-                    sit = build_situation(db, user)
-                    situation_text = render_situation(sit, detail="standard")
-                    pm = build_personal_model(db, user)
-                    pm_text = render_personal_model(pm, detail="standard")
+            user, user_name, pm_text, situation_text = await asyncio.to_thread(_load_live_voice_context)
         except Exception as exc:
             logger.warning("Failed to render situation for voice live: %s", exc)
 
+        if user is None:
+            await websocket.send_json({"type": "error", "message": "Unable to initialize operator session."})
+            await websocket.close(code=status.WS_1011_INTERNAL_ERROR)
+            return
+
         client = voice.get_genai_client()
         system_instruction = (
-            f"You are IRIS, an intelligent, sovereign personal AI companion and desktop workstation orchestrator.\n"
-            f"You are conversing directly with {user_name}.\n"
-            f"Your spoken language is {language_label}. Always reply in English, in clear, natural Indian English when the language is en-IN.\n"
-            "Never answer in Spanish or any other language, even if an earlier turn, a tool result or the user's message is in another language.\n"
-            "Only switch language if the user explicitly and unambiguously asks you to.\n"
-            "Speak with a natural, concise, intelligent, and warm tone suitable for real-time speech.\n"
-            "Keep your responses direct, conversational, and grounded in the user's real situation, tasks, and schedule below.\n"
-            "When the user asks you to perform any Windows laptop, desktop, OS, browser, file, or application task, ALWAYS call dispatch_autonomous_task(goal, context) so it runs asynchronously without blocking speech.\n"
-            "When you receive an [IRIS STATUS] approval request containing an approval_token, ask the user for verbal yes/no confirmation and then call resolve_pending_approval(approval_token, approved).\n"
-            "For Android phone app launches, screen inspection, or daily tasks, use launch_mobile_app, inspect_current_screen, query_screen_followup, manage_daily_tasks, or execute_iris_command.\n\n"
+            f"You are IRIS, an intelligent, sovereign personal AI companion and desktop workstation orchestrator for {user_name}.\n"
+            f"Language: {language_label}. Always reply in clear, natural English (Indian English for en-IN); never switch languages unless explicitly asked.\n"
+            "Voice style: 1-3 crisp, natural spoken sentences. No markdown, lists, or filler. Ground every answer in the real tasks, schedule, and situation below.\n"
+            "Tool rules:\n"
+            "- Windows laptop/desktop/browser/file/app work -> ALWAYS call dispatch_autonomous_task(goal, context) so it runs asynchronously without blocking speech.\n"
+            "- [IRIS STATUS] approval prompts with approval_token -> ask verbal yes/no confirmation, then call resolve_pending_approval(approval_token, approved).\n"
+            "- Phone apps, screen perception, tasks, or general IRIS actions -> launch_mobile_app, inspect_current_screen, query_screen_followup, manage_daily_tasks, or execute_iris_command.\n\n"
             f"{pm_text}\n\n"
             f"{situation_text}\n"
         )
@@ -243,16 +300,11 @@ async def voice_live_websocket(
         bridge = UnifiedVoiceBridge(SessionLocal, user, websocket)
         tools_list = bridge.get_callable_tools()
 
-        live_config = types.LiveConnectConfig(
-            response_modalities=["AUDIO"],
-            speech_config=types.SpeechConfig(
-                language_code=language,
-                voice_config=types.VoiceConfig(
-                    prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice_name)
-                ),
-            ),
-            system_instruction=types.Content(parts=[types.Part.from_text(text=system_instruction)]),
-            tools=tools_list,
+        live_config = _build_live_connect_config(
+            language=language,
+            voice_name=voice_name,
+            system_instruction=system_instruction,
+            tools_list=tools_list,
         )
 
         model_name = settings.ai_live_model or "gemini-3.8-live"
@@ -268,6 +320,8 @@ async def voice_live_websocket(
             bridge.attach_live_session(session)
 
             async def client_to_gemini():
+                import json
+
                 while True:
                     msg = await websocket.receive()
                     if msg.get("type") == "websocket.disconnect":
@@ -278,7 +332,6 @@ async def voice_live_websocket(
                             audio=types.Blob(data=msg["bytes"], mime_type="audio/pcm;rate=24000")
                         )
                     elif "text" in msg and msg["text"]:
-                        import json
                         try:
                             payload = json.loads(msg["text"])
                         except Exception:
@@ -297,12 +350,21 @@ async def voice_live_websocket(
                                     turns=[types.Content(role="user", parts=[types.Part.from_text(text=text)])],
                                     turn_complete=True,
                                 )
+                        elif p_type == "audio_stream_end":
+                            try:
+                                await session.send_realtime_input(audio_stream_end=True)
+                            except Exception:
+                                await session.send_client_content(turns=[], turn_complete=True)
                         elif p_type == "end_of_turn":
                             await session.send_client_content(turns=[], turn_complete=True)
                         elif p_type == "screen_capture_response":
                             screen_perception_service.complete_capture_future(payload)
                         elif p_type == "interrupt":
-                            pass
+                            # Signal explicit user activity start / barge-in to halt model audio generation
+                            try:
+                                await session.send_realtime_input(activity_start=types.ActivityStart())
+                            except Exception:
+                                pass
                         elif p_type == "ping":
                             await websocket.send_json({"type": "pong"})
 

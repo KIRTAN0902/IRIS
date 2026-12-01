@@ -77,11 +77,18 @@ def kill_process_tree(proc: subprocess.Popen) -> None:
     else:
         try:
             pgid = os.getpgid(pid)
-            os.killpg(pgid, signal.SIGTERM)
-            try:
-                proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                os.killpg(pgid, signal.SIGKILL)
+            if pgid != os.getpgrp():
+                os.killpg(pgid, signal.SIGTERM)
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    os.killpg(pgid, signal.SIGKILL)
+            else:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
         except Exception:
             try:
                 proc.terminate()

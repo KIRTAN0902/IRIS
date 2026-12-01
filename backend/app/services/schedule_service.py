@@ -33,6 +33,15 @@ def list_time_blocks(
     return q.order_by(TimeBlock.start_time.asc()).all()
 
 
+def _invalidate_ctx(user_id: int) -> None:
+    try:
+        from app.agent.agent import invalidate_user_context_cache
+
+        invalidate_user_context_cache(user_id)
+    except Exception:
+        pass
+
+
 def create_time_block(db: Session, user_id: int, data: TimeBlockCreate) -> TimeBlock:
     payload = data.model_dump()
     allow_overlap = payload.pop("allow_overlap", False)
@@ -44,6 +53,7 @@ def create_time_block(db: Session, user_id: int, data: TimeBlockCreate) -> TimeB
     db.add(block)
     db.commit()
     db.refresh(block)
+    _invalidate_ctx(user_id)
     return block
 
 
@@ -71,6 +81,7 @@ def update_time_block(db: Session, user_id: int, block_id: int, data: TimeBlockU
         setattr(block, key, value)
     db.commit()
     db.refresh(block)
+    _invalidate_ctx(user_id)
     return block
 
 
@@ -78,6 +89,7 @@ def delete_time_block(db: Session, user_id: int, block_id: int) -> None:
     block = get_time_block(db, user_id, block_id)
     db.delete(block)
     db.commit()
+    _invalidate_ctx(user_id)
 
 
 def find_overlapping_blocks(
@@ -126,4 +138,5 @@ def create_calendar_event(db: Session, user_id: int, data: CalendarEventCreate) 
     db.add(event)
     db.commit()
     db.refresh(event)
+    _invalidate_ctx(user_id)
     return event

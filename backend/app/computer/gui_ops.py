@@ -7,8 +7,17 @@ from ctypes import wintypes
 import time
 from typing import Any
 
-import pyautogui
-import pyperclip
+try:
+    import pyautogui
+    pyautogui.FAILSAFE = False
+    pyautogui.PAUSE = 0.03
+except Exception:  # pragma: no cover - desktop automation unavailable on headless/serverless hosts
+    pyautogui = None  # type: ignore[assignment]
+
+try:
+    import pyperclip
+except Exception:  # pragma: no cover - clipboard unavailable on headless/serverless hosts
+    pyperclip = None  # type: ignore[assignment]
 
 from app.computer.native_ops import ensure_dpi_aware, ensure_interactive_desktop, is_desktop_locked
 from app.computer.session import KillSwitchTriggeredError, session_manager
@@ -16,11 +25,7 @@ from app.core.logging import get_logger
 
 logger = get_logger("iris.computer.gui_ops")
 
-# Fail-safe: moving mouse to corner won't crash the daemon
-pyautogui.FAILSAFE = False
-pyautogui.PAUSE = 0.03
-
-user32 = ctypes.windll.user32
+user32 = getattr(ctypes, "windll", None).user32 if hasattr(ctypes, "windll") else None
 
 # Pointer-width ULONG_PTR for exact 64-bit / 32-bit SendInput ABI compatibility
 ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32

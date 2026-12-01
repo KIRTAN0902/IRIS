@@ -20,7 +20,7 @@ import { cn } from "@/lib/format";
  */
 export function PersistentIrisSphere() {
   const location = useLocation();
-  const { activeLens } = useLensStore();
+  const activeLens = useLensStore((s) => s.activeLens);
   const voice = useVoiceSession();
   const [isMobile, setIsMobile] = useState(false);
   const [reduceMotion, setReduceMotion] = useState(false);
@@ -69,22 +69,27 @@ export function PersistentIrisSphere() {
     }
   };
 
-  // Coordinated physical positions:
-  // Home: Bottom-centre dock (1.5rem bottom / 5.25rem mobile, 100px visual size)
-  // Other Pages: Bottom-right corner (1.5rem bottom / 5.25rem mobile, 60px compact visual size)
+  // GPU-composited transform-only travel (zero layout thrash on left/bottom):
+  // Home: Bottom-centre dock (100px visual size)
+  // Other Pages: Bottom-right corner (60px compact visual size)
+  const translateX = isHome
+    ? "calc(50vw - 50%)"
+    : isMobile
+    ? "calc(100vw - 2.5rem - 50%)"
+    : "calc(100vw - 3.25rem - 50%)";
+  const translateY = isMobile ? "-5.25rem" : "-1.5rem";
+
   const sphereStyle: React.CSSProperties = {
     position: "fixed",
     zIndex: 40,
-    left: isHome ? "50%" : isMobile ? "calc(100% - 2.5rem)" : "calc(100% - 3.25rem)",
-    bottom: isMobile ? "5.25rem" : "1.5rem",
+    left: 0,
+    bottom: 0,
     transform: isHome
-      ? "translate3d(-50%, 0, 0) scale(1)"
-      : "translate3d(-50%, 0, 0) scale(0.6)",
+      ? `translate3d(${translateX}, ${translateY}, 0) scale(1)`
+      : `translate3d(${translateX}, ${translateY}, 0) scale(0.6)`,
     transformOrigin: "center center",
-    transition: reduceMotion
-      ? "none"
-      : "left 650ms cubic-bezier(0.16, 1, 0.3, 1), bottom 650ms cubic-bezier(0.16, 1, 0.3, 1), transform 650ms cubic-bezier(0.16, 1, 0.3, 1)",
-    willChange: "left, bottom, transform",
+    transition: reduceMotion ? "none" : "transform 650ms cubic-bezier(0.16, 1, 0.3, 1)",
+    willChange: "transform",
   };
 
   return (
@@ -95,6 +100,7 @@ export function PersistentIrisSphere() {
     >
       <button
         type="button"
+        data-iris-voice-trigger="true"
         onClick={handleClick}
         aria-label={
           voice.phase === "off" ? "Start voice session with IRIS" : `IRIS status: ${voice.phase}`

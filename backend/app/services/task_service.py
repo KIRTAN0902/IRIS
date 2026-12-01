@@ -84,12 +84,22 @@ def _validate_refs(
             raise NotFoundError(f"Project {project_id} not found.", code="PROJECT_NOT_FOUND")
 
 
+def _invalidate_ctx(user_id: int) -> None:
+    try:
+        from app.agent.agent import invalidate_user_context_cache
+
+        invalidate_user_context_cache(user_id)
+    except Exception:
+        pass
+
+
 def create_task(db: Session, user_id: int, data: TaskCreate) -> Task:
     _validate_refs(db, user_id, goal_id=data.goal_id, project_id=data.project_id)
     task = Task(user_id=user_id, **data.model_dump())
     db.add(task)
     db.commit()
     db.refresh(task)
+    _invalidate_ctx(user_id)
     return task
 
 
@@ -113,6 +123,7 @@ def update_task(db: Session, user_id: int, task_id: int, data: TaskUpdate) -> Ta
         setattr(task, key, value)
     db.commit()
     db.refresh(task)
+    _invalidate_ctx(user_id)
     return task
 
 
@@ -127,6 +138,7 @@ def delete_task(db: Session, user_id: int, task_id: int) -> None:
         raise ConflictError("Task has scheduled time blocks; cancel them first.")
     db.delete(task)
     db.commit()
+    _invalidate_ctx(user_id)
 
 
 def complete_task(db: Session, user_id: int, task_id: int, actual_duration: int | None) -> Task:
@@ -142,6 +154,7 @@ def complete_task(db: Session, user_id: int, task_id: int, actual_duration: int 
         task.actual_duration = task.estimated_duration
     db.commit()
     db.refresh(task)
+    _invalidate_ctx(user_id)
     return task
 
 

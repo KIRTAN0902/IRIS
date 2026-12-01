@@ -71,8 +71,23 @@ def streaks(habit: Habit, done: set[date], today: date) -> tuple[int, int]:
     return current, max(best, current)
 
 
-def to_out(db: Session, habit: Habit, today: date) -> HabitOut:
-    done = _done_days(db, habit, today - timedelta(days=MAX_LOOKBACK_DAYS))
+def _invalidate_ctx(user_id: int) -> None:
+    try:
+        from app.agent.agent import invalidate_user_context_cache
+
+        invalidate_user_context_cache(user_id)
+    except Exception:
+        pass
+
+
+def to_out(
+    db: Session,
+    habit: Habit,
+    today: date,
+    *,
+    done_days: set[date] | None = None,
+) -> HabitOut:
+    done = done_days if done_days is not None else _done_days(db, habit, today - timedelta(days=MAX_LOOKBACK_DAYS))
     current, best = streaks(habit, done, today)
     return HabitOut(
         id=habit.id,
@@ -101,7 +116,18 @@ def list_habits(db: Session, user: User, *, include_inactive: bool = True) -> li
         q = q.filter(Habit.active.is_(True))
     habits = q.all()
     habits.sort(key=lambda h: (not h.active, h.time is None, h.time or "", h.position, h.id))
-    return [to_out(db, h, today) for h in habits]
+    if not habits:
+        return []
+    habit_ids = [h.id for h in habits]
+    since = today - timedelta(days=MAX_LOOKBACK_DAYS)
+    done_by_habit: dict[int, set[date]] = {hid: set() for hid in habit_ids}
+    for hid, day_val in (
+        db.query(HabitLog.habit_id, HabitLog.day)
+        .filter(HabitLog.habit_id.in_(habit_ids), HabitLog.day >= since)
+        .all()
+    ):
+        done_by_habit.setdefault(hid, set()).add(day_val)
+    return [to_out(db, h, today, done_days=done_by_habit.get(h.id, set())) for h in habits]
 
 
 def create(db: Session, user: User, data: HabitCreate) -> HabitOut:
@@ -110,6 +136,7 @@ def create(db: Session, user: User, data: HabitCreate) -> HabitOut:
     db.add(habit)
     db.commit()
     db.refresh(habit)
+    _invalidate_ctx(user.id)
     return to_out(db, habit, today_for(user))
 
 
@@ -121,12 +148,14 @@ def update(db: Session, user: User, habit_id: int, data: HabitUpdate) -> HabitOu
         setattr(habit, key, value)
     db.commit()
     db.refresh(habit)
+    _invalidate_ctx(user.id)
     return to_out(db, habit, today_for(user))
 
 
 def delete(db: Session, user: User, habit_id: int) -> None:
     db.delete(_get(db, user, habit_id))
     db.commit()
+    _invalidate_ctx(user.id)
 
 
 def check(db: Session, user: User, habit_id: int, *, done: bool = True, day: date | None = None) -> HabitOut:
@@ -143,6 +172,7 @@ def check(db: Session, user: User, habit_id: int, *, done: bool = True, day: dat
     elif not done and existing is not None:
         db.delete(existing)
         db.commit()
+    _invalidate_ctx(user.id)
     return to_out(db, habit, today_for(user))
 
 

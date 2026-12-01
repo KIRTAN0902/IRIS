@@ -45,7 +45,7 @@ class Settings(BaseSettings):
 
     # Provider-neutral model settings. These win over the legacy per-vendor
     # variables below, so switching models is only ever an .env change.
-    ai_model: str | None = "gemini-3.1-flash-lite"
+    ai_model: str | None = "gemini-3.8-flash"
     ai_fallback_model: str | None = "gemini-3.5-flash-lite"
     ai_base_url: str | None = None
     ai_api_key: str | None = None
@@ -60,6 +60,9 @@ class Settings(BaseSettings):
     # each step makes new, successful progress, up to the hard cap.
     ai_agent_max_steps: int = 8
     ai_agent_max_steps_hard: int = 24
+    # Free context caching on supported Gemini Flash models (gemini-3.8-flash).
+    ai_context_cache_enabled: bool = True
+    ai_context_cache_ttl_seconds: int = 300
     # JSON overrides for ModelCapabilities, e.g. {"native_tools": false}.
     ai_capabilities: str | None = None
     # JSON merged into every request body, e.g. {"reasoning_effort": "high"}.
@@ -92,9 +95,9 @@ class Settings(BaseSettings):
     nvidia_model: str = "google/gemma-4-31b-it"
     nvidia_timeout_seconds: float = 90.0
 
-    # Gemini
+    # Gemini (AI Studio free-tier aligned)
     gemini_api_key: str | None = None
-    gemini_model: str = "gemini-3.1-flash-lite"
+    gemini_model: str = "gemini-3.8-flash"
     gemini_fallback_model: str | None = "gemini-3.5-flash-lite"
     gemini_timeout_seconds: float = 45.0
 
@@ -106,22 +109,23 @@ class Settings(BaseSettings):
 
     # Multi-Agent Routing & System 1 Decision Router (Jev alternative)
     ai_multi_agent_enabled: bool = True
-    ai_router_model: str = "groq:qwen/qwen3.8-27b"
-    ai_orchestrator_model: str = "gemini:gemini-3.1-flash-lite"
-    ai_operator_model: str = "gemini:gemini-3.1-flash-lite"
-    ai_planner_model: str = "gemini:gemini-3.1-flash-lite"
-    ai_scribe_model: str = "gemini:gemini-3.1-flash-lite"
-    ai_bubba_model: str = "gemini:gemini-3.1-flash-lite"
+    ai_router_model: str = "gemini:gemini-3.5-flash-lite"
+    ai_orchestrator_model: str = "gemini:gemini-3.8-flash"
+    ai_operator_model: str = "gemini:gemini-3.8-flash"
+    ai_planner_model: str = "gemini:gemini-3.8-flash"
+    ai_scribe_model: str = "gemini:gemini-3.5-flash-lite"
+    ai_bubba_model: str = "gemini:gemini-3.8-flash"
+    ai_notification_model: str = "gemini:gemini-3.5-flash-lite"
     ai_vision_model: str = "gemini:gemini-3.1-flash-lite"
 
     # --- Ephemeral Vision ---
-    # Default to ultra-fast Gemini Flash with resilient serial fallback on rate limits
+    # Default to ultra-fast Gemini Flash Lite with resilient serial fallback on rate limits
     # and secondary fallback to NVIDIA NIM.
     vision_provider: str = "gemini"
     vision_model_name: str = "gemini-3.1-flash-lite"
     vision_max_image_mb: int = 10
     vision_timeout_seconds: float = 45.0
-    vision_fallback_model: str | None = "gemini-3.5-flash"
+    vision_fallback_model: str | None = "gemini-3.5-flash-lite"
     vision_serial_processing: bool = False
 
     # --- Antigravity (agy) ConPTY Bridge ---

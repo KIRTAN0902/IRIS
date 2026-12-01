@@ -273,7 +273,7 @@ class DecisionContextBuilder:
         attention_objects = generate_attention_items(db, user, signals=raw_signals, now_utc=now_utc)
         attention_items = [item.to_dict() for item in attention_objects]
 
-        # 12. Persistent User Memories
+        # 12. Persistent User Memories & Standing Operator Profile (Knowledge Graph)
         active_memories = memory_service.get_memories(db, user.id, is_active=True, limit=15)
         memories_data = [
             {
@@ -285,6 +285,37 @@ class DecisionContextBuilder:
             }
             for m in active_memories
         ]
+        standing_operator_profile = ""
+        knowledge_highlights: list[dict[str, Any]] = []
+        try:
+            from app.knowledge.profile import get_standing_operator_profile
+            from app.knowledge.retrieval import knowledge_retrieval
+            from app.knowledge.types import redact_credentials
+
+            standing_operator_profile = get_standing_operator_profile(
+                db, user.id, principal="iris_core", max_tokens=450
+            )
+            kb_res = knowledge_retrieval.search(
+                db,
+                user_id=user.id,
+                query="startup priorities decisions goals preferences constraints",
+                principal="iris_core",
+                limit=6,
+            )
+            for item in kb_res.get("results", []):
+                text = redact_credentials(item.get("claim_text") or "").strip()
+                if not text or text == "[REDACTED_CREDENTIAL]":
+                    continue
+                knowledge_highlights.append(
+                    {
+                        "node": item.get("node_name"),
+                        "type": item.get("claim_type"),
+                        "claim": text,
+                        "verification": item.get("verification_status"),
+                    }
+                )
+        except Exception:
+            pass
 
         # Dynamically declare external domains based on actual connected accounts
         from app.models.email_account import EmailAccount
@@ -305,6 +336,8 @@ class DecisionContextBuilder:
             "current_energy": current_energy or "NORMAL",
             "facts": facts,
             "preferences": preferences,
+            "standing_operator_profile": standing_operator_profile,
+            "knowledge_highlights": knowledge_highlights,
             "memories": memories_data,
             "goals": goals_data,
             "urgent_obligations": urgent_obligations,

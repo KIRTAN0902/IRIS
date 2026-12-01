@@ -61,11 +61,17 @@ class BaseSubAgent:
         history: list[ChatMessage] | None = None,
     ) -> SubAgentReport:
         """Run the sub-agent loop against the user instruction and return an execution report."""
+        standing_prefix = ""
         extra_ctx = ""
         if context:
-            extra_ctx = f"\n\nLIVE CONTEXT:\n{json.dumps(context, default=str)}"
+            live_ctx = dict(context)
+            sp = live_ctx.pop("standing_profile", "")
+            if sp:
+                standing_prefix = f"\n\n{sp}"
+            if live_ctx:
+                extra_ctx = f"\n\nLIVE CONTEXT:\n{json.dumps(live_ctx, default=str)}"
 
-        full_system = f"{self.system_prompt}{extra_ctx}"
+        full_system = f"{self.system_prompt}{standing_prefix}{extra_ctx}"
 
         try:
             result: HarnessResult = await self.harness.run(

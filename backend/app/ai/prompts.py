@@ -81,5 +81,9 @@ def format_context_for_prompt(context: dict) -> str:
 
 
 def with_context(base_prompt: str, context: dict) -> str:
-    """Append compact JSON context to a base system prompt."""
-    return f"{base_prompt}\n\nContext:\n{json.dumps(context, default=str)}"
+    """Append Standing Operator Profile (prefix-cacheable) then volatile JSON context."""
+    volatile_ctx = dict(context)
+    standing = (volatile_ctx.pop("standing_operator_profile", "") or "").strip()
+    prefix = f"{base_prompt}\n\n{standing}" if standing else base_prompt
+    return f"{prefix}\n\nContext:\n{json.dumps(volatile_ctx, default=str)}"
+

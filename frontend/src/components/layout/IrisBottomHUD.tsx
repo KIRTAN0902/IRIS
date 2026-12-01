@@ -5,7 +5,8 @@ import { cn } from "@/lib/format";
 
 export function IrisBottomHUD() {
   const navigate = useNavigate();
-  const { activeLens, setActiveLens } = useLensStore();
+  const activeLens = useLensStore((s) => s.activeLens);
+  const setActiveLens = useLensStore((s) => s.setActiveLens);
 
   const handleSelectLens = (lens: IrisLens) => {
     setActiveLens(lens);

@@ -276,6 +276,15 @@ class IrisAgent:
                                 exclude_ids={r["conversation_id"] for r in recent},
                                 limit=3,
                             )
+                            standing_profile = ""
+                            try:
+                                from app.knowledge.profile import get_standing_operator_profile
+
+                                standing_profile = get_standing_operator_profile(
+                                    db, user.id, principal="iris_core", max_tokens=550
+                                )
+                            except Exception:
+                                standing_profile = ""
                             result = await self.harness.run(
                                 provider=provider,
                                 db=db,
@@ -284,7 +293,10 @@ class IrisAgent:
                                     ctx,
                                     # Profile memories are already in the personal model.
                                     [m for m in relevant_memories if m.id not in profile_ids],
-                                    personal_model=render_personal_model(personal_model, detail),
+                                    standing_profile=standing_profile,
+                                    personal_model=render_personal_model(
+                                        personal_model, detail, include_standing_profile=False
+                                    ),
                                     situation=render_situation(situation, detail),
                                     shared=conversation_memory.render_conversations(recent, related),
                                     knowledge=knowledge_context,
@@ -517,6 +529,7 @@ class IrisAgent:
         context: dict[str, Any],
         memories: list[AIMemory] | None = None,
         *,
+        standing_profile: str = "",
         personal_model: str = "",
         situation: str = "",
         shared: str = "",
@@ -540,7 +553,7 @@ HOW YOU OPERATE:
 2. AWARE: Know what is pending, what matters most, what is already done and what is next. Do not ask the user for information that is already in your context.
 3. PERSONAL: Tailor every suggestion to their routine, work style, peak hours, focus length and estimation habits (e.g. pad estimates if they usually run long, put deep work in their peak window). Honour every stated preference, constraint and instruction.
 4. ANTICIPATE: If something important needs attention (overdue work, a deadline today, a clash with the next commitment, working past sleep time, a goal falling behind), say so briefly even if not asked.
-5. ACT: When the user asks to change something or to remember something, use the tools. When they share a lasting fact about their routine, work style, preferences or people, save it with save_memory.
+5. ACT & KNOWLEDGE BASE: When the user asks to change something or remember/update a fact, preference, decision, or goal, use your tools (`manage_knowledge`, `search_knowledge`, `vault_note`). For lasting facts or updates, use `manage_knowledge(action="capture"|"supersede"|"archive"|"merge"|"resolve_review")`.
 6. ONE MEMORY: Every conversation with the user shares the same memory. What was discussed in other conversations (below) is something you already know; connect it naturally (e.g. relate internship plans to startup decisions). Never say you cannot see other conversations; use search_conversations / get_conversation for details.
 7. HONEST: Not connected yet: {unavailable}. Say so instead of guessing.
 9. FULL LAPTOP ACCESS & CONTROL (TERMINAL & FILESYSTEM): You have unrestricted, full access to the user's entire Windows laptop workstation:
@@ -595,6 +608,9 @@ HOW YOU OPERATE:
      * Accurate Dates: Always record the exact date (occurred_on="YYYY-MM-DD") for each transaction as shown in the statement. Do not use today's date if a specific past date is shown.
      * Categories: Pick the closest category (Food & Dining, Groceries, Transport, Shopping, Bills & Utilities, Rent, Subscriptions, Health, Entertainment, Travel, Other).""",
         ]
+        # Prompt cache ordering: [Static rules] -> [Standing Operator Profile] -> [Personal Model] -> [Volatile per-turn context]
+        if standing_profile:
+            sections.append(standing_profile)
         if personal_model:
             sections.append(personal_model)
         if situation:

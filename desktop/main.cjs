@@ -175,12 +175,8 @@ async function ensureServices() {
 }
 
 // Watchdog: automatically restart backend if it goes down while IRIS desktop runs
-watchdogTimer = setInterval(async () => {
-  const backendUp = await checkUrl(BACKEND_URL);
-  if (!backendUp) {
-    log('Watchdog: Backend offline on port 8000, resurrecting...');
-    await ensureServices();
-  }
+watchdogTimer = setInterval(() => {
+  ensureServices().catch((err) => log(`Watchdog ensureServices error: ${err?.message || err}`));
 }, 30000);
 
 function createWindow() {
@@ -191,7 +187,7 @@ function createWindow() {
     minHeight: 620,
     title: 'IRIS',
     icon: ICON_PATH,
-    backgroundColor: '#f7f8fa',
+    backgroundColor: '#f8fafb',
     autoHideMenuBar: true,
     show: false,
     webPreferences: {
@@ -373,8 +369,24 @@ let wakeWordPausedByUser = false;
 let wakeStreamReq = null;
 let wakeStreamRetryTimer = null;
 
+function scheduleWakeWordStreamRetry(delayMs) {
+  if (isQuitting) return;
+  if (wakeStreamRetryTimer) {
+    clearTimeout(wakeStreamRetryTimer);
+    wakeStreamRetryTimer = null;
+  }
+  wakeStreamRetryTimer = setTimeout(() => {
+    wakeStreamRetryTimer = null;
+    startWakeWordEventStream();
+  }, delayMs);
+}
+
 function startWakeWordEventStream() {
   if (isQuitting) return;
+  if (wakeStreamRetryTimer) {
+    clearTimeout(wakeStreamRetryTimer);
+    wakeStreamRetryTimer = null;
+  }
   try {
     if (wakeStreamReq) {
       try { wakeStreamReq.destroy(); } catch {}
@@ -390,7 +402,7 @@ function startWakeWordEventStream() {
       (res) => {
         if (res.statusCode !== 200) {
           res.resume();
-          wakeStreamRetryTimer = setTimeout(startWakeWordEventStream, 4000);
+          scheduleWakeWordStreamRetry(4000);
           return;
         }
         let buf = '';
@@ -415,16 +427,16 @@ function startWakeWordEventStream() {
           }
         });
         res.on('end', () => {
-          if (!isQuitting) wakeStreamRetryTimer = setTimeout(startWakeWordEventStream, 3000);
+          scheduleWakeWordStreamRetry(3000);
         });
       }
     );
     req.on('error', () => {
-      if (!isQuitting) wakeStreamRetryTimer = setTimeout(startWakeWordEventStream, 4000);
+      scheduleWakeWordStreamRetry(4000);
     });
     wakeStreamReq = req;
   } catch {
-    if (!isQuitting) wakeStreamRetryTimer = setTimeout(startWakeWordEventStream, 4000);
+    scheduleWakeWordStreamRetry(4000);
   }
 }
 
@@ -452,22 +464,27 @@ function triggerEmergencyKillSwitch(source = 'electron_global') {
   // 1. Direct local out-of-band sentinel signal (guaranteed <1ms, independent of HTTP/network)
   writeSecureSentinel(source);
 
-  // 2. HTTP secondary dispatch to local backend
+  // 2. HTTP secondary dispatch to local backend (authenticated with local device key when present)
   try {
     const postData = JSON.stringify({ source });
+    const headers = {
+      'Content-Type': 'application/json',
+      'Content-Length': Buffer.byteLength(postData),
+    };
+    const devKey = getLocalDeviceKey();
+    if (devKey) headers['X-Computer-Auth-Token'] = devKey;
+
     const req = http.request(
       {
         hostname: '127.0.0.1',
         port: 8000,
         path: '/api/computer/kill-switch',
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(postData),
-        },
+        headers,
         timeout: 2000,
       },
       (res) => {
+        res.resume();
         log(`Kill switch HTTP response: status ${res.statusCode}`);
       }
     );
@@ -723,9 +740,11 @@ app.whenReady().then(() => {
     if (reqUrl.pathname.startsWith('/api/')) {
       const targetUrl = 'http://127.0.0.1:8000' + reqUrl.pathname + reqUrl.search;
       try {
+        const proxyHeaders = new Headers(request.headers);
+        proxyHeaders.delete('host');
         const fetchOpts = {
           method: request.method,
-          headers: request.headers,
+          headers: proxyHeaders,
         };
         if (request.method !== 'GET' && request.method !== 'HEAD') {
           fetchOpts.body = request.body;

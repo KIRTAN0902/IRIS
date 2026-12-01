@@ -7,7 +7,9 @@ SDK errors into IRIS AIProviderError hierarchy.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import time
 from contextvars import ContextVar
 from typing import Any, TypeVar
 
@@ -37,6 +39,11 @@ T = TypeVar("T", bound=BaseModel)
 
 GEMINI_OPENAI_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 
+# Free context caching on Gemini AI Studio (gemini-3.8-flash).
+_CONTEXT_CACHE_MIN_CHARS = 8192
+_CONTEXT_CACHE_MAX_ENTRIES = 16
+_CONTEXT_CACHE_SUPPORTED_MODELS = ("gemini-3.8-flash",)
+
 active_turn_backend: ContextVar[OpenAICompatibleProvider | None] = ContextVar(
     "active_turn_backend", default=None
 )
@@ -45,15 +52,16 @@ active_turn_backend: ContextVar[OpenAICompatibleProvider | None] = ContextVar(
 class GeminiProvider(AIProvider):
     """AIProvider implementation for Google Gemini.
 
-    Structured output uses the native SDK (server-side schema enforcement);
-    multi-turn chat and tool calling go through Gemini's OpenAI-compatible
-    endpoint so the agent harness can drive Gemini like any other model.
+    Structured output uses the native SDK (server-side schema enforcement +
+    optional free context caching on gemini-3.8-flash); multi-turn chat and
+    tool calling go through Gemini's OpenAI-compatible endpoint so the agent
+    harness can drive Gemini like any other model.
     """
 
     def __init__(
         self,
         api_key: str | None = None,
-        model: str = "gemini-2.5-flash",
+        model: str = "gemini-3.8-flash",
         fallback_model: str | None = None,
         timeout_seconds: float = 45.0,
         *,
@@ -61,10 +69,11 @@ class GeminiProvider(AIProvider):
         **chat_kwargs: Any,
     ):
         self._api_key = api_key or ""
-        self._model = model or "gemini-2.5-flash"
+        self._model = model or "gemini-3.8-flash"
         self._fallback_model = fallback_model if (fallback_model and fallback_model != self._model) else None
         self._timeout = timeout_seconds
         self._client = None
+        self._context_caches: dict[str, tuple[str, float]] = {}
         self._caps: ModelCapabilities = resolve_capabilities(self._model, capability_overrides)
         chat_model = (
             f"models/{self._model}"
@@ -74,9 +83,12 @@ class GeminiProvider(AIProvider):
         is_live_key = bool(
             self._api_key and settings.gemini_api_key and self._api_key == settings.gemini_api_key
         )
+        has_fallback_chain = bool(self._fallback_model or is_live_key)
         primary_kwargs = dict(chat_kwargs)
-        if self._fallback_model and (primary_kwargs.get("max_retries") or 0) > 1:
-            primary_kwargs["max_retries"] = 1
+        if has_fallback_chain:
+            if (primary_kwargs.get("max_retries") or 0) > 1:
+                primary_kwargs["max_retries"] = 1
+            primary_kwargs.setdefault("fast_fail_on_429", True)
         if is_live_key and "gemma" not in chat_model.lower():
             primary_kwargs["extra_body"] = {
                 "reasoning_effort": "none",
@@ -102,6 +114,8 @@ class GeminiProvider(AIProvider):
             fb_kwargs = dict(chat_kwargs)
             if (fb_kwargs.get("max_retries") or 0) > 1:
                 fb_kwargs["max_retries"] = 1
+            if is_live_key:
+                fb_kwargs.setdefault("fast_fail_on_429", True)
             if is_live_key and "gemma" not in fallback_chat_model.lower():
                 fb_kwargs["extra_body"] = {
                     "reasoning_effort": "none",
@@ -122,41 +136,45 @@ class GeminiProvider(AIProvider):
 
         self._secondary_fallbacks: list[OpenAICompatibleProvider] = []
         if is_live_key:
+            seen_models = {
+                self._model.replace("models/", ""),
+                (self._fallback_model or "").replace("models/", ""),
+            }
+            free_tier_candidates = [
+                cand
+                for cand in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.8-flash")
+                if cand not in seen_models
+            ]
+            for idx, cand in enumerate(free_tier_candidates):
+                seen_models.add(cand)
+                is_last = idx == len(free_tier_candidates) - 1 and not settings.groq_api_key
+                self._secondary_fallbacks.append(
+                    OpenAICompatibleProvider(
+                        name="gemini",
+                        label="Gemini",
+                        base_url=GEMINI_OPENAI_URL,
+                        model=cand,
+                        api_key=self._api_key,
+                        timeout_seconds=timeout_seconds,
+                        capabilities=resolve_capabilities(cand),
+                        max_retries=1,
+                        fast_fail_on_429=not is_last,
+                        extra_body={"reasoning_effort": "none"},
+                    )
+                )
             if settings.groq_api_key:
                 self._secondary_fallbacks.append(
                     OpenAICompatibleProvider(
                         name="groq",
                         label="Groq",
                         base_url=settings.groq_base_url or "https://api.groq.com/openai/v1",
-                        model="qwen/qwen3.8-27b",
+                        model=settings.groq_model or "qwen/qwen3.8-27b",
                         api_key=settings.groq_api_key,
                         timeout_seconds=min(timeout_seconds, 25.0),
-                        capabilities=resolve_capabilities("qwen/qwen3.8-27b"),
+                        capabilities=resolve_capabilities(settings.groq_model or "qwen/qwen3.8-27b"),
                         max_retries=1,
                     )
                 )
-            seen_models = {
-                self._model.replace("models/", ""),
-                (self._fallback_model or "").replace("models/", ""),
-            }
-            for cand in ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.1-flash-lite"):
-                if cand not in seen_models:
-                    seen_models.add(cand)
-                    cand_model = cand
-                    cand_extra = {"reasoning_effort": "none"}
-                    self._secondary_fallbacks.append(
-                        OpenAICompatibleProvider(
-                            name="gemini",
-                            label="Gemini",
-                            base_url=GEMINI_OPENAI_URL,
-                            model=cand_model,
-                            api_key=self._api_key,
-                            timeout_seconds=timeout_seconds,
-                            capabilities=resolve_capabilities(cand),
-                            max_retries=1,
-                            extra_body=cand_extra,
-                        )
-                    )
 
     @property
     def name(self) -> str:
@@ -363,20 +381,61 @@ class GeminiProvider(AIProvider):
             else schema
         )
 
+        def _maybe_get_context_cache(model_to_use: str) -> str | None:
+            if not settings.ai_context_cache_enabled or len(system) < _CONTEXT_CACHE_MIN_CHARS:
+                return None
+            clean_m = model_to_use.replace("models/", "").lower()
+            if not any(clean_m.startswith(m) for m in _CONTEXT_CACHE_SUPPORTED_MODELS):
+                return None
+            caches_api = getattr(client, "caches", None)
+            if caches_api is None or not hasattr(caches_api, "create"):
+                return None
+            cache_key = f"{clean_m}:{hashlib.sha256(system.encode('utf-8')).hexdigest()}"
+            now = time.monotonic()
+            cached = self._context_caches.get(cache_key)
+            if cached and cached[1] > now + 15.0:
+                return cached[0]
+            try:
+                from google.genai import types
+
+                ttl_s = max(60, int(settings.ai_context_cache_ttl_seconds or 300))
+                created = caches_api.create(
+                    model=model_to_use,
+                    config=types.CreateCachedContentConfig(
+                        system_instruction=system,
+                        ttl=f"{ttl_s}s",
+                    ),
+                )
+                cache_name = getattr(created, "name", None)
+                if cache_name:
+                    if len(self._context_caches) >= _CONTEXT_CACHE_MAX_ENTRIES:
+                        oldest_key = min(self._context_caches, key=lambda k: self._context_caches[k][1])
+                        self._context_caches.pop(oldest_key, None)
+                    self._context_caches[cache_key] = (cache_name, now + ttl_s)
+                    return cache_name
+            except Exception as cache_exc:
+                logger.debug("Gemini context cache skipped for %s: %s", model_to_use, type(cache_exc).__name__)
+            return None
+
         def _call_gemini(model_to_use: str) -> str:
             from google.genai import types
 
-            config = types.GenerateContentConfig(
-                system_instruction=system,
-                temperature=self._caps.structured_temperature,
-                response_mime_type="application/json",
-                response_schema=clean_response_schema,
-            )
             normalized_model = (
                 f"models/{model_to_use}"
                 if model_to_use.startswith("gemma-") and not model_to_use.startswith("models/")
                 else model_to_use
             )
+            cached_name = _maybe_get_context_cache(normalized_model)
+            config_kwargs: dict[str, Any] = {
+                "temperature": self._caps.structured_temperature,
+                "response_mime_type": "application/json",
+                "response_schema": clean_response_schema,
+            }
+            if cached_name:
+                config_kwargs["cached_content"] = cached_name
+            else:
+                config_kwargs["system_instruction"] = system
+            config = types.GenerateContentConfig(**config_kwargs)
             response = client.models.generate_content(
                 model=normalized_model,
                 contents=prompt,

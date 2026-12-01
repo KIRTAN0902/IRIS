@@ -38,12 +38,22 @@ def _validate_parent(db: Session, user_id: int, parent_goal_id: int | None) -> N
         raise NotFoundError("Parent goal not found.", code="GOAL_NOT_FOUND")
 
 
+def _invalidate_ctx(user_id: int) -> None:
+    try:
+        from app.agent.agent import invalidate_user_context_cache
+
+        invalidate_user_context_cache(user_id)
+    except Exception:
+        pass
+
+
 def create_goal(db: Session, user_id: int, data: GoalCreate) -> Goal:
     _validate_parent(db, user_id, data.parent_goal_id)
     goal = Goal(user_id=user_id, **data.model_dump())
     db.add(goal)
     db.commit()
     db.refresh(goal)
+    _invalidate_ctx(user_id)
     return goal
 
 
@@ -82,6 +92,7 @@ def update_goal(db: Session, user_id: int, goal_id: int, data: GoalUpdate) -> Go
 
     db.commit()
     db.refresh(goal)
+    _invalidate_ctx(user_id)
     return goal
 
 
@@ -91,6 +102,7 @@ def delete_goal(db: Session, user_id: int, goal_id: int) -> None:
         raise ConflictError("Delete or re-parent child goals first.", code="GOAL_HAS_CHILDREN")
     db.delete(goal)
     db.commit()
+    _invalidate_ctx(user_id)
 
 
 def build_tree(goals: list[Goal]) -> list[GoalTreeNode]:

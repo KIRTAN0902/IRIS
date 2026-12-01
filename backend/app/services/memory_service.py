@@ -50,7 +50,15 @@ class MemoryService:
         *,
         commit: bool = True,
     ) -> list[AIMemory]:
-        """Search active memories relevant to a query using term-matching and importance weighting."""
+        """Search active memories and Knowledge Graph claims relevant to a query."""
+        # Idempotently mirror any pre-existing legacy memories into Knowledge.
+        try:
+            from app.knowledge.migration import ensure_memories_migrated_to_knowledge
+
+            ensure_memories_migrated_to_knowledge(db, user_id=user_id)
+        except Exception:
+            pass
+
         active_memories = (
             db.query(AIMemory)
             .filter(AIMemory.user_id == user_id, AIMemory.is_active.is_(True))
@@ -59,74 +67,114 @@ class MemoryService:
             .all()
         )
 
-        if not active_memories:
-            return []
-
-        if not query.strip():
-            # Return top memories by importance
-            top = active_memories[:limit]
-            if mark_accessed:
-                self._touch_memories(db, top, commit=commit)
-            return top
-
-        # Extract words from query for keyword scoring
-        query_words = set(re.findall(r"\w{3,}", query.lower()))
-
-        scored_memories: list[tuple[float, AIMemory]] = []
+        top_candidates: list[AIMemory] = []
         now = utcnow()
 
-        for mem in active_memories:
-            score = mem.importance  # Base score between 0.0 and 1.0
+        if active_memories:
+            if not query.strip():
+                top_candidates = active_memories[:limit]
+            else:
+                query_words = set(re.findall(r"\w{3,}", query.lower()))
+                scored_memories: list[tuple[float, AIMemory]] = []
+                for mem in active_memories:
+                    score = mem.importance
+                    content_lower = mem.content.lower()
+                    key_lower = (mem.key or "").lower()
+                    cat_lower = mem.category.lower()
 
-            content_lower = mem.content.lower()
-            key_lower = (mem.key or "").lower()
-            cat_lower = mem.category.lower()
+                    if query.lower() in content_lower:
+                        score += 2.0
+                    if mem.key and (
+                        mem.key.lower() in query.lower() or any(w in key_lower for w in query_words)
+                    ):
+                        score += 1.5
+                    for word in query_words:
+                        if word in content_lower:
+                            score += 0.5
+                        if word in key_lower:
+                            score += 0.8
+                        if word in cat_lower:
+                            score += 0.3
+                    if mem.updated_at:
+                        days_old = max(0, (now - mem.updated_at).total_seconds() / 86400)
+                        score += max(0.0, 0.5 - (days_old * 0.05))
+                    scored_memories.append((score, mem))
 
-            # Exact phrase match
-            if query.lower() in content_lower:
-                score += 2.0
+                scored_memories.sort(key=lambda x: x[0], reverse=True)
+                for s, mem in scored_memories[:limit]:
+                    if s >= 0.7 or len(top_candidates) < 3:
+                        top_candidates.append(mem)
 
-            # Match on key
-            if mem.key and (mem.key.lower() in query.lower() or any(w in key_lower for w in query_words)):
-                score += 1.5
+        # Merge permission-filtered Knowledge Graph claims (e.g. facts saved directly via KB tools).
+        if len(top_candidates) < limit and query.strip():
+            seen_norm = {" ".join((m.content or "").lower().split()) for m in top_candidates}
+            try:
+                from app.knowledge.retrieval import knowledge_retrieval
 
-            # Word overlap match
-            for word in query_words:
-                if word in content_lower:
-                    score += 0.5
-                if word in key_lower:
-                    score += 0.8
-                if word in cat_lower:
-                    score += 0.3
-
-            # Recency bias (bonus for recently updated memories)
-            if mem.updated_at:
-                days_old = max(0, (now - mem.updated_at).total_seconds() / 86400)
-                score += max(0.0, 0.5 - (days_old * 0.05))
-
-            scored_memories.append((score, mem))
-
-        # Sort by score descending
-        scored_memories.sort(key=lambda x: x[0], reverse=True)
-
-        # Select top candidates that meet minimal relevance threshold or high importance
-        top_candidates: list[AIMemory] = []
-        for s, mem in scored_memories[:limit]:
-            if s >= 0.7 or len(top_candidates) < 3:
-                top_candidates.append(mem)
+                kb_res = knowledge_retrieval.search(
+                    db,
+                    user_id=user_id,
+                    query=query,
+                    principal="iris_core",
+                    limit=limit,
+                )
+                for item in kb_res.get("results", []):
+                    claim_text = (item.get("claim_text") or "").strip()
+                    norm = " ".join(claim_text.lower().split())
+                    if not claim_text or norm in seen_norm:
+                        continue
+                    seen_norm.add(norm)
+                    node_type = str(item.get("node_type") or "").upper()
+                    claim_type = str(item.get("claim_type") or "").upper()
+                    mapped_cat = (
+                        "PREFERENCE"
+                        if node_type == "PREFERENCE"
+                        else "PROJECT"
+                        if node_type == "PROJECT"
+                        else "PEOPLE"
+                        if node_type == "PERSON"
+                        else "FACT"
+                        if claim_type in {"FACT", "DECISION", "GOAL"}
+                        else "GENERAL"
+                    )
+                    synthetic = AIMemory(
+                        id=0,
+                        user_id=user_id,
+                        conversation_id=None,
+                        category=mapped_cat,
+                        key=(item.get("node_name") or "")[:120] or None,
+                        content=claim_text,
+                        importance=min(1.0, max(0.5, float(item.get("confidence") or 0.7))),
+                        confidence=float(item.get("confidence") or 0.7),
+                        source="KNOWLEDGE_BASE",
+                        is_active=True,
+                        access_count=0,
+                        last_accessed_at=None,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                    top_candidates.append(synthetic)
+                    if len(top_candidates) >= limit:
+                        break
+            except Exception:
+                pass
 
         if mark_accessed and top_candidates:
             self._touch_memories(db, top_candidates, commit=commit)
 
-        return top_candidates
+        return top_candidates[:limit]
 
     def _touch_memories(self, db: Session, memories: list[AIMemory], *, commit: bool = True) -> None:
-        """Bump access count and last_accessed_at for retrieved memories."""
+        """Bump access count and last_accessed_at for persisted retrieved memories."""
         now = utcnow()
+        touched = False
         for m in memories:
+            if not getattr(m, "id", 0):
+                continue
             m.access_count = (m.access_count or 0) + 1
             m.last_accessed_at = now
-        if commit:
+            touched = True
+        if commit and touched:
             db.commit()
 
     def store_memory(
@@ -141,7 +189,7 @@ class MemoryService:
         conversation_id: int | None = None,
         source: str = "CONVERSATION_EXTRACTED",
     ) -> AIMemory:
-        """Store or update a memory item, deduplicating by key or near-identical content."""
+        """Store or update a memory item and mirror it into the Knowledge Graph."""
         clean_content = content.strip()
         cat_clean = category.upper()
 
@@ -199,6 +247,14 @@ class MemoryService:
             db.commit()
             db.refresh(mem)
 
+        # Mirror into Knowledge Graph synchronously (zero LLM calls, immediately searchable).
+        try:
+            from app.knowledge.migration import sync_memory_to_knowledge
+
+            sync_memory_to_knowledge(db, mem, commit=True)
+        except Exception:
+            pass
+
         # Sync with user profile facts/preferences if key is present
         if clean_key:
             self._sync_user_profile(db, user, cat_clean, clean_key, clean_content)
@@ -226,7 +282,7 @@ class MemoryService:
             db.commit()
 
     def delete_memory(self, db: Session, user_id: int, memory_id: int) -> bool:
-        """Deactivate or remove a memory by ID."""
+        """Deactivate or remove a memory by ID and archive any mirrored Knowledge claims."""
         mem = (
             db.query(AIMemory)
             .filter(AIMemory.id == memory_id, AIMemory.user_id == user_id)
@@ -234,6 +290,12 @@ class MemoryService:
         )
         if not mem:
             return False
+        try:
+            from app.knowledge.migration import archive_knowledge_for_memory
+
+            archive_knowledge_for_memory(db, user_id=user_id, memory_id=memory_id)
+        except Exception:
+            pass
         db.delete(mem)
         db.commit()
         return True

@@ -108,6 +108,17 @@ def build_briefing(situation: dict[str, Any], personal_model: dict[str, Any]) ->
     if not tasks["open_count"]:
         add("focus", "No open tasks: a good moment to plan or rest.")
 
+    # Surface concise standing KB guidance deterministically when present.
+    standing_profile = (personal_model.get("standing_profile") or "").strip()
+    if standing_profile:
+        kb_bullets = [
+            ln.lstrip("- ").strip()
+            for ln in standing_profile.splitlines()
+            if ln.strip().startswith("- ")
+        ]
+        if kb_bullets:
+            add("knowledge", f"Operating context: {kb_bullets[0]}")
+
     headline = next(
         (p["text"] for p in points if p["kind"] in {"risk", "deadline", "focus"}),
         points[0]["text"] if points else "All clear.",
@@ -131,16 +142,18 @@ async def narrate_briefing(
     provider = get_ai_provider()
     if not provider.enabled:
         return briefing
+    static_rules = (
+        "You are IRIS, a JARVIS-style personal assistant. Write a short spoken briefing "
+        "(3-6 sentences) for the user: greet them, say what matters most right now, flag "
+        "risks, and suggest the single best next move, tailored to how they work. Use only "
+        "the facts provided; never invent tasks or times."
+    )
+    system_prompt = f"{static_rules}\n\n{profile_text}" if profile_text else static_rules
     try:
         result = await provider.generate_structured(
-            system=(
-                "You are IRIS, a JARVIS-style personal assistant. Write a short spoken briefing "
-                "(3-6 sentences) for the user: greet them, say what matters most right now, flag "
-                "risks, and suggest the single best next move, tailored to how they work. Use only "
-                "the facts provided; never invent tasks or times."
-            ),
+            system=system_prompt,
             prompt=(
-                f"{profile_text}\n\n{situation_text}\n\n"
+                f"{situation_text}\n\n"
                 f"Deterministic briefing points:\n{briefing['text']}"
             ),
             schema=BriefingNarrative,
@@ -149,3 +162,4 @@ async def narrate_briefing(
         logger.warning("Briefing narration failed, using deterministic briefing: %s", exc)
         return briefing
     return {**briefing, "text": result.text.strip(), "source": "AI"}
+

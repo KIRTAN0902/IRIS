@@ -12,7 +12,6 @@ from app.agent.tools.coding import (
     StartAutonomousCodingTool,
 )
 from app.core.security import get_current_user
-from app.services import autonomous_coder_service as acs
 
 
 def test_coding_tools_registered():
@@ -27,7 +26,7 @@ def test_coding_tools_registered():
 async def test_coding_tools_execution(db: Session, user_id: int):
     user = get_current_user(db)
 
-    # 1. Start coding task
+    # 1. Draft reviewed coding task (must await explicit approval, not launch unreviewed)
     start_tool = StartAutonomousCodingTool()
     res = await start_tool.execute(
         db,
@@ -38,13 +37,16 @@ async def test_coding_tools_execution(db: Session, user_id: int):
     assert res.success
     task_id = res.data["task_id"]
     assert task_id is not None
-    assert "Launched autonomous coding task" in res.summary
+    assert res.data["status"] == "awaiting_approval"
+    assert res.data["approval_state"] == "pending"
+    assert "awaiting approval" in res.summary.lower()
 
     # 2. Get status
     status_tool = GetCodingTaskStatusTool()
     status_res = await status_tool.execute(db, user, task_id=task_id)
     assert status_res.success
     assert status_res.data["task_id"] == task_id
+    assert status_res.data["status"] == "awaiting_approval"
 
     # 3. List tasks
     list_tool = ListCodingTasksTool()

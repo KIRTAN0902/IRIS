@@ -53,18 +53,56 @@ export const useMe = () => useQuery({ queryKey: qk.me, queryFn: usersApi.me, sta
 export const useTasks = (filters: TaskFilters = {}) =>
   useQuery({ queryKey: qk.tasks(filters), queryFn: () => tasksApi.list(filters) });
 
-function useInvalidateAll() {
+function useInvalidateProductivity() {
   const qc = useQueryClient();
-  return () => qc.invalidateQueries();
+  return () => {
+    qc.invalidateQueries({ queryKey: ["tasks"] });
+    qc.invalidateQueries({ queryKey: ["goals"] });
+    qc.invalidateQueries({ queryKey: qk.projects() });
+    qc.invalidateQueries({ queryKey: qk.priorities() });
+    qc.invalidateQueries({ queryKey: qk.todayState() });
+    qc.invalidateQueries({ queryKey: qk.attention() });
+    qc.invalidateQueries({ queryKey: ["ai-recommendation"] });
+    qc.invalidateQueries({ queryKey: ["assistant"] });
+    qc.invalidateQueries({ queryKey: ["analytics-productivity"] });
+    qc.invalidateQueries({ queryKey: ["analytics-time"] });
+  };
+}
+
+function useInvalidateSchedule() {
+  const qc = useQueryClient();
+  return () => {
+    qc.invalidateQueries({ queryKey: ["time-blocks"] });
+    qc.invalidateQueries({ queryKey: ["calendar-events"] });
+    qc.invalidateQueries({ queryKey: ["availability"] });
+    qc.invalidateQueries({ queryKey: qk.recurringSchedules() });
+    qc.invalidateQueries({ queryKey: qk.todayState() });
+    qc.invalidateQueries({ queryKey: ["assistant"] });
+    qc.invalidateQueries({ queryKey: ["ai-recommendation"] });
+  };
+}
+
+function useInvalidateStartup() {
+  const qc = useQueryClient();
+  return () => {
+    qc.invalidateQueries({ queryKey: qk.startup() });
+    qc.invalidateQueries({ queryKey: ["leads"] });
+    qc.invalidateQueries({ queryKey: ["outreach"] });
+    qc.invalidateQueries({ queryKey: ["experiments"] });
+    qc.invalidateQueries({ queryKey: qk.analyticsStartup() });
+    qc.invalidateQueries({ queryKey: ["startup-trends"] });
+    qc.invalidateQueries({ queryKey: qk.todayState() });
+    qc.invalidateQueries({ queryKey: qk.attention() });
+  };
 }
 
 export const useCreateTask = () => {
-  const invalidate = useInvalidateAll();
+  const invalidate = useInvalidateProductivity();
   return useMutation({ mutationFn: tasksApi.create, onSuccess: invalidate });
 };
 
 export const useUpdateTask = () => {
-  const invalidate = useInvalidateAll();
+  const invalidate = useInvalidateProductivity();
   return useMutation({
     mutationFn: ({ id, patch }: { id: number; patch: Parameters<typeof tasksApi.update>[1] }) =>
       tasksApi.update(id, patch),
@@ -73,7 +111,7 @@ export const useUpdateTask = () => {
 };
 
 export const useCompleteTask = () => {
-  const invalidate = useInvalidateAll();
+  const invalidate = useInvalidateProductivity();
   return useMutation({
     mutationFn: ({ id, actualDuration }: { id: number; actualDuration?: number }) =>
       tasksApi.complete(id, actualDuration),
@@ -82,7 +120,7 @@ export const useCompleteTask = () => {
 };
 
 export const useDeleteTask = () => {
-  const invalidate = useInvalidateAll();
+  const invalidate = useInvalidateProductivity();
   return useMutation({ mutationFn: (id: number) => tasksApi.remove(id), onSuccess: invalidate });
 };
 
@@ -115,12 +153,12 @@ export const useGoals = (area?: string) =>
   });
 
 export const useCreateGoal = () => {
-  const invalidate = useInvalidateAll();
+  const invalidate = useInvalidateProductivity();
   return useMutation({ mutationFn: goalsApi.create, onSuccess: invalidate });
 };
 
 export const useUpdateGoal = () => {
-  const invalidate = useInvalidateAll();
+  const invalidate = useInvalidateProductivity();
   return useMutation({
     mutationFn: ({ id, patch }: { id: number; patch: Record<string, unknown> }) =>
       goalsApi.update(id, patch),
@@ -143,7 +181,7 @@ export const useAvailability = (params?: { window_start?: string; window_end?: s
   });
 
 export const useCreateTimeBlock = () => {
-  const invalidate = useInvalidateAll();
+  const invalidate = useInvalidateSchedule();
   return useMutation({ mutationFn: scheduleApi.createTimeBlock, onSuccess: invalidate });
 };
 
@@ -162,26 +200,30 @@ export function useFocusSessions() {
 }
 
 export const useStartFocus = () => {
+  const qc = useQueryClient();
   const setRunning = useFocusStore((s) => s.setRunning);
-  const invalidate = useInvalidateAll();
   return useMutation({
     mutationFn: focusApi.start,
     onSuccess: (session) => {
       setRunning(session.status === "RUNNING" ? session : null);
-      invalidate();
+      qc.invalidateQueries({ queryKey: qk.focus() });
+      qc.invalidateQueries({ queryKey: ["assistant"] });
     },
   });
 };
 
 export const useCompleteFocus = () => {
+  const qc = useQueryClient();
   const setRunning = useFocusStore((s) => s.setRunning);
-  const invalidate = useInvalidateAll();
   return useMutation({
     mutationFn: ({ id, status }: { id: number; status?: "COMPLETED" | "PARTIAL" | "ABANDONED" }) =>
       focusApi.complete(id, status ?? "COMPLETED"),
     onSuccess: () => {
       setRunning(null);
-      invalidate();
+      qc.invalidateQueries({ queryKey: qk.focus() });
+      qc.invalidateQueries({ queryKey: ["assistant"] });
+      qc.invalidateQueries({ queryKey: ["analytics-time"] });
+      qc.invalidateQueries({ queryKey: ["analytics-productivity"] });
     },
   });
 };
@@ -189,8 +231,14 @@ export const useCompleteFocus = () => {
 // --- Reviews ---------------------------------------------------------------------------
 
 export const useSubmitReview = () => {
-  const invalidate = useInvalidateAll();
-  return useMutation({ mutationFn: reviewsApi.submit, onSuccess: invalidate });
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: reviewsApi.submit,
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: qk.reviews() });
+      qc.invalidateQueries({ queryKey: ["assistant"] });
+    },
+  });
 };
 
 // --- Startup ------------------------------------------------------------------------------
@@ -208,7 +256,7 @@ export const useExperiments = (filters: { status?: string } = {}) =>
   useQuery({ queryKey: qk.experiments(filters), queryFn: () => startupApi.experiments(filters) });
 
 export const useUpdateExperiment = () => {
-  const invalidate = useInvalidateAll();
+  const invalidate = useInvalidateStartup();
   return useMutation({
     mutationFn: ({ id, patch }: { id: number; patch: Record<string, unknown> }) =>
       startupApi.updateExperiment(id, patch),
@@ -217,17 +265,17 @@ export const useUpdateExperiment = () => {
 };
 
 export const useLogOutreach = () => {
-  const invalidate = useInvalidateAll();
+  const invalidate = useInvalidateStartup();
   return useMutation({ mutationFn: startupApi.logOutreach, onSuccess: invalidate });
 };
 
 export const useCreateLead = () => {
-  const invalidate = useInvalidateAll();
+  const invalidate = useInvalidateStartup();
   return useMutation({ mutationFn: startupApi.createLead, onSuccess: invalidate });
 };
 
 export const useUpdateLead = () => {
-  const invalidate = useInvalidateAll();
+  const invalidate = useInvalidateStartup();
   return useMutation({
     mutationFn: ({ id, patch }: { id: number; patch: Record<string, unknown> }) =>
       startupApi.updateLead(id, patch),
@@ -244,10 +292,10 @@ export const useProductivity = (period: "today" | "week" | "month" = "week") =>
   useQuery({ queryKey: qk.analyticsProductivity(period), queryFn: () => analyticsApi.productivity(period) });
 
 export const useStartupAnalytics = () =>
-  useQuery({ queryKey: qk.analyticsStartup(), queryFn: analyticsApi.startup });
+  useQuery({ queryKey: qk.analyticsStartup(), queryFn: analyticsApi.startup, staleTime: 60_000 });
 
 export const useStartupTrends = (weeks = 8) =>
-  useQuery({ queryKey: qk.startupTrends(weeks), queryFn: () => analyticsApi.startupTrends(weeks) });
+  useQuery({ queryKey: qk.startupTrends(weeks), queryFn: () => analyticsApi.startupTrends(weeks), staleTime: 60_000 });
 
 export const usePriorities = () =>
   useQuery({ queryKey: qk.priorities(), queryFn: () => analyticsApi.priorities() });
@@ -294,8 +342,8 @@ export const useAIStatus = (enabled = true) =>
   useQuery({
     queryKey: qk.aiStatus(),
     queryFn: aiApi.status,
-    staleTime: 30_000,
-    refetchInterval: 30_000,
+    staleTime: 60_000,
+    refetchInterval: 60_000,
     enabled,
   });
 
@@ -333,10 +381,13 @@ export const useDecisionHistory = (params: { decision_type?: string; feedback?: 
   });
 
 export const useDecisionFeedback = () => {
-  const invalidate = useInvalidateAll();
+  const qc = useQueryClient();
   return useMutation({
     mutationFn: intelligenceApi.feedback,
-    onSuccess: invalidate,
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["intelligence-decisions"] });
+      qc.invalidateQueries({ queryKey: ["ai-recommendation"] });
+    },
   });
 };
 
@@ -348,7 +399,7 @@ export const useRecurringSchedules = () =>
   });
 
 export const useCreateRecurringSchedule = () => {
-  const invalidate = useInvalidateAll();
+  const invalidate = useInvalidateSchedule();
   return useMutation({
     mutationFn: intelligenceApi.createRecurringSchedule,
     onSuccess: invalidate,
@@ -356,7 +407,7 @@ export const useCreateRecurringSchedule = () => {
 };
 
 export const useUpdateRecurringSchedule = () => {
-  const invalidate = useInvalidateAll();
+  const invalidate = useInvalidateSchedule();
   return useMutation({
     mutationFn: ({ id, payload }: { id: number; payload: Parameters<typeof intelligenceApi.updateRecurringSchedule>[1] }) =>
       intelligenceApi.updateRecurringSchedule(id, payload),
@@ -365,7 +416,7 @@ export const useUpdateRecurringSchedule = () => {
 };
 
 export const useDeleteRecurringSchedule = () => {
-  const invalidate = useInvalidateAll();
+  const invalidate = useInvalidateSchedule();
   return useMutation({
     mutationFn: (id: number) => intelligenceApi.deleteRecurringSchedule(id),
     onSuccess: invalidate,
@@ -425,34 +476,38 @@ export const useSendMessage = () => {
         images,
       }),
     onSuccess: (data, variables) => {
-      chatApi
-        .remember(data.id)
-        .then(() => {
-          qc.invalidateQueries({ queryKey: qk.chatConversation(variables.conversationId) });
-          qc.invalidateQueries({ queryKey: qk.chatConversations() });
-          qc.invalidateQueries({ queryKey: ["memories"] });
-        })
-        .catch(() => {});
+      if (!data.fast_path) {
+        chatApi
+          .remember(data.id)
+          .then(() => {
+            qc.invalidateQueries({ queryKey: qk.chatConversation(variables.conversationId) });
+            qc.invalidateQueries({ queryKey: ["memories"] });
+          })
+          .catch(() => {});
+      }
       qc.invalidateQueries({ queryKey: qk.chatConversation(variables.conversationId) });
       qc.invalidateQueries({ queryKey: qk.chatConversations() });
-      // Invalidate live IRIS state as actions may have mutated tasks/schedule/goals
-      qc.invalidateQueries({ queryKey: qk.todayState() });
-      qc.invalidateQueries({ queryKey: ["tasks"] });
-      qc.invalidateQueries({ queryKey: qk.attention() });
-      qc.invalidateQueries({ queryKey: qk.decisions() });
-      qc.invalidateQueries({ queryKey: ["time-blocks"] });
-      qc.invalidateQueries({ queryKey: ["goals"] });
-      qc.invalidateQueries({ queryKey: ["ai-recommendation"] });
-      qc.invalidateQueries({ queryKey: qk.priorities() });
-      qc.invalidateQueries({ queryKey: ["availability"] });
-      qc.invalidateQueries({ queryKey: ["intelligence-signals"] });
-      qc.invalidateQueries({ queryKey: qk.startup() });
-      qc.invalidateQueries({ queryKey: qk.recurringSchedules() });
-      qc.invalidateQueries({ queryKey: ["memories"] });
-      qc.invalidateQueries({ queryKey: ["finance"] });
-      qc.invalidateQueries({ queryKey: ["habits"] });
-      qc.invalidateQueries({ queryKey: ["workouts"] });
-      qc.invalidateQueries({ queryKey: ["assistant"] });
+
+      // Only invalidate life-OS state caches when the turn actually executed tools/actions.
+      if (data.actions_taken && data.actions_taken.length > 0) {
+        qc.invalidateQueries({ queryKey: qk.todayState() });
+        qc.invalidateQueries({ queryKey: ["tasks"] });
+        qc.invalidateQueries({ queryKey: qk.attention() });
+        qc.invalidateQueries({ queryKey: qk.decisions() });
+        qc.invalidateQueries({ queryKey: ["time-blocks"] });
+        qc.invalidateQueries({ queryKey: ["goals"] });
+        qc.invalidateQueries({ queryKey: ["ai-recommendation"] });
+        qc.invalidateQueries({ queryKey: qk.priorities() });
+        qc.invalidateQueries({ queryKey: ["availability"] });
+        qc.invalidateQueries({ queryKey: ["intelligence-signals"] });
+        qc.invalidateQueries({ queryKey: qk.startup() });
+        qc.invalidateQueries({ queryKey: qk.recurringSchedules() });
+        qc.invalidateQueries({ queryKey: ["memories"] });
+        qc.invalidateQueries({ queryKey: ["finance"] });
+        qc.invalidateQueries({ queryKey: ["habits"] });
+        qc.invalidateQueries({ queryKey: ["workouts"] });
+        qc.invalidateQueries({ queryKey: ["assistant"] });
+      }
     },
   });
 };

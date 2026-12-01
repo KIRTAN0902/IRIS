@@ -21,7 +21,10 @@ from typing import Any
 import urllib.parse
 
 import httpx
-from websockets.sync.client import connect as ws_connect
+try:
+    from websockets.sync.client import connect as ws_connect
+except Exception:  # pragma: no cover - optional when CDP browser control is unavailable
+    ws_connect = None  # type: ignore[assignment]
 
 from app.computer.security import sanitize_untrusted_text
 from app.computer.session import get_secure_sentinel_dir, session_manager

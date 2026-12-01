@@ -16,8 +16,9 @@ from app.core.logging import get_logger
 
 logger = get_logger("iris.computer.native_ops")
 
-user32 = ctypes.windll.user32
-kernel32 = ctypes.windll.kernel32
+_windll = getattr(ctypes, "windll", None)
+user32 = _windll.user32 if _windll is not None else None
+kernel32 = _windll.kernel32 if _windll is not None else None
 
 SW_HIDE = 0
 SW_SHOWNORMAL = 1

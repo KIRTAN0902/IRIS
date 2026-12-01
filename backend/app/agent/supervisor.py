@@ -1688,50 +1688,52 @@ class IrisSupervisor:
 
         # Tier 2: System 1 Decision Engine (Jev Principle: single forward pass, 0 tool schemas)
         router_spec = (settings.ai_router_model or "").strip()
-        if not router_spec and settings.groq_api_key:
-            router_spec = f"groq:{settings.groq_model or 'qwen/qwen3.8-27b'}"
+        if not router_spec:
+            router_spec = "gemini:gemini-3.5-flash-lite"
 
-        if router_spec.startswith("nvidia:"):
+        gemini_key = (
+            settings.gemini_api_key
+            or settings.ai_api_key
+            or os.environ.get("GEMINI_API_KEY")
+        )
+        groq_key = settings.groq_api_key or os.environ.get("GROQ_API_KEY")
+        nvidia_key = settings.nvidia_api_key or os.environ.get("NVIDIA_API_KEY")
+
+        if router_spec.startswith("nvidia:") and nvidia_key:
             router_base_url = settings.nvidia_base_url
-            router_api_key = settings.nvidia_api_key or os.environ.get("NVIDIA_API_KEY")
+            router_api_key = nvidia_key
             router_model = router_spec.replace("nvidia:", "").strip()
-        elif router_spec.startswith("groq:"):
+        elif router_spec.startswith("groq:") and groq_key:
             router_base_url = settings.groq_base_url or "https://api.groq.com/openai/v1"
-            router_api_key = settings.groq_api_key or os.environ.get("GROQ_API_KEY")
+            router_api_key = groq_key
             router_model = router_spec.replace("groq:", "").strip()
-        elif router_spec.startswith("gemini:") or not router_spec or router_spec.startswith("google/"):
+        else:
+            # Default and automatic failover to Gemini AI Studio free-tier Flash Lite
             router_base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
-            router_api_key = (
-                settings.gemini_api_key
-                or settings.ai_api_key
-                or os.environ.get("GEMINI_API_KEY")
-            )
-            raw_m = router_spec.replace("gemini:", "").strip()
-            # If default gemma-4-31b-it on Google Developer endpoint, use gemini-3.1-flash-lite to avoid 47s thinking latency
-            if not raw_m or "gemma-4-31b" in raw_m.lower():
-                router_model = "gemini-3.1-flash-lite"
+            router_api_key = gemini_key
+            raw_m = router_spec.split(":", 1)[1].strip() if ":" in router_spec else router_spec.strip()
+            # Keep gemma-4-31b and non-Gemini models off Google Developer latency-sensitive routing
+            if (
+                not raw_m
+                or router_spec.startswith(("groq:", "nvidia:"))
+                or "gemma-4-31b" in raw_m.lower()
+                or "gemini-4-argon" in raw_m.lower()
+                or "pro-preview" in raw_m.lower()
+            ):
+                router_model = "gemini-3.5-flash-lite"
             else:
                 router_model = f"models/{raw_m}" if raw_m.startswith("gemma-") and not raw_m.startswith("models/") else raw_m
-        else:
-            router_base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
-            router_api_key = (
-                settings.gemini_api_key
-                or settings.ai_api_key
-                or os.environ.get("GEMINI_API_KEY")
-            )
-            raw_m = router_spec.replace("gemini:", "").strip()
-            router_model = raw_m or "gemini-3.1-flash-lite"
 
         if not router_api_key:
             return []
 
         system_prompt = (
             "Classify user intent into exactly one category:\n"
-            "[A] Operator (terminal/shell commands, file operations, desktop apps, autonomous coding)\n"
+            "[A] Operator/Developer (terminal/shell commands, git/code, file operations, desktop apps, coding tasks)\n"
             "[B] Planner (calendar, schedule timeblocks, task management, goals)\n"
-            "[C] Scribe (notes, diary, daily tasks, action items, workout/gym log, habits, finance/expenses)\n"
-            "[D] BUBBA (emails, Gmail triage, Google Drive docs)\n"
-            "[E] Chat (general chitchat, greetings, questions directly to IRIS)\n\n"
+            "[C] Scribe (notes, diary, workout/gym log, habits, finance/expenses, knowledge writing)\n"
+            "[D] Workspace (emails, Gmail triage, Google Drive docs, Slack messages)\n"
+            "[E] Chat (general chitchat, greetings, multi-domain questions directly to IRIS)\n\n"
             "Reply with ONLY the single uppercase letter [A/B/C/D/E]."
         )
 
@@ -1744,11 +1746,13 @@ class IrisSupervisor:
             "temperature": 0.0,
             "max_tokens": 10,
         }
-        # chat_template_kwargs is supported by vLLM/NVIDIA NIM endpoints to disable thinking,
-        # but Google Gemini (googleapis.com) strictly rejects unknown fields with HTTP 400.
-        if "googleapis.com" not in router_base_url.lower():
-            if any(k in router_model.lower() for k in ("nemotron", "gemma", "qwen")) or "nvidia" in router_base_url.lower():
-                payload["chat_template_kwargs"] = {"enable_thinking": False}
+        # Disable thinking on Gemini developer endpoint for sub-second routing;
+        # chat_template_kwargs is only for vLLM/NVIDIA/Groq endpoints.
+        if "googleapis.com" in router_base_url.lower():
+            if "gemma" not in router_model.lower():
+                payload["reasoning_effort"] = "none"
+        elif any(k in router_model.lower() for k in ("nemotron", "gemma", "qwen")) or "nvidia" in router_base_url.lower():
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
 
         dl = get_current_deadline()
         router_timeout = min(dl.per_attempt_timeout(4.0), 4.0) if dl is not None else 4.0
@@ -1889,6 +1893,21 @@ class IrisSupervisor:
                     ],
                 }
             )
+            try:
+                from app.knowledge.retrieval import knowledge_retrieval
+
+                inst = (context.get("instruction") if context else "") or "schedule priorities goals decisions"
+                planner_ctx = knowledge_retrieval.build_context(
+                    db,
+                    user_id=user.id,
+                    query=inst,
+                    principal="coworker:planner",
+                    limit=5,
+                )
+                if planner_ctx:
+                    shared["knowledge_context"] = planner_ctx
+            except Exception:
+                pass
         elif domain == "scribe":
             from app.models.lead import Lead
             from app.models.startup import Startup
@@ -2004,6 +2023,25 @@ class IrisSupervisor:
                     "recent_events": notification_coworker_service.get_recent_events(limit=5),
                 }
             )
+
+        try:
+            from app.knowledge.profile import get_standing_operator_profile
+
+            principal_map = {
+                "operator": "coworker:developer",
+                "developer": "coworker:developer",
+                "planner": "coworker:planner",
+                "scribe": "coworker:scribe",
+                "bubba": "coworker:workspace",
+                "workspace": "coworker:workspace",
+                "notification": "coworker:notification",
+            }
+            sub_principal = principal_map.get(domain, f"coworker:{domain}")
+            sp = get_standing_operator_profile(db, user.id, principal=sub_principal, max_tokens=320)
+            if sp:
+                shared["standing_profile"] = sp
+        except Exception:
+            pass
 
         if context:
             for key in ("force_agent", "conversation_id"):

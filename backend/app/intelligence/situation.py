@@ -15,7 +15,7 @@ from collections import Counter
 from datetime import datetime, timedelta
 from typing import Any, Literal
 
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app.models.ai_conversation import AIConversation, AIMessage
 from app.models.calendar_event import CalendarEvent
@@ -131,6 +131,7 @@ def _today_schedule(
 
     for b in (
         db.query(TimeBlock)
+        .options(joinedload(TimeBlock.task))
         .filter(
             TimeBlock.user_id == user.id,
             TimeBlock.start_time < day_end,

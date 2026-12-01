@@ -6,7 +6,7 @@ from datetime import date
 
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.core.errors import NotFoundError
 from app.models.user import User
@@ -15,6 +15,15 @@ from app.schemas.workout import ExerciseIn, ExerciseOut, ExerciseUpdate, Workout
 from app.services.habit_service import today_for
 
 _DAY_ORDER = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+
+def _invalidate_ctx(user_id: int) -> None:
+    try:
+        from app.agent.agent import invalidate_user_context_cache
+
+        invalidate_user_context_cache(user_id)
+    except Exception:
+        pass
 
 
 def _get(db: Session, user: User, workout_id: int) -> Workout:
@@ -38,12 +47,24 @@ def find(db: Session, user: User, name: str) -> Workout | None:
     return None
 
 
-def to_out(db: Session, w: Workout, today: date) -> WorkoutOut:
-    done_today = {
-        r[0]
-        for r in db.query(WorkoutLog.exercise_id).filter(WorkoutLog.workout_id == w.id, WorkoutLog.day == today).all()
-    }
-    last = db.query(func.max(WorkoutLog.day)).filter(WorkoutLog.workout_id == w.id).scalar()
+def to_out(
+    db: Session,
+    w: Workout,
+    today: date,
+    *,
+    done_today_ids: set[int] | None = None,
+    last_done_on: date | None = None,
+    preloaded_logs: bool = False,
+) -> WorkoutOut:
+    if preloaded_logs:
+        done_today = done_today_ids or set()
+        last = last_done_on
+    else:
+        done_today = {
+            r[0]
+            for r in db.query(WorkoutLog.exercise_id).filter(WorkoutLog.workout_id == w.id, WorkoutLog.day == today).all()
+        }
+        last = db.query(func.max(WorkoutLog.day)).filter(WorkoutLog.workout_id == w.id).scalar()
     exercises = [
         ExerciseOut(
             id=e.id,
@@ -79,8 +100,43 @@ def _week_key(w: Workout) -> tuple:
 
 def list_workouts(db: Session, user: User) -> list[WorkoutOut]:
     today = today_for(user)
-    workouts = sorted(db.query(Workout).filter(Workout.user_id == user.id).all(), key=_week_key)
-    return [to_out(db, w, today) for w in workouts]
+    workouts = sorted(
+        db.query(Workout)
+        .options(selectinload(Workout.exercises))
+        .filter(Workout.user_id == user.id)
+        .all(),
+        key=_week_key,
+    )
+    if not workouts:
+        return []
+    workout_ids = [w.id for w in workouts]
+    done_today_by_workout: dict[int, set[int]] = {wid: set() for wid in workout_ids}
+    for wid, eid in (
+        db.query(WorkoutLog.workout_id, WorkoutLog.exercise_id)
+        .filter(WorkoutLog.workout_id.in_(workout_ids), WorkoutLog.day == today)
+        .all()
+    ):
+        done_today_by_workout.setdefault(wid, set()).add(eid)
+    last_done_by_workout: dict[int, date | None] = {
+        wid: last_day
+        for wid, last_day in (
+            db.query(WorkoutLog.workout_id, func.max(WorkoutLog.day))
+            .filter(WorkoutLog.workout_id.in_(workout_ids))
+            .group_by(WorkoutLog.workout_id)
+            .all()
+        )
+    }
+    return [
+        to_out(
+            db,
+            w,
+            today,
+            done_today_ids=done_today_by_workout.get(w.id, set()),
+            last_done_on=last_done_by_workout.get(w.id),
+            preloaded_logs=True,
+        )
+        for w in workouts
+    ]
 
 
 def todays(db: Session, user: User) -> list[WorkoutOut]:
@@ -99,6 +155,7 @@ def create(db: Session, user: User, data: WorkoutIn) -> WorkoutOut:
     db.add(w)
     db.commit()
     db.refresh(w)
+    _invalidate_ctx(user.id)
     return to_out(db, w, today_for(user))
 
 
@@ -115,12 +172,14 @@ def update(db: Session, user: User, workout_id: int, data: WorkoutPatch) -> Work
         _set_exercises(w, data.exercises)
     db.commit()
     db.refresh(w)
+    _invalidate_ctx(user.id)
     return to_out(db, w, today_for(user))
 
 
 def delete(db: Session, user: User, workout_id: int) -> None:
     db.delete(_get(db, user, workout_id))
     db.commit()
+    _invalidate_ctx(user.id)
 
 
 def _exercise(db: Session, user: User, workout_id: int, exercise_id: int) -> tuple[Workout, WorkoutExercise]:
@@ -139,6 +198,7 @@ def update_exercise(db: Session, user: User, workout_id: int, exercise_id: int, 
         setattr(e, key, value)
     db.commit()
     db.refresh(w)
+    _invalidate_ctx(user.id)
     return to_out(db, w, today_for(user))
 
 
@@ -155,6 +215,7 @@ def check(db: Session, user: User, workout_id: int, exercise_id: int, *, done: b
     elif not done and existing is not None:
         db.delete(existing)
         db.commit()
+    _invalidate_ctx(user.id)
     return to_out(db, w, today_for(user))
 
 

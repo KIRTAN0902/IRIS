@@ -227,8 +227,22 @@ def list_coworkers(user: User = Depends(current_user), db: Session = Depends(get
     # 1. Ensure the 4 canonical specialized coworkers exist
     ensure_specialized_coworkers(db, user)
 
-    # 2. Query coworkers for the user
+    # 2. Query coworkers for the user and preload recent tasks in a single query (avoids N+1)
     all_cw = db.query(Coworker).filter_by(user_id=user.id).all()
+    cw_ids = [c.id for c in all_cw]
+    tasks_by_cw: dict[str, list[CoworkerTask]] = {}
+    if cw_ids:
+        all_tasks = (
+            db.query(CoworkerTask)
+            .filter(CoworkerTask.user_id == user.id, CoworkerTask.coworker_id.in_(cw_ids))
+            .order_by(CoworkerTask.created_at.desc())
+            .limit(max(50, len(cw_ids) * 15))
+            .all()
+        )
+        for t in all_tasks:
+            bucket = tasks_by_cw.setdefault(t.coworker_id, [])
+            if len(bucket) < 10:
+                bucket.append(t)
 
     # 3. Filter out IRIS Core, BUBBA, duplicate Developer rows, and calculate real availability
     out: list[dict] = []
@@ -263,13 +277,7 @@ def list_coworkers(user: User = Depends(current_user), db: Session = Depends(get
         if slug:
             extra = evaluate_coworker_availability(db, user, slug, c.id)
 
-        tasks = (
-            db.query(CoworkerTask)
-            .filter_by(user_id=user.id, coworker_id=c.id)
-            .order_by(CoworkerTask.created_at.desc())
-            .limit(10)
-            .all()
-        )
+        tasks = tasks_by_cw.get(c.id, [])
         out.append(_coworker_out(c, [_task_out(t) for t in tasks], extra=extra))
 
     # Sort canonical coworkers to the top in the mandatory order

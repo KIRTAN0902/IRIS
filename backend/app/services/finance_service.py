@@ -117,6 +117,15 @@ def _get(db: Session, model, user: User, obj_id: int, what: str):
 # --- Transactions ---------------------------------------------------------------------
 
 
+def _invalidate_ctx(user_id: int) -> None:
+    try:
+        from app.agent.agent import invalidate_user_context_cache
+
+        invalidate_user_context_cache(user_id)
+    except Exception:
+        pass
+
+
 def create_transaction(db: Session, user: User, data: TransactionCreate, *, bill_id: int | None = None) -> FinanceTransaction:
     tx = FinanceTransaction(
         user_id=user.id,
@@ -131,6 +140,7 @@ def create_transaction(db: Session, user: User, data: TransactionCreate, *, bill
     db.add(tx)
     db.commit()
     db.refresh(tx)
+    _invalidate_ctx(user.id)
     return tx
 
 
@@ -146,12 +156,14 @@ def update_transaction(db: Session, user: User, tx_id: int, data: TransactionUpd
         setattr(tx, key, value)
     db.commit()
     db.refresh(tx)
+    _invalidate_ctx(user.id)
     return tx
 
 
 def delete_transaction(db: Session, user: User, tx_id: int) -> None:
     db.delete(_get(db, FinanceTransaction, user, tx_id, "Transaction"))
     db.commit()
+    _invalidate_ctx(user.id)
 
 
 def list_transactions(

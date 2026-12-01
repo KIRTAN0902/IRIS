@@ -10,10 +10,23 @@ import os
 import time
 from typing import Any
 
-import mss
-from PIL import Image, ImageGrab
-import win32con
-import win32gui
+try:
+    import mss
+except Exception:  # pragma: no cover - optional on serverless/non-desktop hosts
+    mss = None  # type: ignore[assignment]
+
+try:
+    from PIL import Image, ImageGrab
+except Exception:  # pragma: no cover - optional on headless/serverless hosts
+    Image = None  # type: ignore[assignment]
+    ImageGrab = None  # type: ignore[assignment]
+
+try:
+    import win32con
+    import win32gui
+except Exception:  # pragma: no cover - Windows-only pywin32
+    win32con = None  # type: ignore[assignment]
+    win32gui = None  # type: ignore[assignment]
 
 from app.computer.native_ops import NativeOps, ensure_dpi_aware, ensure_interactive_desktop, is_desktop_locked
 from app.computer.security import sanitize_untrusted_text
@@ -21,7 +34,7 @@ from app.core.logging import get_logger
 
 logger = get_logger("iris.computer.screen_perception")
 
-user32 = ctypes.windll.user32
+user32 = getattr(ctypes, "windll", None).user32 if hasattr(ctypes, "windll") else None
 
 
 class ScreenPerception:

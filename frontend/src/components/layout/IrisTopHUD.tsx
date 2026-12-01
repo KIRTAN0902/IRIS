@@ -44,7 +44,9 @@ type ComputerStatus = {
 
 export function IrisTopHUD() {
   const navigate = useNavigate();
-  const { activeLens, setActiveLens, setSettingsOpen } = useLensStore();
+  const activeLens = useLensStore((s) => s.activeLens);
+  const setActiveLens = useLensStore((s) => s.setActiveLens);
+  const setSettingsOpen = useLensStore((s) => s.setSettingsOpen);
   const setAskOpen = useUiStore((s) => s.setAskOpen);
 
   const handleSelectLens = (lens: IrisLens) => {
@@ -95,35 +97,32 @@ export function IrisTopHUD() {
 
   // Global hotkeys for lenses: Alt+1 (Home) / Alt+2 (Chat) / Alt+3 (Horizon) / Alt+4 (Fleet) / Alt+5 (Vault)
   useEffect(() => {
+    const go = (lens: IrisLens) => {
+      setActiveLens(lens);
+      navigate(lens === "home" ? "/" : `/?lens=${lens}`);
+    };
     const handleKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      if (!e.altKey) return;
+      if (e.key === "1") {
         e.preventDefault();
-        setAskOpen(true);
-      }
-      if (e.altKey && e.key === "1") {
+        go("home");
+      } else if (e.key === "2") {
         e.preventDefault();
-        setActiveLens("home");
-      }
-      if (e.altKey && e.key === "2") {
+        go("studio");
+      } else if (e.key === "3") {
         e.preventDefault();
-        setActiveLens("studio");
-      }
-      if (e.altKey && e.key === "3") {
+        go("horizon");
+      } else if (e.key === "4") {
         e.preventDefault();
-        setActiveLens("horizon");
-      }
-      if (e.altKey && e.key === "4") {
+        go("fleet");
+      } else if (e.key === "5") {
         e.preventDefault();
-        setActiveLens("fleet");
-      }
-      if (e.altKey && e.key === "5") {
-        e.preventDefault();
-        setActiveLens("vault");
+        go("vault");
       }
     };
     window.addEventListener("keydown", handleKey);
     return () => window.removeEventListener("keydown", handleKey);
-  }, [setActiveLens, setAskOpen]);
+  }, [navigate, setActiveLens]);
 
   const handleEmergencyStop = async () => {
     try {
@@ -146,11 +145,7 @@ export function IrisTopHUD() {
       if (desktop?.resetKillSwitch) {
         await desktop.resetKillSwitch();
       } else {
-        await api.post(
-          "/computer/kill-switch/reset",
-          {},
-          { headers: { "X-Computer-Auth-Token": "iris_colab_secret_2026" } },
-        );
+        await api.post("/computer/kill-switch/reset", {});
       }
       await computer.refetch();
     } catch (err) {
@@ -354,7 +349,7 @@ export function IrisTopHUD() {
                 />
                 <StatusRow
                   label="Reasoning Engine"
-                  value={ai.data?.model || "gemini-3.1-flash-lite"}
+                  value={ai.data?.model || (ai.isLoading ? "Checking…" : "Deterministic")}
                   ok={Boolean(ai.data?.responding)}
                 />
                 <StatusRow
@@ -408,7 +403,7 @@ export function IrisTopHUD() {
                       type="button"
                       onClick={() => {
                         setPanel(null);
-                        setActiveLens("fleet");
+                        handleSelectLens("fleet");
                       }}
                       className="inline-flex items-center gap-1 text-[11px] font-semibold text-ai hover:underline cursor-pointer"
                     >

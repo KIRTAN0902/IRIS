@@ -36,7 +36,7 @@ class NotificationAgent(BaseSubAgent):
     """Specialized coworker for Android GPay event ingestion and notification intelligence."""
 
     def __init__(self, model_spec: str | None = None) -> None:
-        spec = model_spec or settings.ai_default_model
+        spec = model_spec or settings.ai_notification_model
         tools = notification_tools()
         super().__init__(
             name="Notification",

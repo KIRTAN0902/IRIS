@@ -29,7 +29,9 @@ const MEMORY_CATEGORIES: { label: string; value: MemoryCategory | "ALL" }[] = [
 ];
 
 export function VaultLens() {
-  const { vaultTab, setVaultTab } = useLensStore();
+  const vaultTab = useLensStore((s) => s.vaultTab);
+  const setVaultTab = useLensStore((s) => s.setVaultTab);
+  const isKnowledgeTab = vaultTab === "graph" || vaultTab === "vault";
 
   return (
     <div className="flex h-[calc(100vh-3.5rem)] w-full flex-col overflow-hidden">
@@ -37,9 +39,9 @@ export function VaultLens() {
       <div className="flex h-12 shrink-0 items-center justify-between border-b border-ops-line/80 px-4 md:px-6 bg-ops-panel/60 backdrop-blur-xs">
         <div className="flex items-center gap-1 overflow-x-auto scrollbar-none py-1">
           <TabButton
-            active={vaultTab === "graph"}
+            active={isKnowledgeTab}
             onClick={() => setVaultTab("graph")}
-            label="Knowledge Graph & Claims"
+            label="Knowledge Graph & Vault"
             icon={Network}
           />
           <TabButton
@@ -60,7 +62,7 @@ export function VaultLens() {
       {/* 2. Content View */}
       <div className="flex-1 overflow-y-auto p-4 md:p-6">
         <Suspense fallback={<div className="text-xs text-ink-faint animate-pulse">Loading Vault…</div>}>
-          {vaultTab === "graph" && <KnowledgePage />}
+          {isKnowledgeTab && <KnowledgePage />}
           {vaultTab === "memories" && <MemoriesView />}
           {vaultTab === "mesh" && <MeshPage />}
         </Suspense>

@@ -87,18 +87,60 @@ export function IrisSphere({ phase, level, size }: Props) {
     const links = nearestLinks(pts, LINKS_PER_NODE);
     const projected = pts.map(() => ({ x: 0, y: 0, z: 0, s: 1 }));
 
+    // Pre-render the specular obsidian bead once offscreen instead of allocating ~48 RadialGradients/frame.
+    const spriteSize = 32;
+    const beadSprite = document.createElement("canvas");
+    beadSprite.width = spriteSize;
+    beadSprite.height = spriteSize;
+    const bctx = beadSprite.getContext("2d");
+    if (bctx) {
+      const half = spriteSize / 2;
+      const rad = half - 1;
+      const beadGrad = bctx.createRadialGradient(
+        half - rad * 0.32,
+        half - rad * 0.32,
+        rad * 0.04,
+        half,
+        half,
+        rad,
+      );
+      beadGrad.addColorStop(0, "rgba(255, 255, 255, 0.95)");
+      beadGrad.addColorStop(0.22, "rgba(160, 175, 195, 0.85)");
+      beadGrad.addColorStop(0.65, "rgba(30, 41, 59, 0.96)");
+      beadGrad.addColorStop(1, "rgba(10, 15, 26, 1)");
+      bctx.fillStyle = beadGrad;
+      bctx.beginPath();
+      bctx.arc(half, half, rad, 0, Math.PI * 2);
+      bctx.fill();
+    }
+
     const c = size / 2;
     let rotY = 0.5;
     let rotX = 0.34;
     let spin = 0;
     let shown = 0; // smoothed level actually drawn
     let last = performance.now();
+    let lastDraw = 0;
     let frame = 0;
+    let disposed = false;
 
     const draw = (now: number) => {
+      if (disposed) return;
+      if (document.hidden) {
+        frame = 0;
+        return;
+      }
+
+      const p = phaseRef.current;
+      // Throttle idle rotation to ~24 fps; run full 60 fps during active voice states.
+      if (!reduceMotion && p === "off" && lastDraw > 0 && now - lastDraw < 40) {
+        frame = requestAnimationFrame(draw);
+        return;
+      }
+      lastDraw = now;
+
       const dt = Math.min((now - last) / 1000, 0.05);
       last = now;
-      const p = phaseRef.current;
       const t = now / 1000;
 
       // Real mic level while listening, speech pulse while speaking, shimmer while thinking
@@ -112,14 +154,15 @@ export function IrisSphere({ phase, level, size }: Props) {
 
       const speed = reduceMotion ? 0 : p === "thinking" || p === "transcribing" ? 1.4 : 0.4 + shown * 0.6;
       rotY += speed * dt;
-      rotX = 0.34 + Math.sin(t * 0.4) * 0.12;
+      rotX = reduceMotion ? 0.34 : 0.34 + Math.sin(t * 0.4) * 0.12;
       spin += (reduceMotion ? 0 : speed * 0.65) * dt;
 
       const R = size * 0.38 * (1 + shown * 0.12);
       const cosY = Math.cos(rotY), sinY = Math.sin(rotY);
       const cosX = Math.cos(rotX), sinX = Math.sin(rotX);
 
-      pts.forEach(([x, y, z], i) => {
+      for (let i = 0; i < pts.length; i++) {
+        const [x, y, z] = pts[i];
         const x1 = x * cosY + z * sinY;
         const z1 = -x * sinY + z * cosY;
         const y2 = y * cosX - z1 * sinX;
@@ -130,7 +173,7 @@ export function IrisSphere({ phase, level, size }: Props) {
         o.y = c + y2 * R * persp;
         o.z = z2;
         o.s = persp;
-      });
+      }
 
       // 100% Transparent canvas background
       ctx.clearRect(0, 0, size, size);
@@ -140,7 +183,8 @@ export function IrisSphere({ phase, level, size }: Props) {
       // ========================================================
       // LAYER 1: BACK WIREFRAME (z <= 0) - Receding softly in depth
       // ========================================================
-      links.forEach(([a, b]) => {
+      for (let i = 0; i < links.length; i++) {
+        const [a, b] = links[i];
         const pa = projected[a], pb = projected[b];
         const depth = (pa.z + pb.z) / 2;
         if (depth <= 0) {
@@ -152,12 +196,13 @@ export function IrisSphere({ phase, level, size }: Props) {
           ctx.lineTo(pb.x, pb.y);
           ctx.stroke();
         }
-      });
+      }
 
       // ========================================================
       // LAYER 2: BACK NODES (z <= 0) - Subtle receding vertices
       // ========================================================
-      projected.forEach((o) => {
+      for (let i = 0; i < projected.length; i++) {
+        const o = projected[i];
         if (o.z <= 0) {
           const front = (o.z + 1) / 2; // 0..0.5
           const r = Math.max(0.8, (0.8 + front * 1.1) * sRatio);
@@ -166,7 +211,7 @@ export function IrisSphere({ phase, level, size }: Props) {
           ctx.arc(o.x, o.y, r, 0, Math.PI * 2);
           ctx.fill();
         }
-      });
+      }
 
       // ========================================================
       // LAYER 3: INTERNAL GEOMETRIC CORE (Inside the sphere)
@@ -193,35 +238,26 @@ export function IrisSphere({ phase, level, size }: Props) {
       star(R * 0.22, R * 0.22, 3, spin * 1.4, 0.8, 1.4);
 
       // Hexagon vertex nodes
+      ctx.fillStyle = "rgba(15, 23, 42, 0.85)";
+      const hexR = Math.max(1, 1.2 * sRatio);
       for (let k = 0; k < 6; k++) {
         const ang = spin * 1.4 + (k * Math.PI) / 3 - Math.PI / 2;
         const x = c + Math.cos(ang) * (R * 0.22);
         const y = c + Math.sin(ang) * (R * 0.22);
-        ctx.fillStyle = "rgba(15, 23, 42, 0.85)";
         ctx.beginPath();
-        ctx.arc(x, y, Math.max(1, 1.2 * sRatio), 0, Math.PI * 2);
+        ctx.arc(x, y, hexR, 0, Math.PI * 2);
         ctx.fill();
       }
 
       // Central focal core: 3D obsidian bead with specular gleam
       const coreR = Math.max(2.5, R * (0.11 + shown * 0.05));
-      const coreGrad = ctx.createRadialGradient(
-        c - coreR * 0.32, c - coreR * 0.32, coreR * 0.05,
-        c, c, coreR
-      );
-      coreGrad.addColorStop(0, "rgba(255, 255, 255, 0.95)"); // specular highlight
-      coreGrad.addColorStop(0.2, "rgba(160, 175, 195, 0.9)");
-      coreGrad.addColorStop(0.65, "rgba(24, 32, 47, 0.98)");
-      coreGrad.addColorStop(1, "rgba(10, 15, 26, 1)");
-      ctx.fillStyle = coreGrad;
-      ctx.beginPath();
-      ctx.arc(c, c, coreR, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.drawImage(beadSprite, c - coreR, c - coreR, coreR * 2, coreR * 2);
 
       // ========================================================
       // LAYER 4: FRONT WIREFRAME (z > 0) - Crisp obsidian in foreground
       // ========================================================
-      links.forEach(([a, b]) => {
+      for (let i = 0; i < links.length; i++) {
+        const [a, b] = links[i];
         const pa = projected[a], pb = projected[b];
         const depth = (pa.z + pb.z) / 2;
         if (depth > 0) {
@@ -233,30 +269,17 @@ export function IrisSphere({ phase, level, size }: Props) {
           ctx.lineTo(pb.x, pb.y);
           ctx.stroke();
         }
-      });
+      }
 
       // ========================================================
-      // LAYER 5: FRONT NODES (z > 0) - Volumetric obsidian beads with specular reflection
+      // LAYER 5: FRONT NODES (z > 0) - Volumetric obsidian beads via cached sprite
       // ========================================================
-      projected.forEach((o) => {
+      for (let i = 0; i < projected.length; i++) {
+        const o = projected[i];
         if (o.z > 0) {
           const front = (o.z + 1) / 2; // 0.5..1.0
           const r = Math.max(1.4, (1.1 + front * 1.5) * sRatio);
-
-          // Shading with directional light from top-left (-0.32 * r)
-          const beadGrad = ctx.createRadialGradient(
-            o.x - r * 0.32, o.y - r * 0.32, r * 0.04,
-            o.x, o.y, r
-          );
-          beadGrad.addColorStop(0, "rgba(255, 255, 255, 0.95)"); // crisp specular gleam
-          beadGrad.addColorStop(0.22, "rgba(160, 175, 195, 0.85)"); // silvery graphite reflection
-          beadGrad.addColorStop(0.65, "rgba(30, 41, 59, 0.96)");   // deep obsidian body
-          beadGrad.addColorStop(1, "rgba(10, 15, 26, 1)");       // dark rim
-
-          ctx.fillStyle = beadGrad;
-          ctx.beginPath();
-          ctx.arc(o.x, o.y, r, 0, Math.PI * 2);
-          ctx.fill();
+          ctx.drawImage(beadSprite, o.x - r, o.y - r, r * 2, r * 2);
 
           // Specular pinprick on front-most vertices
           if (front > 0.65 && size >= 100) {
@@ -266,13 +289,27 @@ export function IrisSphere({ phase, level, size }: Props) {
             ctx.fill();
           }
         }
-      });
+      }
 
-      frame = requestAnimationFrame(draw);
+      if (!reduceMotion) {
+        frame = requestAnimationFrame(draw);
+      }
     };
 
+    const onVisibilityChange = () => {
+      if (!document.hidden && !reduceMotion && frame === 0 && !disposed) {
+        last = performance.now();
+        lastDraw = 0;
+        frame = requestAnimationFrame(draw);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
     frame = requestAnimationFrame(draw);
-    return () => cancelAnimationFrame(frame);
+    return () => {
+      disposed = true;
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      if (frame) cancelAnimationFrame(frame);
+    };
   }, [size]);
 
   return <canvas ref={canvasRef} style={{ width: size, height: size }} aria-hidden className="block" />;

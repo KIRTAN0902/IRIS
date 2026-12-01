@@ -97,10 +97,17 @@ def _strategic_score(area: str) -> float:
     return weight * 10.0
 
 
-def _goal_alignment(db: Session, task: Task) -> float:
+def _goal_alignment(
+    db: Session,
+    task: Task,
+    goals_by_id: dict[int, Goal] | None = None,
+) -> float:
     if not task.goal_id:
         return 0.0
-    goal: Goal | None = db.query(Goal).filter(Goal.id == task.goal_id).first()
+    if goals_by_id is not None:
+        goal = goals_by_id.get(task.goal_id)
+    else:
+        goal = db.query(Goal).filter(Goal.id == task.goal_id).first()
     if goal is None or goal.status not in (GoalStatus.ACTIVE.value, GoalStatus.BEHIND.value):
         return 0.0
     bonus = GOAL_ALIGNMENT_SCORE
@@ -116,6 +123,7 @@ def score_task(
     available_minutes: int | None = None,
     current_energy: str | None = None,
     now: datetime | None = None,
+    goals_by_id: dict[int, Goal] | None = None,
 ) -> PriorityBreakdown:
     """Compute the deterministic priority breakdown for one open task."""
     now = now or utcnow()
@@ -133,7 +141,7 @@ def score_task(
 
     if task.area == LifeArea.STARTUP.value:
         bd.notes.append("Startup (strategic)")
-    alignment = _goal_alignment(db, task)
+    alignment = _goal_alignment(db, task, goals_by_id=goals_by_id)
     bd.goal_alignment_score = alignment
     if alignment >= GOAL_ALIGNMENT_SCORE:
         bd.notes.append("Linked to active goal")
@@ -183,6 +191,12 @@ def rank_tasks(
     current_energy: str | None = None,
     now: datetime | None = None,
 ) -> list[tuple[Task, PriorityBreakdown]]:
+    goal_ids = {t.goal_id for t in tasks if t.goal_id is not None}
+    goals_by_id: dict[int, Goal] = (
+        {g.id: g for g in db.query(Goal).filter(Goal.id.in_(goal_ids)).all()}
+        if goal_ids
+        else {}
+    )
     scored = [
         (
             t,
@@ -192,6 +206,7 @@ def rank_tasks(
                 available_minutes=available_minutes,
                 current_energy=current_energy,
                 now=now,
+                goals_by_id=goals_by_id,
             ),
         )
         for t in tasks

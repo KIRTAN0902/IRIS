@@ -3,14 +3,17 @@ import { Outlet, useLocation, useNavigate } from "react-router-dom";
 import { IrisTopHUD } from "@/components/layout/IrisTopHUD";
 import { IrisBottomHUD } from "@/components/layout/IrisBottomHUD";
 import { PersistentIrisSphere } from "@/components/layout/PersistentIrisSphere";
-import { SettingsOverlay } from "@/components/layout/SettingsOverlay";
 import { AgyDrawer } from "@/features/agy/AgyDrawer";
 import { useFocusSessions } from "@/hooks/queries";
 import { useUiStore } from "@/stores";
+import { useLensStore } from "@/stores/lensStore";
 import { VoiceSessionProvider } from "@/features/home/VoiceSession";
 
 const AskIrisConsole = lazy(() =>
   import("@/features/ai/AskIrisConsole").then((m) => ({ default: m.AskIrisConsole })),
+);
+const SettingsOverlay = lazy(() =>
+  import("@/components/layout/SettingsOverlay").then((m) => ({ default: m.SettingsOverlay })),
 );
 
 /**
@@ -22,6 +25,7 @@ export function AppShell() {
   const location = useLocation();
   const navigate = useNavigate();
   const setAskOpen = useUiStore((s) => s.setAskOpen);
+  const settingsOpen = useLensStore((s) => s.settingsOpen);
 
   useEffect(() => {
     document.documentElement.dataset.theme = "light";
@@ -94,9 +98,9 @@ export function AppShell() {
       if (location.pathname !== "/") {
         navigate("/?mode=voice");
       } else {
-        const voiceButton = document.querySelector<HTMLButtonElement>(
-          'button[aria-label="Talk to IRIS"]',
-        );
+        const voiceButton =
+          document.querySelector<HTMLButtonElement>('button[data-iris-voice-trigger="true"]') ??
+          document.querySelector<HTMLButtonElement>('button[aria-label="Talk to IRIS"]');
         voiceButton?.click();
       }
     };
@@ -157,7 +161,11 @@ export function AppShell() {
         <IrisBottomHUD />
 
         {/* Universal Dialogs & Drawers */}
-        <SettingsOverlay />
+        {settingsOpen && (
+          <Suspense fallback={null}>
+            <SettingsOverlay />
+          </Suspense>
+        )}
         <Suspense fallback={null}>
           <AskIrisConsole />
         </Suspense>
