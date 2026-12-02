@@ -196,7 +196,10 @@ interface Session {
   interrupt?: () => void;
 }
 
-export function useVoiceConversation(onUtterance: (text: string) => Promise<string | null>) {
+export function useVoiceConversation(
+  onUtterance: (text: string) => Promise<string | null>,
+  options?: { onHandsfreeActivated?: () => void },
+) {
   const [phase, setPhase] = useState<VoicePhase>("off");
   const [engineMode, setEngineMode] = useState<VoiceEngineMode>("IDLE");
   const [lastLatencyMs, setLastLatencyMs] = useState<number | null>(null);
@@ -207,6 +210,8 @@ export function useVoiceConversation(onUtterance: (text: string) => Promise<stri
   const session = useRef<Session | null>(null);
   const onUtteranceRef = useRef(onUtterance);
   onUtteranceRef.current = onUtterance;
+  const onHandsfreeActivatedRef = useRef(options?.onHandsfreeActivated);
+  onHandsfreeActivatedRef.current = options?.onHandsfreeActivated;
 
   const end = useCallback(() => {
     const s = session.current;
@@ -605,6 +610,7 @@ export function useVoiceConversation(onUtterance: (text: string) => Promise<stri
 
       let lastSpeechActiveTs = 0;
       let awaitingFirstAudio = false;
+      let pendingHandsfreeEnter = false;
 
       s.finish = () => {
         if (ws.readyState === WebSocket.OPEN) {
@@ -728,6 +734,12 @@ export function useVoiceConversation(onUtterance: (text: string) => Promise<stri
                 console.info(`[IRIS Voice] Connected to Gemini Live model=${data.model} voice=${data.voice} input_rate=${data.input_rate || LIVE_INPUT_SAMPLE_RATE}`);
                 resolve(true);
               }
+            } else if (data.type === "handsfree_state") {
+              if (data.enabled) {
+                // Mute mic during the single "Handsfree mode is activated." confirmation so IRIS never hears itself
+                pendingHandsfreeEnter = true;
+                s.paused = true;
+              }
             } else if (data.type === "input_transcript" && data.text) {
               setHeard((prev) => (prev ? `${prev} ${data.text}`.trim() : String(data.text)));
             } else if (data.type === "launch_mobile_app" && data.app) {
@@ -766,6 +778,13 @@ export function useVoiceConversation(onUtterance: (text: string) => Promise<stri
             } else if (data.type === "turn_complete") {
               const delay = Math.max(0, (playHead - (s.ctx?.currentTime ?? 0)) * 1000) + 120;
               completionTimeout = window.setTimeout(() => {
+                if (pendingHandsfreeEnter) {
+                  // Single confirmation finished playing: close Live WS cleanly & hand off to headless Handsfree VAD
+                  pendingHandsfreeEnter = false;
+                  end();
+                  onHandsfreeActivatedRef.current?.();
+                  return;
+                }
                 if (s.active) {
                   setPhase("listening");
                   setSaid("");

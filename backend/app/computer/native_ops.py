@@ -902,3 +902,79 @@ def get_compact_uia_tree(max_nodes: int = 80) -> dict[str, Any]:
 
 
 NativeOps.get_compact_uia_tree = staticmethod(get_compact_uia_tree)
+
+
+def _monitor_index_for_rect(x: int, y: int, width: int, height: int) -> int:
+    """Resolve 0-based monitor index containing the center of a window rect."""
+    cx = x + max(0, width) // 2
+    cy = y + max(0, height) // 2
+    try:
+        import mss
+
+        cls = getattr(mss, "MSS", mss.mss)
+        with cls() as sct:
+            for idx, mon in enumerate(sct.monitors[1:]):
+                left = int(mon.get("left", 0))
+                top = int(mon.get("top", 0))
+                right = left + int(mon.get("width", 0))
+                bottom = top + int(mon.get("height", 0))
+                if left <= cx < right and top <= cy < bottom:
+                    return idx
+    except Exception:
+        pass
+    return 0
+
+
+def list_open_windows(max_windows: int = 25) -> list[dict[str, Any]]:
+    """Enumerate visible top-level desktop windows with geometry, process, focus, and monitor info."""
+    if os.name != "nt":
+        return []
+    ensure_dpi_aware()
+    raw_windows = NativeOps.list_windows(visible_only=True, min_size=False)
+    fg_hwnd = int(user32.GetForegroundWindow() or 0) if user32 is not None else 0
+
+    results: list[dict[str, Any]] = []
+    for win in raw_windows:
+        if len(results) >= max(1, int(max_windows)):
+            break
+        hwnd = int(win.get("hwnd") or 0)
+        title = str(win.get("title") or "").strip()
+        if not hwnd or not title:
+            continue
+        is_min = bool(win.get("is_minimized", False))
+        rect_raw = win.get("rect") or {}
+        rx = int(rect_raw.get("x", rect_raw.get("left", 0)) or 0)
+        ry = int(rect_raw.get("y", rect_raw.get("top", 0)) or 0)
+        rw = int(rect_raw.get("width", 0) or 0)
+        rh = int(rect_raw.get("height", 0) or 0)
+        if not is_min and (rw < 40 or rh < 25):
+            continue
+        proc = str(win.get("process_name") or win.get("process") or "").strip()
+        results.append(
+            {
+                "hwnd": hwnd,
+                "title": title[:160],
+                "process": proc,
+                "rect": {"x": rx, "y": ry, "width": rw, "height": rh},
+                "is_minimized": is_min,
+                "is_focused": hwnd == fg_hwnd,
+                "monitor_index": _monitor_index_for_rect(rx, ry, rw, rh),
+            }
+        )
+    return results
+
+
+def focus_window(
+    hwnd: int | None = None,
+    title_contains: str | None = None,
+) -> dict[str, Any]:
+    """Restore (if minimized) and bring a target window to the foreground."""
+    if hwnd is not None:
+        return NativeOps.focus_window(int(hwnd))
+    target = (title_contains or "").strip()
+    if not target:
+        return {"success": False, "error": "focus_window requires hwnd or title_contains."}
+    return NativeOps.focus_window(target)
+
+
+NativeOps.list_open_windows = staticmethod(list_open_windows)

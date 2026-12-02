@@ -338,6 +338,7 @@ async def voice_live_websocket(
             f"Language: {language_label}. Always reply in clear, natural English (Indian English for en-IN); never switch languages unless asked.\n"
             "Voice style: Speak naturally using contractions in 1-2 crisp sentences. Never read markdown, bullets, code symbols, or filler. Ground answers in the real context below.\n"
             "Tool rules:\n"
+            "- If the user asks to activate/enable/turn on or deactivate/exit/stop Handsfree Mode -> ALWAYS call set_handsfree_mode(enabled=True|False) and reply ONLY with the exact confirmation sentence returned.\n"
             "- Windows laptop/desktop/browser/file/app work -> ALWAYS call dispatch_autonomous_task(goal, context) immediately so it runs asynchronously without delaying speech.\n"
             "- [IRIS STATUS] approval prompts with approval_token -> ask verbal yes/no confirmation, then call resolve_pending_approval(approval_token, approved).\n"
             "- Phone apps, screen perception, tasks, or general IRIS actions -> launch_mobile_app, inspect_current_screen, query_screen_followup, manage_daily_tasks, or execute_iris_command.\n\n"
@@ -627,4 +628,353 @@ async def wake_word_events_sse(request: Request) -> StreamingResponse:
         event_gen(),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+# --- Voice-Only Handsfree Mode (Zero-UI, Zero-TTS Autonomous Laptop Control) --
+
+import re as _re
+
+_HANDSFREE_ACTIVATE_RE = _re.compile(
+    r"\b(?:activate|enable|turn\s+on|start|enter|switch\s+to)\s+(?:the\s+)?hands[\s-]?free(?:\s+mode)?\b",
+    _re.IGNORECASE,
+)
+_HANDSFREE_DEACTIVATE_RE = _re.compile(
+    r"\b(?:deactivate|disable|turn\s+off|stop|exit|leave|end)\s+(?:the\s+)?hands[\s-]?free(?:\s+mode)?\b",
+    _re.IGNORECASE,
+)
+_APPROVE_WORDS_RE = _re.compile(r"^\s*(?:yes|yeah|yep|confirm|confirmed|approve|approved|go\s+ahead|proceed|do\s+it)\s*[.!]?\s*$", _re.IGNORECASE)
+_DENY_WORDS_RE = _re.compile(r"^\s*(?:no|nope|cancel|deny|stop|abort|don'?t|never\s*mind)\s*[.!]?\s*$", _re.IGNORECASE)
+_STOP_WORDS_RE = _re.compile(r"^\s*(?:stop|cancel|abort|halt)(?:\s+(?:that|it|now|task))?\s*[.!]?\s*$", _re.IGNORECASE)
+
+HANDSFREE_ACTIVATED_PHRASE = "Handsfree mode is activated."
+HANDSFREE_DEACTIVATED_PHRASE = "Handsfree mode deactivated."
+
+
+def classify_handsfree_trigger(text: str) -> str | None:
+    """Return 'activate', 'deactivate', or None for natural Handsfree voice phrases."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return None
+    if _HANDSFREE_DEACTIVATE_RE.search(cleaned):
+        return "deactivate"
+    if _HANDSFREE_ACTIVATE_RE.search(cleaned):
+        return "activate"
+    return None
+
+
+class HandsfreeCancelIn(BaseModel):
+    task_id: str | None = None
+    session_id: str | None = None
+
+
+class HandsfreeCommandManager:
+    """Manages invisible voice-only Handsfree tasks, SSE events, and verbal Class C/D approvals."""
+
+    def __init__(self) -> None:
+        self._tasks: dict[str, dict] = {}
+        self._active_sessions: set[str] = set()
+        self._session_latest_task: dict[str, str] = {}
+        self.loop_factory = None  # Optional override for tests
+
+    def is_session_active(self, session_id: str) -> bool:
+        return session_id in self._active_sessions
+
+    def activate_session(self, session_id: str) -> None:
+        self._active_sessions.add(session_id)
+
+    def deactivate_session(self, session_id: str) -> None:
+        from app.computer.autonomous_loop import handsfree_session_store
+
+        self._active_sessions.discard(session_id)
+        latest = self._session_latest_task.pop(session_id, None)
+        if latest:
+            self.cancel_task(task_id=latest)
+        handsfree_session_store.reset(session_id)
+
+    def _emit(self, task_id: str, event: dict) -> None:
+        entry = self._tasks.get(task_id)
+        if not entry:
+            return
+        entry["events"].append(event)
+        entry["status"] = event.get("stage", entry["status"])
+        for q in list(entry["subscribers"]):
+            try:
+                q.put_nowait(event)
+            except Exception:
+                pass
+
+    def get_pending_approval_task(self, session_id: str) -> dict | None:
+        latest_id = self._session_latest_task.get(session_id)
+        if latest_id:
+            entry = self._tasks.get(latest_id)
+            if entry and entry.get("pending_approval"):
+                return entry
+        for entry in reversed(list(self._tasks.values())):
+            if entry.get("session_id") == session_id and entry.get("pending_approval"):
+                return entry
+        return None
+
+    def get_running_task(self, session_id: str) -> dict | None:
+        latest_id = self._session_latest_task.get(session_id)
+        if not latest_id:
+            return None
+        entry = self._tasks.get(latest_id)
+        if entry:
+            t = entry.get("asyncio_task")
+            if t and not t.done():
+                return entry
+        return None
+
+    def resolve_approval(self, task_id: str, *, approved: bool) -> dict:
+        entry = self._tasks.get(task_id)
+        if not entry:
+            return {"resolved": False, "task_id": task_id}
+        box = entry.get("pending_approval")
+        if not box:
+            return {"resolved": False, "task_id": task_id}
+        box["approved"] = bool(approved)
+        box["event"].set()
+        return {"resolved": True, "task_id": task_id, "approved": bool(approved)}
+
+    def start_task(self, *, goal: str, session_id: str) -> dict:
+        import uuid
+        from app.computer.autonomous_loop import AutonomousLaptopLoop, handsfree_session_store
+
+        self._active_sessions.add(session_id)
+        task_id = f"hf_{uuid.uuid4().hex[:10]}"
+        entry: dict = {
+            "task_id": task_id,
+            "session_id": session_id,
+            "goal": goal,
+            "status": "running",
+            "events": [],
+            "subscribers": set(),
+            "pending_approval": None,
+            "asyncio_task": None,
+            "result": None,
+        }
+        self._tasks[task_id] = entry
+        self._session_latest_task[session_id] = task_id
+        self._emit(task_id, {"stage": "transcribed", "step": 0, "detail": goal, "task_id": task_id, "session_id": session_id})
+
+        async def _on_event(evt: dict) -> None:
+            payload = {"task_id": task_id, "session_id": session_id, **evt}
+            self._emit(task_id, payload)
+
+        async def _request_handsfree_approval(prompt: str, approval_token: str) -> bool:
+            ev = asyncio.Event()
+            approval_box = {"token": approval_token, "prompt": prompt, "event": ev, "approved": False}
+            entry["pending_approval"] = approval_box
+            short_prompt = (prompt or "this sensitive action").strip()[:140]
+            self._emit(
+                task_id,
+                {
+                    "stage": "waiting_approval",
+                    "step": len(entry["events"]),
+                    "detail": short_prompt,
+                    "approval_token": approval_token,
+                    "speak": f"Confirm: {short_prompt}. Say confirm or cancel.",
+                    "task_id": task_id,
+                    "session_id": session_id,
+                },
+            )
+            try:
+                await asyncio.wait_for(ev.wait(), timeout=120.0)
+                return bool(approval_box.get("approved", False))
+            except TimeoutError:
+                return False
+            finally:
+                if entry.get("pending_approval") is approval_box:
+                    entry["pending_approval"] = None
+
+        async def _runner() -> None:
+            try:
+                if self.loop_factory is not None:
+                    loop = self.loop_factory(
+                        handsfree_mode=True,
+                        max_steps=40,
+                        session_id=session_id,
+                        session_store=handsfree_session_store,
+                        on_event=_on_event,
+                        request_voice_approval=_request_handsfree_approval,
+                    )
+                else:
+                    loop = AutonomousLaptopLoop(
+                        handsfree_mode=True,
+                        max_steps=40,
+                        session_id=session_id,
+                        session_store=handsfree_session_store,
+                        on_event=_on_event,
+                        request_voice_approval=_request_handsfree_approval,
+                    )
+                res = await loop.run(goal=goal)
+                entry["result"] = res.model_dump()
+                last_stage = entry["events"][-1].get("stage") if entry["events"] else ""
+                if last_stage not in {"completed", "aborted", "error"}:
+                    stage = "completed" if res.status == "done" else ("aborted" if res.status == "cancelled" else "error")
+                    self._emit(task_id, {"stage": stage, "step": res.steps_executed, "detail": res.spoken_summary, "task_id": task_id, "session_id": session_id})
+            except asyncio.CancelledError:
+                self._emit(task_id, {"stage": "aborted", "step": 0, "detail": "Cancelled.", "task_id": task_id, "session_id": session_id})
+            except Exception as exc:
+                logger.warning("Handsfree task %s failed: %s", task_id, exc)
+                self._emit(task_id, {"stage": "error", "step": 0, "detail": str(exc), "task_id": task_id, "session_id": session_id})
+
+        entry["asyncio_task"] = asyncio.create_task(_runner())
+        return {
+            "handsfree": True,
+            "speak": None,
+            "task_id": task_id,
+            "session_id": session_id,
+            "text": goal,
+            "status": "running",
+        }
+
+    def get_task(self, task_id: str) -> dict | None:
+        return self._tasks.get(task_id)
+
+    def cancel_task(self, *, task_id: str | None = None, session_id: str | None = None) -> dict:
+        tid = task_id or (self._session_latest_task.get(session_id) if session_id else None)
+        entry = self._tasks.get(tid) if tid else None
+        if not entry:
+            return {"cancelled": False, "task_id": tid}
+        box = entry.get("pending_approval")
+        if box:
+            box["approved"] = False
+            box["event"].set()
+        t = entry.get("asyncio_task")
+        if t and not t.done():
+            t.cancel()
+        else:
+            self._emit(entry["task_id"], {"stage": "aborted", "step": 0, "detail": "Cancelled.", "task_id": entry["task_id"], "session_id": entry["session_id"]})
+        return {"cancelled": True, "task_id": entry["task_id"]}
+
+
+handsfree_command_manager = HandsfreeCommandManager()
+
+
+@router.post("/handsfree/command")
+async def execute_handsfree_command(request: Request, _: User = Depends(current_user)) -> dict:
+    """Voice-only Handsfree Mode endpoint (zero TTS during tasks; exact one-shot confirmation on activate/deactivate)."""
+    import json as _json
+
+    content_type = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
+    session_id = (request.query_params.get("session_id") or "").strip() or "default"
+    text = ""
+
+    if content_type.startswith("audio/"):
+        audio = await request.body()
+        if not audio:
+            raise AppError("The recording is empty.")
+        if len(audio) > MAX_AUDIO_BYTES:
+            raise AppError("The recording is too long.")
+        stt = voice.get_speech_to_text()
+        if stt is None:
+            raise VoiceUnavailableError("Speech recognition is not configured.")
+        try:
+            text = (await stt.transcribe(audio, content_type)).strip()
+        except voice.VoiceError as exc:
+            raise _fail(exc) from exc
+    else:
+        raw = await request.body()
+        try:
+            body = _json.loads(raw.decode("utf-8")) if raw else {}
+        except Exception as exc:
+            raise AppError("Send JSON {text, session_id?} or raw audio/* body.") from exc
+        text = str(body.get("text") or "").strip()
+        if body.get("session_id"):
+            session_id = str(body["session_id"]).strip() or "default"
+
+    if not text:
+        return {"handsfree": handsfree_command_manager.is_session_active(session_id), "speak": None, "text": ""}
+
+    # 1. Deterministic voice activation / deactivation triggers
+    trigger = classify_handsfree_trigger(text)
+    if trigger == "activate":
+        handsfree_command_manager.activate_session(session_id)
+        return {
+            "handsfree": True,
+            "speak": HANDSFREE_ACTIVATED_PHRASE,
+            "session_id": session_id,
+            "text": text,
+        }
+    if trigger == "deactivate":
+        handsfree_command_manager.deactivate_session(session_id)
+        return {
+            "handsfree": False,
+            "speak": HANDSFREE_DEACTIVATED_PHRASE,
+            "session_id": session_id,
+            "text": text,
+        }
+
+    # 2. Verbal resolution of pending Class C/D safety approval
+    pending = handsfree_command_manager.get_pending_approval_task(session_id)
+    if pending is not None:
+        if _APPROVE_WORDS_RE.match(text):
+            res = handsfree_command_manager.resolve_approval(pending["task_id"], approved=True)
+            return {"handsfree": True, "speak": None, "approval_resolved": True, **res}
+        if _DENY_WORDS_RE.match(text):
+            res = handsfree_command_manager.resolve_approval(pending["task_id"], approved=False)
+            return {"handsfree": True, "speak": None, "approval_resolved": True, **res}
+
+    # 3. Verbal stop while a task is actively running
+    running = handsfree_command_manager.get_running_task(session_id)
+    if running is not None and _STOP_WORDS_RE.match(text):
+        res = handsfree_command_manager.cancel_task(task_id=running["task_id"])
+        return {"handsfree": True, "speak": None, **res}
+
+    # 4. Execute arbitrary laptop command silently via AutonomousLaptopLoop(handsfree_mode=True)
+    return handsfree_command_manager.start_task(goal=text, session_id=session_id)
+
+
+@router.get("/handsfree/{task_id}/stream")
+async def stream_handsfree_task(task_id: str, request: Request, _: User = Depends(current_user)) -> StreamingResponse:
+    """Headless SSE stream for Handsfree task completion & Class C/D verbal approval prompts."""
+    import json as _json
+
+    entry = handsfree_command_manager.get_task(task_id)
+    if entry is None:
+        raise AppError("Handsfree task not found.", status_code=404)
+
+    queue: asyncio.Queue = asyncio.Queue()
+    entry["subscribers"].add(queue)
+    replayed = list(entry["events"])
+
+    async def event_gen():
+        terminal = {"completed", "aborted", "error"}
+        try:
+            for ev in replayed:
+                yield f"data: {_json.dumps(ev)}\n\n"
+                if ev.get("stage") in terminal:
+                    return
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    ev = await asyncio.wait_for(queue.get(), timeout=1.0)
+                    yield f"data: {_json.dumps(ev)}\n\n"
+                    if ev.get("stage") in terminal:
+                        return
+                except TimeoutError:
+                    if entry.get("status") in terminal:
+                        return
+        finally:
+            entry["subscribers"].discard(queue)
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.post("/handsfree/cancel")
+async def cancel_handsfree_task(
+    payload: HandsfreeCancelIn | None = None,
+    _: User = Depends(current_user),
+) -> dict:
+    """Cancel an active Handsfree task immediately."""
+    return handsfree_command_manager.cancel_task(
+        task_id=payload.task_id if payload else None,
+        session_id=payload.session_id if payload else None,
     )

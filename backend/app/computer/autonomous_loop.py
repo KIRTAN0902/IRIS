@@ -7,6 +7,9 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
+import threading
+import time
 from typing import Any, Awaitable, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -17,39 +20,152 @@ from app.ai.structured import parse_structured, schema_instruction
 from app.computer.browser_ops import BrowserOperator, browser_operator
 from app.computer.contracts import ActionRiskLevel, ComputerAction, ComputerActionType
 from app.computer.gui_ops import GuiOps
-from app.computer.native_ops import NativeOps, get_cached_uia_node, get_compact_uia_tree
+from app.computer.native_ops import (
+    NativeOps,
+    focus_window,
+    get_cached_uia_node,
+    get_compact_uia_tree,
+    list_open_windows,
+)
 from app.computer.screen_perception import ScreenPerception
 from app.computer.security import security_policy
 from app.core.logging import get_logger
 from app.devices.windows.app_discovery import WindowsAppDiscovery, windows_app_discovery
-from app.execution.contracts import ExecutionRequest, ExecutionStatus
+from app.execution.contracts import ExecutionRequest, ExecutionStatus, PermissionClass
 from app.execution.registry import DesktopExecutionRegistry, desktop_executor
 
 logger = get_logger("iris.computer.autonomous_loop")
+
+_MAX_RETAINED_SCREENSHOTS = 2
 
 _START_PROCESS_RE = re.compile(
     r"^\s*(?:Start-Process|launch)\s+(?:-FilePath\s+)?['\"]?([^'\"\s;]+)['\"]?(.*)$",
     re.IGNORECASE,
 )
 
-_SYSTEM_PROMPT = """You are IRIS's autonomous Windows laptop execution planner.
-Control the workstation strictly through the 4 universal primitives (never invent app-specific tools):
-1. os_shell: args = {command, reason, working_dir?}
-   - Use for PowerShell/OS discovery, launching discovered apps, checking processes/files/services, or system queries.
+_SYSTEM_PROMPT = """You are IRIS's human-like autonomous Windows 11 laptop operator.
+Solve ANY arbitrary, multi-turn, or long-horizon workstation task strictly using these 4 universal primitives (never invent task-specific tools):
+1. os_shell: args = {command, reason, working_dir?, mode?: "run"|"interactive_terminal"}
+   - mode="run" (default): PowerShell discovery, finding folders/files, launching apps via WindowsAppDiscovery, checking processes/services.
+   - mode="interactive_terminal": opens a VISIBLE Windows Terminal (or PowerShell) window in working_dir and optionally runs an initial interactive command (e.g. "agy") without closing the window (-NoExit).
    - Use command "__discover_apps__" to list installed Windows apps without spawning a shell.
-2. uia_action: args = {op: "inspect"|"click"|"type"|"focus"|"hotkey", target_id?, value?}
+2. uia_action: args = {op: "inspect"|"click"|"type"|"focus"|"hotkey", target_id?, hwnd?, value?, keys?}
+   - Use op="focus" with hwnd or value (window title substring) to bring any window from open_windows to the foreground (restores minimized windows).
    - Prefer clicking/typing by compact UIA node id (e.g. target_id="u3") when nodes are visible.
-   - For hotkey, set value like "ctrl+s" or "alt+tab".
+   - For hotkey, set keys=["win","left"] or value="win+left" (e.g. win+left, win+right, win+up, alt+tab, ctrl+l, ctrl+s).
 3. browser_cdp: args = {op: "navigate"|"search"|"click"|"type"|"type_submit"|"extract"|"tabs"|"new_tab"|"switch_tab", selector?, value?}
    - Use for browser navigation, DOM interaction, or reading open tabs.
-4. vision_gui: args = {op: "observe"|"click"|"double_click"|"right_click"|"move"|"type"|"press"|"hotkey"|"scroll", x?, y?, text?}
-   - Last resort when UIA/shell/CDP cannot reach the target. x and y are normalized 0..1000 coordinates.
+4. vision_gui: args = {op: "observe"|"click"|"double_click"|"right_click"|"move"|"drag_and_drop"|"type"|"press"|"hotkey"|"scroll"|"wait", x?, y?, to_x?, to_y?, text?, keys?, seconds?}
+   - Universal human mouse/keyboard/visual control. x, y, to_x, to_y are normalized 0..999 coordinates on the primary monitor.
+   - Use op="wait" with seconds (e.g. 0.5-2.0) when an app or window animation needs a moment to appear.
 
 Rules:
-- Tier discipline: Always prefer Tier 1 (os_shell) -> Tier 2 (uia_action / browser_cdp) -> Tier 4 (vision_gui).
+- Think like a real human operator: inspect open_windows and session_context first so follow-up commands ("put both in split screen", "open agy there") resolve prior apps and folders naturally.
+- Maintain plan_state (current_subgoal, completed_steps, remaining_steps) across multi-step workflows.
+- Set request_screenshot=true whenever you need to visually inspect the screen layout or click an element not in UIA.
 - Never retry any action listed in eliminated_actions.
-- Keep narration short (<= 1 sentence) and only emit spoken_summary when status is "done" or "failed".
+- Verify post-action desktop/window state before returning status="done".
+- Keep human_description ultra-concise (3-8 words, e.g. "Focusing Chrome -> Win+Left").
 """
+
+
+class CommandSessionStore:
+    """In-memory rolling multi-turn command session store (15-min TTL, resettable)."""
+
+    def __init__(self, ttl_seconds: float = 900.0, max_items: int = 10) -> None:
+        self._ttl = float(ttl_seconds)
+        self._max_items = int(max_items)
+        self._lock = threading.Lock()
+        self._sessions: dict[str, dict[str, Any]] = {}
+
+    def _get_or_create_locked(self, session_id: str) -> dict[str, Any]:
+        now = time.monotonic()
+        entry = self._sessions.get(session_id)
+        if entry is not None and (now - entry["updated_at"]) > self._ttl:
+            entry = None
+            self._sessions.pop(session_id, None)
+        if entry is None:
+            entry = {
+                "recent_commands": [],
+                "recent_windows": [],
+                "resolved_directories": [],
+                "updated_at": now,
+            }
+            self._sessions[session_id] = entry
+        return entry
+
+    def get_context(self, session_id: str | None) -> dict[str, Any]:
+        sid = (session_id or "default").strip() or "default"
+        with self._lock:
+            entry = self._get_or_create_locked(sid)
+            return {
+                "session_id": sid,
+                "recent_commands": list(entry["recent_commands"]),
+                "recent_windows": list(entry["recent_windows"]),
+                "resolved_directories": list(entry["resolved_directories"]),
+            }
+
+    def record_command(self, session_id: str | None, command: str, status: str = "done") -> None:
+        sid = (session_id or "default").strip() or "default"
+        cmd = (command or "").strip()
+        if not cmd:
+            return
+        with self._lock:
+            entry = self._get_or_create_locked(sid)
+            entry["recent_commands"].append({"command": cmd[:240], "status": status, "ts": int(time.time())})
+            entry["recent_commands"] = entry["recent_commands"][-self._max_items:]
+            entry["updated_at"] = time.monotonic()
+
+    def record_window(self, session_id: str | None, window: dict[str, Any]) -> None:
+        sid = (session_id or "default").strip() or "default"
+        title = str(window.get("title") or "").strip()
+        if not title:
+            return
+        compact = {
+            "hwnd": window.get("hwnd"),
+            "title": title[:120],
+            "process": str(window.get("process") or window.get("process_name") or ""),
+        }
+        with self._lock:
+            entry = self._get_or_create_locked(sid)
+            existing = [w for w in entry["recent_windows"] if w.get("title") != compact["title"]]
+            existing.append(compact)
+            entry["recent_windows"] = existing[-self._max_items:]
+            entry["updated_at"] = time.monotonic()
+
+    def record_directory(self, session_id: str | None, directory: str | None) -> None:
+        sid = (session_id or "default").strip() or "default"
+        d = (directory or "").strip()
+        if not d:
+            return
+        with self._lock:
+            entry = self._get_or_create_locked(sid)
+            existing = [p for p in entry["resolved_directories"] if p.lower() != d.lower()]
+            existing.append(d)
+            entry["resolved_directories"] = existing[-self._max_items:]
+            entry["updated_at"] = time.monotonic()
+
+    def reset(self, session_id: str | None = None) -> None:
+        with self._lock:
+            if session_id is None:
+                self._sessions.clear()
+            else:
+                self._sessions.pop((session_id or "default").strip() or "default", None)
+
+
+command_session_store = CommandSessionStore()
+HandsfreeSessionStore = CommandSessionStore
+handsfree_session_store = command_session_store
+
+
+class PlanState(BaseModel):
+    """Compact living subgoal tracker for long-horizon workflows."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    current_subgoal: str = ""
+    completed_steps: list[str] = Field(default_factory=list)
+    remaining_steps: list[str] = Field(default_factory=list)
 
 
 class PrimitiveArgs(BaseModel):
@@ -60,13 +176,19 @@ class PrimitiveArgs(BaseModel):
     command: str | None = None
     reason: str | None = None
     working_dir: str | None = None
+    mode: Literal["run", "interactive_terminal"] | None = None
     op: str | None = None
     target_id: str | None = None
+    hwnd: int | None = None
     selector: str | None = None
     value: str | None = None
+    keys: list[str] | None = None
     x: int | None = None
     y: int | None = None
+    to_x: int | None = None
+    to_y: int | None = None
     text: str | None = None
+    seconds: float | None = None
 
     def get(self, key: str, default: Any = None) -> Any:
         return getattr(self, key, default)
@@ -81,6 +203,8 @@ class AutonomousPlanStep(BaseModel):
     status: Literal["continue", "done", "failed"]
     primitive: Literal["os_shell", "uia_action", "browser_cdp", "vision_gui"] | None = None
     args: PrimitiveArgs = Field(default_factory=PrimitiveArgs)
+    plan_state: PlanState | None = None
+    request_screenshot: bool = False
     human_description: str = ""
     narration: str = ""
     spoken_summary: str = ""
@@ -110,8 +234,8 @@ class AutonomousLaptopLoop:
     def __init__(
         self,
         *,
-        max_steps: int = 18,
-        planner_model: str = "gemini-3.5-flash",
+        max_steps: int = 40,
+        planner_model: str = "gemini-3.8-flash",
         planner_provider: AIProvider | None = None,
         execution_registry: DesktopExecutionRegistry | None = None,
         app_discovery: WindowsAppDiscovery | None = None,
@@ -121,7 +245,13 @@ class AutonomousLaptopLoop:
         request_voice_approval: Callable[[str, str], Awaitable[bool]] | None = None,
         kill_signal_path: Path | None = None,
         uia_inspector: Callable[[int], dict[str, Any]] | None = None,
+        window_lister: Callable[[int], list[dict[str, Any]]] | None = None,
         screenshot_capturer: Callable[..., dict[str, Any]] | None = None,
+        silent_mode: bool = False,
+        handsfree_mode: bool = False,
+        session_id: str | None = None,
+        session_store: CommandSessionStore | None = None,
+        on_event: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> None:
         self.max_steps = max(1, int(max_steps))
         self.planner_model = planner_model
@@ -134,14 +264,31 @@ class AutonomousLaptopLoop:
         self.request_voice_approval = request_voice_approval
         self.kill_signal_path = kill_signal_path
         self.uia_inspector = uia_inspector or get_compact_uia_tree
+        self.window_lister = window_lister or list_open_windows
         self.screenshot_capturer = screenshot_capturer or ScreenPerception.capture_screenshot
+        self.silent_mode = bool(silent_mode or handsfree_mode)
+        self.handsfree_mode = self.silent_mode
+        self.session_id = session_id
+        self.session_store = session_store or command_session_store
+        self.on_event = on_event
         self.eliminated_actions: set[str] = set()
         self._pending_observe_b64: str | None = None
+        self._screenshot_history: list[dict[str, Any]] = []
 
     def _get_planner(self) -> AIProvider:
         if self.planner_provider is None:
             self.planner_provider = create_ai_provider("gemini", model=self.planner_model)
         return self.planner_provider
+
+    async def _emit_event(self, stage: str, *, step: int = 0, detail: str = "", **extra: Any) -> None:
+        if self.on_event is None:
+            return
+        payload: dict[str, Any] = {"stage": stage, "step": step, "detail": detail}
+        payload.update(extra)
+        try:
+            await self.on_event(payload)
+        except Exception as exc:
+            logger.debug("on_event callback failed: %s", exc)
 
     def _is_emergency_stopped(self) -> bool:
         """Check sentinel file existence and session kill-switch state before every step."""
@@ -161,6 +308,8 @@ class AutonomousLaptopLoop:
         return bool(session_mod.session_manager.is_kill_switch_engaged)
 
     async def _notify(self, message: str) -> None:
+        if self.silent_mode:
+            return
         text = (message or "").strip()
         if not text or self.voice_notify is None:
             return
@@ -220,39 +369,82 @@ class AutonomousLaptopLoop:
 
     # --- 4 Universal Primitives ------------------------------------------------
 
+    def _build_interactive_terminal_command(self, working_dir: str | None, initial_command: str = "") -> str:
+        """Build a visible Windows Terminal (wt.exe) or PowerShell (-NoExit) launch command."""
+        cwd = (working_dir or str(Path.cwd())).strip().strip('"')
+        cmd = (initial_command or "").strip()
+        safe_cwd = cwd.replace('"', '`"')
+        safe_cmd = cmd.replace('"', '`"')
+        if shutil.which("wt") or shutil.which("wt.exe"):
+            if safe_cmd:
+                return f'Start-Process wt.exe -ArgumentList \'-d\', \'"{safe_cwd}"\', \'powershell\', \'-NoExit\', \'-Command\', \'"{safe_cmd}"\''
+            return f'Start-Process wt.exe -ArgumentList \'-d\', \'"{safe_cwd}"\''
+        if safe_cmd:
+            return f'Start-Process powershell.exe -WorkingDirectory "{safe_cwd}" -ArgumentList \'-NoExit\', \'-Command\', \'{safe_cmd}\''
+        return f'Start-Process powershell.exe -WorkingDirectory "{safe_cwd}" -ArgumentList \'-NoExit\''
+
     async def os_shell(
         self,
         command: str,
         reason: str = "",
         working_dir: str | None = None,
+        mode: str = "run",
     ) -> dict[str, Any]:
-        """Tier 1 primitive: Execute shell/OS discovery routed through DesktopExecutionRegistry."""
+        """Tier 1 primitive: Execute shell/OS discovery or open a visible interactive terminal via DesktopExecutionRegistry."""
         if self._is_emergency_stopped():
             return {"success": False, "aborted_by_kill_switch": True, "error": "Emergency stop engaged."}
 
         cmd = (command or "").strip()
-        if not cmd:
-            return {"success": False, "error": "Empty command."}
+        shell_mode = (mode or "run").strip().lower()
 
-        if cmd in {"__discover_apps__", "Get-IrisApps"}:
-            apps = await asyncio.to_thread(self.app_discovery.list_all_apps)
-            return {"success": True, "apps": apps[:80], "count": len(apps)}
+        if shell_mode == "interactive_terminal":
+            # Enforce DesktopExecutionRegistry policy on working_dir AND any initial command
+            policy = getattr(self.execution_registry, "policy", None)
+            if working_dir and policy is not None:
+                ok_path, path_err = policy.validate_path(working_dir, write=False)
+                if not ok_path:
+                    return {"success": False, "error": path_err or "Working directory outside allowed roots.", "denied": True}
+            if cmd and policy is not None:
+                p_class, p_reason = policy.classify_command(cmd, capability="shell_command")
+                if p_class == PermissionClass.CLASS_D_DESTRUCTIVE and getattr(policy, "block_class_d", True):
+                    return {"success": False, "error": p_reason or "Destructive terminal command denied by policy.", "denied": True}
+                if p_class == PermissionClass.CLASS_C_SENSITIVE and getattr(policy, "require_approval_for_class_c", True):
+                    if self.request_voice_approval is None:
+                        return {"success": False, "error": "Approval required for interactive terminal command.", "approval_denied": True}
+                    token, prompt = policy.issue_approval_token(cmd, p_reason or f"Open terminal and run: {cmd}", p_class)
+                    approved = await self.request_voice_approval(prompt or p_reason or f"Open terminal and run: {cmd}", token)
+                    if self._is_emergency_stopped():
+                        return {"success": False, "aborted_by_kill_switch": True, "error": "Emergency stop engaged."}
+                    if not approved:
+                        return {"success": False, "error": "User declined approval.", "approval_denied": True}
+            resolved_cmd = self._build_interactive_terminal_command(working_dir, cmd)
+            if working_dir:
+                self.session_store.record_directory(self.session_id, working_dir)
+        else:
+            if not cmd:
+                return {"success": False, "error": "Empty command."}
 
-        resolved_cmd = cmd
-        m_start = _START_PROCESS_RE.match(cmd)
-        if m_start:
-            raw_target = m_start.group(1).strip()
-            tail = m_start.group(2) or ""
-            if ":" not in raw_target and "\\" not in raw_target and "/" not in raw_target:
-                found = await asyncio.to_thread(self.app_discovery.find_app, raw_target)
-                if found and found.target:
-                    resolved_cmd = f'Start-Process "{found.target}"{tail}'
+            if cmd in {"__discover_apps__", "Get-IrisApps"}:
+                apps = await asyncio.to_thread(self.app_discovery.list_all_apps)
+                return {"success": True, "apps": apps[:80], "count": len(apps)}
+
+            resolved_cmd = cmd
+            m_start = _START_PROCESS_RE.match(cmd)
+            if m_start:
+                raw_target = m_start.group(1).strip()
+                tail = m_start.group(2) or ""
+                if ":" not in raw_target and "\\" not in raw_target and "/" not in raw_target:
+                    found = await asyncio.to_thread(self.app_discovery.find_app, raw_target)
+                    if found and found.target:
+                        resolved_cmd = f'Start-Process "{found.target}"{tail}'
+            if working_dir:
+                self.session_store.record_directory(self.session_id, working_dir)
 
         req = ExecutionRequest(
             capability="shell_command",
             command=resolved_cmd,
-            working_dir=working_dir,
-            metadata={"reason": reason},
+            working_dir=working_dir if shell_mode != "interactive_terminal" else None,
+            metadata={"reason": reason, "mode": shell_mode},
         )
         res = await asyncio.to_thread(self.execution_registry.execute, req)
 
@@ -260,7 +452,7 @@ class AutonomousLaptopLoop:
             if self.request_voice_approval is None:
                 return {
                     "success": False,
-                    "error": "Approval required but no voice approval channel is connected.",
+                    "error": "Approval required but no approval channel is connected.",
                     "approval_denied": True,
                 }
             prompt = res.approval_prompt or f"Approve command: {resolved_cmd}"
@@ -273,9 +465,9 @@ class AutonomousLaptopLoop:
             approved_req = ExecutionRequest(
                 capability="shell_command",
                 command=resolved_cmd,
-                working_dir=working_dir,
+                working_dir=working_dir if shell_mode != "interactive_terminal" else None,
                 approval_token=res.approval_token,
-                metadata={"reason": reason},
+                metadata={"reason": reason, "mode": shell_mode},
             )
             res = await asyncio.to_thread(self.execution_registry.execute, approved_req)
 
@@ -285,6 +477,7 @@ class AutonomousLaptopLoop:
         return {
             "success": res.is_success,
             "exit_code": res.exit_code,
+            "mode": shell_mode,
             "stdout": (res.stdout or "")[:4000],
             "stderr": (res.stderr or "")[:1500],
         }
@@ -294,6 +487,9 @@ class AutonomousLaptopLoop:
         op: str,
         target_id: str | None = None,
         value: str | None = None,
+        *,
+        hwnd: int | None = None,
+        keys: list[str] | None = None,
     ) -> dict[str, Any]:
         """Tier 2 primitive: Inspect and interact with Windows controls via UIA."""
         if self._is_emergency_stopped():
@@ -304,19 +500,27 @@ class AutonomousLaptopLoop:
             return await asyncio.to_thread(self.uia_inspector, 80)
 
         if operation == "focus":
-            target = (target_id or value or "").strip()
-            if not target:
-                return {"success": False, "error": "focus requires target_id or value (window title)."}
-            return await asyncio.to_thread(NativeOps.focus_window, target)
+            if hwnd is not None:
+                res = await asyncio.to_thread(focus_window, hwnd=int(hwnd))
+            else:
+                target = (target_id or value or "").strip()
+                if not target:
+                    return {"success": False, "error": "focus requires hwnd, target_id, or value (window title)."}
+                res = await asyncio.to_thread(focus_window, title_contains=target)
+            if res.get("success") and res.get("title"):
+                self.session_store.record_window(self.session_id, res)
+            return res
 
         if operation == "hotkey":
-            raw = (value or target_id or "").strip()
-            keys = [k.strip().lower() for k in raw.split("+") if k.strip()]
-            if not keys:
-                return {"success": False, "error": "hotkey requires key combination in value (e.g. 'ctrl+s')."}
-            if len(keys) == 1:
-                return await asyncio.to_thread(GuiOps.press_key, keys[0])
-            return await asyncio.to_thread(GuiOps.hotkey, *keys)
+            key_list = [k.strip().lower() for k in (keys or []) if k and k.strip()]
+            if not key_list:
+                raw = (value or target_id or "").strip()
+                key_list = [k.strip().lower() for k in raw.split("+") if k.strip()]
+            if not key_list:
+                return {"success": False, "error": "hotkey requires keys list or '+' separated value (e.g. 'win+left')."}
+            if len(key_list) == 1:
+                return await asyncio.to_thread(GuiOps.press_key, key_list[0])
+            return await asyncio.to_thread(GuiOps.hotkey, *key_list)
 
         if operation in {"click", "type"}:
             gate = await self._gate_sensitive_computer_action(
@@ -414,8 +618,13 @@ class AutonomousLaptopLoop:
         x: int | None = None,
         y: int | None = None,
         text: str | None = None,
+        *,
+        to_x: int | None = None,
+        to_y: int | None = None,
+        keys: list[str] | None = None,
+        seconds: float | None = None,
     ) -> dict[str, Any]:
-        """Tier 4 primitive: RAM-only screenshot observation and normalized 0-1000 GUI input."""
+        """Tier 4 primitive: RAM-only screenshot observation and normalized 0-999 GUI input."""
         if self._is_emergency_stopped():
             return {"success": False, "aborted_by_kill_switch": True, "error": "Emergency stop engaged."}
 
@@ -438,18 +647,18 @@ class AutonomousLaptopLoop:
                 "error": shot.get("error"),
             }
 
+        if operation == "wait":
+            return await asyncio.to_thread(GuiOps.wait, seconds if seconds is not None else 0.7)
+
         def _scale_xy(nx: int | None, ny: int | None) -> tuple[int | None, int | None]:
             if nx is None or ny is None:
                 return None, None
-            sw, sh = GuiOps.get_screen_size()
-            cx = max(0, min(1000, int(nx)))
-            cy = max(0, min(1000, int(ny)))
-            return int(round(cx * sw / 1000.0)), int(round(cy * sh / 1000.0))
+            return GuiOps.scale_normalized_point(nx, ny)
 
         if operation in {"click", "double_click", "right_click", "move"}:
             px, py = _scale_xy(x, y)
             if px is None or py is None:
-                return {"success": False, "error": f"vision_gui.{operation} requires normalized x and y (0..1000)."}
+                return {"success": False, "error": f"vision_gui.{operation} requires normalized x and y (0..999)."}
             if operation == "move":
                 return await asyncio.to_thread(GuiOps.move_mouse, px, py)
             if operation == "double_click":
@@ -458,10 +667,17 @@ class AutonomousLaptopLoop:
                 return await asyncio.to_thread(GuiOps.right_click, px, py)
             return await asyncio.to_thread(GuiOps.click, px, py)
 
+        if operation in {"drag", "drag_and_drop"}:
+            fx, fy = _scale_xy(x, y)
+            tx, ty = _scale_xy(to_x, to_y)
+            if fx is None or fy is None or tx is None or ty is None:
+                return {"success": False, "error": "drag_and_drop requires x, y, to_x, to_y (0..999)."}
+            return await asyncio.to_thread(GuiOps.drag_and_drop, fx, fy, tx, ty)
+
         if operation == "type":
             gate = await self._gate_sensitive_computer_action(
                 ComputerAction(action_type=ComputerActionType.KEYBOARD_TYPE, params={"text": text or ""}),
-                f"Type text into active GUI control",
+                "Type text into active GUI control",
             )
             if gate is not None:
                 return gate
@@ -475,10 +691,12 @@ class AutonomousLaptopLoop:
             return await asyncio.to_thread(GuiOps.press_key, text or "enter")
 
         if operation == "hotkey":
-            keys = [k.strip().lower() for k in (text or "").split("+") if k.strip()]
-            if not keys:
-                return {"success": False, "error": "hotkey requires '+' separated keys in text."}
-            return await asyncio.to_thread(GuiOps.hotkey, *keys)
+            key_list = [k.strip().lower() for k in (keys or []) if k and k.strip()]
+            if not key_list:
+                key_list = [k.strip().lower() for k in (text or "").split("+") if k.strip()]
+            if not key_list:
+                return {"success": False, "error": "hotkey requires keys list or '+' separated keys in text."}
+            return await asyncio.to_thread(GuiOps.hotkey, *key_list)
 
         if operation == "scroll":
             direction = "up" if (text or "").strip().lower() == "up" else "down"
@@ -486,7 +704,30 @@ class AutonomousLaptopLoop:
 
         return {"success": False, "error": f"Unsupported vision_gui op '{op}'."}
 
-    # --- Planner Call ----------------------------------------------------------
+    # --- Screenshot Pruning & Planner Call -------------------------------------
+
+    def _record_ram_screenshot(self, step: int, summary: str, image_b64: str) -> None:
+        """Retain at most _MAX_RETAINED_SCREENSHOTS (2) RAM-only images; prune older ones to 1-line text."""
+        self._screenshot_history.append(
+            {"step": step, "summary": summary[:180], "image_b64": image_b64}
+        )
+        # Prune older screenshots: keep image_b64 ONLY for the latest 2 entries
+        live_indices = [i for i, e in enumerate(self._screenshot_history) if e.get("image_b64")]
+        if len(live_indices) > _MAX_RETAINED_SCREENSHOTS:
+            for idx in live_indices[:-_MAX_RETAINED_SCREENSHOTS]:
+                self._screenshot_history[idx]["image_b64"] = None
+
+    def _active_screenshots(self) -> tuple[list[str], list[dict[str, Any]]]:
+        """Return (pruned data-URI images <= 2, 1-line text summaries of older pruned screenshots)."""
+        images: list[str] = []
+        pruned_summaries: list[dict[str, Any]] = []
+        for entry in self._screenshot_history:
+            b64 = entry.get("image_b64")
+            if b64:
+                images.append(f"data:image/jpeg;base64,{b64}")
+            else:
+                pruned_summaries.append({"step": entry["step"], "summary": entry["summary"]})
+        return images[-_MAX_RETAINED_SCREENSHOTS:], pruned_summaries[-10:]
 
     async def _plan_next_step(
         self,
@@ -495,26 +736,37 @@ class AutonomousLaptopLoop:
         context: str,
         observation: dict[str, Any],
         history: list[dict[str, Any]],
+        plan_state: PlanState | None = None,
+        session_context: dict[str, Any] | None = None,
         screenshot_b64: str | None = None,
     ) -> AutonomousPlanStep:
         provider = self._get_planner()
+        if screenshot_b64:
+            step_num = int(observation.get("step") or len(history) + 1)
+            summary = f"Step {step_num} screenshot: window={observation.get('window_title', '')!r} ({observation.get('process_name', '')})"
+            self._record_ram_screenshot(step_num, summary, screenshot_b64)
+
+        active_images, pruned_screenshot_summaries = self._active_screenshots()
         prompt_payload = {
             "goal": goal,
             "context": context,
+            "session_context": session_context or {},
+            "plan_state": plan_state.model_dump() if plan_state else None,
             "observation": observation,
-            "recent_history": history[-8:],
+            "pruned_screenshots": pruned_screenshot_summaries,
+            "recent_history": history[-10:],
             "eliminated_actions": sorted(self.eliminated_actions),
         }
         user_prompt = json.dumps(prompt_payload, ensure_ascii=False)
 
-        if screenshot_b64:
+        if active_images:
             system_msg = f"{_SYSTEM_PROMPT}{schema_instruction(AutonomousPlanStep)}"
             messages = [
                 ChatMessage(role="system", content=system_msg),
                 ChatMessage(
                     role="user",
                     content=user_prompt,
-                    images=[f"data:image/jpeg;base64,{screenshot_b64}"],
+                    images=active_images,
                 ),
             ]
             chat_res = await provider.chat(
@@ -538,228 +790,285 @@ class AutonomousLaptopLoop:
         last_state_hash: str | None = None
         steps_executed = 0
         vision_calls = 0
+        current_plan_state: PlanState | None = None
+        force_next_screenshot = False
+        self._screenshot_history.clear()
 
-        for step_idx in range(self.max_steps):
-            # 1. Hard kill-switch check at top of every iteration
-            if self._is_emergency_stopped():
-                msg = "Emergency stop signal detected. Aborted autonomous laptop control immediately."
-                await self._notify(msg)
-                return AutonomousLoopResult(
-                    status="cancelled",
-                    goal=goal,
-                    spoken_summary=msg,
-                    steps_executed=steps_executed,
-                    vision_calls=vision_calls,
-                    aborted_by_kill_switch=True,
-                    eliminated_actions=sorted(self.eliminated_actions),
-                    history=history,
-                )
+        try:
+            for step_idx in range(self.max_steps):
+                # 1. Hard kill-switch check at top of every iteration
+                if self._is_emergency_stopped():
+                    msg = "Emergency stop signal detected. Aborted autonomous laptop control immediately."
+                    await self._notify(msg)
+                    await self._emit_event("aborted", step=step_idx + 1, detail=msg)
+                    return AutonomousLoopResult(
+                        status="cancelled",
+                        goal=goal,
+                        spoken_summary=msg,
+                        steps_executed=steps_executed,
+                        vision_calls=vision_calls,
+                        aborted_by_kill_switch=True,
+                        eliminated_actions=sorted(self.eliminated_actions),
+                        history=history,
+                    )
 
-            # 2. Observe lightweight Tier 2/3 state first (0 screenshot cost)
-            uia_tree = await asyncio.to_thread(self.uia_inspector, 80)
-            cdp_tabs = self._get_open_cdp_tabs()
-            observation = {
-                "step": step_idx + 1,
-                "window_title": uia_tree.get("window_title", ""),
-                "process_name": uia_tree.get("process_name", ""),
-                "needs_vision": bool(uia_tree.get("needs_vision", False)),
-                "nodes": (uia_tree.get("nodes") or [])[:80],
-                "cdp_tabs": cdp_tabs,
-            }
-            state_hash = self._compute_state_hash(
-                {
-                    "window_title": observation["window_title"],
-                    "process_name": observation["process_name"],
-                    "nodes": observation["nodes"],
-                    "cdp_tabs": observation["cdp_tabs"],
+                # 2. Observe desktop-wide state: open_windows + focused UIA + CDP tabs + session context
+                uia_tree = await asyncio.to_thread(self.uia_inspector, 80)
+                open_windows = await asyncio.to_thread(self.window_lister, 25)
+                cdp_tabs = self._get_open_cdp_tabs()
+                session_context = self.session_store.get_context(self.session_id)
+                observation = {
+                    "step": step_idx + 1,
+                    "window_title": uia_tree.get("window_title", ""),
+                    "process_name": uia_tree.get("process_name", ""),
+                    "needs_vision": bool(uia_tree.get("needs_vision", False)),
+                    "open_windows": open_windows[:25],
+                    "nodes": (uia_tree.get("nodes") or [])[:80],
+                    "cdp_tabs": cdp_tabs,
                 }
-            )
-
-            # 3. Quota-disciplined Tier 4 vision gate (RAM-only, never stored)
-            screenshot_b64: str | None = None
-            last_entry = history[-1] if history else None
-            last_was_productive_shell = bool(
-                last_entry
-                and last_entry.get("primitive") == "os_shell"
-                and (last_entry.get("result") or {}).get("success")
-            )
-            stalled = (
-                last_state_hash is not None
-                and state_hash == last_state_hash
-                and not last_was_productive_shell
-            )
-            if self._pending_observe_b64 is not None:
-                screenshot_b64 = self._pending_observe_b64
-                self._pending_observe_b64 = None
-                vision_calls += 1
-            elif observation["needs_vision"] or stalled:
-                shot = await asyncio.to_thread(
-                    self.screenshot_capturer,
-                    output_path=None,
-                    max_width=1280,
-                    quality=75,
+                if observation["window_title"]:
+                    self.session_store.record_window(
+                        self.session_id,
+                        {
+                            "hwnd": uia_tree.get("hwnd"),
+                            "title": observation["window_title"],
+                            "process": observation["process_name"],
+                        },
+                    )
+                state_hash = self._compute_state_hash(
+                    {
+                        "window_title": observation["window_title"],
+                        "process_name": observation["process_name"],
+                        "open_windows": [
+                            (w.get("hwnd"), w.get("title"), w.get("rect"), w.get("is_focused"))
+                            for w in open_windows[:15]
+                        ],
+                        "nodes": observation["nodes"],
+                        "cdp_tabs": observation["cdp_tabs"],
+                    }
                 )
-                if shot.get("success") and shot.get("image_base64"):
-                    screenshot_b64 = str(shot["image_base64"])
+
+                # 3. Quota-disciplined Tier 4 vision gate (RAM-only, never stored on disk/DB/logs)
+                screenshot_b64: str | None = None
+                last_entry = history[-1] if history else None
+                last_was_productive_shell = bool(
+                    last_entry
+                    and last_entry.get("primitive") == "os_shell"
+                    and (last_entry.get("result") or {}).get("success")
+                )
+                stalled = (
+                    last_state_hash is not None
+                    and state_hash == last_state_hash
+                    and not last_was_productive_shell
+                )
+                if self._pending_observe_b64 is not None:
+                    screenshot_b64 = self._pending_observe_b64
+                    self._pending_observe_b64 = None
                     vision_calls += 1
+                elif force_next_screenshot or observation["needs_vision"] or stalled:
+                    force_next_screenshot = False
+                    shot = await asyncio.to_thread(
+                        self.screenshot_capturer,
+                        output_path=None,
+                        max_width=1280,
+                        quality=75,
+                    )
+                    if shot.get("success") and shot.get("image_base64"):
+                        screenshot_b64 = str(shot["image_base64"])
+                        vision_calls += 1
 
-            # 4. Plan next step (clear RAM screenshot immediately afterward)
-            try:
-                plan = await self._plan_next_step(
-                    goal=goal,
-                    context=context,
-                    observation=observation,
-                    history=history,
-                    screenshot_b64=screenshot_b64,
-                )
-            except Exception as exc:
-                logger.warning("Autonomous planner failed at step %d: %s", step_idx + 1, exc)
-                msg = f"I could not complete the task because planning failed: {exc}"
-                await self._notify(msg)
-                return AutonomousLoopResult(
-                    status="failed",
-                    goal=goal,
-                    spoken_summary=msg,
-                    steps_executed=steps_executed,
-                    vision_calls=vision_calls,
-                    eliminated_actions=sorted(self.eliminated_actions),
-                    history=history,
-                )
-            finally:
-                screenshot_b64 = None
+                # 4. Plan next step (clear local ref immediately; history prunes to <= 2 RAM screenshots)
+                try:
+                    plan = await self._plan_next_step(
+                        goal=goal,
+                        context=context,
+                        observation=observation,
+                        history=history,
+                        plan_state=current_plan_state,
+                        session_context=session_context,
+                        screenshot_b64=screenshot_b64,
+                    )
+                except Exception as exc:
+                    logger.warning("Autonomous planner failed at step %d: %s", step_idx + 1, exc)
+                    msg = f"I could not complete the task because planning failed: {exc}"
+                    await self._notify(msg)
+                    await self._emit_event("error", step=step_idx + 1, detail=msg)
+                    return AutonomousLoopResult(
+                        status="failed",
+                        goal=goal,
+                        spoken_summary=msg,
+                        steps_executed=steps_executed,
+                        vision_calls=vision_calls,
+                        eliminated_actions=sorted(self.eliminated_actions),
+                        history=history,
+                    )
+                finally:
+                    screenshot_b64 = None
 
-            if plan.status == "done":
-                summary = plan.spoken_summary.strip() or plan.human_description.strip() or f"Completed: {goal}"
-                await self._notify(summary)
-                return AutonomousLoopResult(
-                    status="done",
-                    goal=goal,
-                    spoken_summary=summary,
-                    steps_executed=steps_executed,
-                    vision_calls=vision_calls,
-                    eliminated_actions=sorted(self.eliminated_actions),
-                    history=history,
-                )
+                if plan.plan_state is not None:
+                    current_plan_state = plan.plan_state
+                if plan.request_screenshot:
+                    force_next_screenshot = True
 
-            if plan.status == "failed":
-                summary = plan.spoken_summary.strip() or plan.human_description.strip() or f"Could not complete: {goal}"
-                await self._notify(summary)
-                return AutonomousLoopResult(
-                    status="failed",
-                    goal=goal,
-                    spoken_summary=summary,
-                    steps_executed=steps_executed,
-                    vision_calls=vision_calls,
-                    eliminated_actions=sorted(self.eliminated_actions),
-                    history=history,
-                )
+                if plan.status == "done":
+                    summary = plan.spoken_summary.strip() or plan.human_description.strip() or f"Done: {goal}"
+                    self.session_store.record_command(self.session_id, goal, status="done")
+                    await self._notify(summary)
+                    await self._emit_event("completed", step=steps_executed, detail=summary)
+                    return AutonomousLoopResult(
+                        status="done",
+                        goal=goal,
+                        spoken_summary=summary,
+                        steps_executed=steps_executed,
+                        vision_calls=vision_calls,
+                        eliminated_actions=sorted(self.eliminated_actions),
+                        history=history,
+                    )
 
-            # 5. Negative-space pruning guard
-            clean_args = plan.args.to_clean_dict()
-            sig = _action_signature(plan.primitive, clean_args)
-            if sig in self.eliminated_actions:
+                if plan.status == "failed":
+                    summary = plan.spoken_summary.strip() or plan.human_description.strip() or f"Could not complete: {goal}"
+                    self.session_store.record_command(self.session_id, goal, status="failed")
+                    await self._notify(summary)
+                    await self._emit_event("error", step=steps_executed, detail=summary)
+                    return AutonomousLoopResult(
+                        status="failed",
+                        goal=goal,
+                        spoken_summary=summary,
+                        steps_executed=steps_executed,
+                        vision_calls=vision_calls,
+                        eliminated_actions=sorted(self.eliminated_actions),
+                        history=history,
+                    )
+
+                # 5. Negative-space pruning guard
+                clean_args = plan.args.to_clean_dict()
+                sig = _action_signature(plan.primitive, clean_args)
+                if sig in self.eliminated_actions:
+                    history.append(
+                        {
+                            "step": step_idx + 1,
+                            "primitive": plan.primitive,
+                            "args": clean_args,
+                            "success": False,
+                            "error": "Blocked duplicate retry of previously eliminated action.",
+                        }
+                    )
+                    last_state_hash = None
+                    continue
+
+                # 6. Re-verify kill-switch immediately prior to executing primitive
+                if self._is_emergency_stopped():
+                    msg = "Emergency stop signal detected. Aborted before executing next action."
+                    await self._notify(msg)
+                    await self._emit_event("aborted", step=step_idx + 1, detail=msg)
+                    return AutonomousLoopResult(
+                        status="cancelled",
+                        goal=goal,
+                        spoken_summary=msg,
+                        steps_executed=steps_executed,
+                        vision_calls=vision_calls,
+                        aborted_by_kill_switch=True,
+                        eliminated_actions=sorted(self.eliminated_actions),
+                        history=history,
+                    )
+
+                step_label = plan.human_description.strip() or f"{plan.primitive}: {clean_args.get('op') or clean_args.get('command') or ''}".strip()
+                await self._emit_event(
+                    "step",
+                    step=step_idx + 1,
+                    detail=step_label,
+                    primitive=plan.primitive,
+                    plan_state=current_plan_state.model_dump() if current_plan_state else None,
+                )
+                if plan.narration:
+                    await self._notify(plan.narration)
+
+                # 7. Dispatch primitive
+                if plan.primitive == "os_shell":
+                    exec_res = await self.os_shell(
+                        command=str(clean_args.get("command") or ""),
+                        reason=str(clean_args.get("reason") or plan.human_description or goal),
+                        working_dir=clean_args.get("working_dir"),
+                        mode=str(clean_args.get("mode") or "run"),
+                    )
+                elif plan.primitive == "uia_action":
+                    exec_res = await self.uia_action(
+                        op=str(clean_args.get("op") or "inspect"),
+                        target_id=clean_args.get("target_id"),
+                        value=clean_args.get("value") if clean_args.get("value") is not None else clean_args.get("text"),
+                        hwnd=clean_args.get("hwnd"),
+                        keys=clean_args.get("keys"),
+                    )
+                elif plan.primitive == "browser_cdp":
+                    exec_res = await self.browser_cdp(
+                        op=str(clean_args.get("op") or "extract"),
+                        selector=clean_args.get("selector"),
+                        value=clean_args.get("value") if clean_args.get("value") is not None else clean_args.get("text"),
+                    )
+                elif plan.primitive == "vision_gui":
+                    exec_res = await self.vision_gui(
+                        op=str(clean_args.get("op") or "observe"),
+                        x=clean_args.get("x"),
+                        y=clean_args.get("y"),
+                        text=clean_args.get("text") if clean_args.get("text") is not None else clean_args.get("value"),
+                        to_x=clean_args.get("to_x"),
+                        to_y=clean_args.get("to_y"),
+                        keys=clean_args.get("keys"),
+                        seconds=clean_args.get("seconds"),
+                    )
+                else:
+                    exec_res = {"success": False, "error": f"Unknown primitive '{plan.primitive}'"}
+
+                steps_executed += 1
+
+                if exec_res.get("aborted_by_kill_switch"):
+                    msg = "Emergency stop signal detected. Aborted autonomous laptop control immediately."
+                    await self._notify(msg)
+                    await self._emit_event("aborted", step=steps_executed, detail=msg)
+                    return AutonomousLoopResult(
+                        status="cancelled",
+                        goal=goal,
+                        spoken_summary=msg,
+                        steps_executed=steps_executed,
+                        vision_calls=vision_calls,
+                        aborted_by_kill_switch=True,
+                        eliminated_actions=sorted(self.eliminated_actions),
+                        history=history,
+                    )
+
+                if not exec_res.get("success"):
+                    self.eliminated_actions.add(sig)
+
+                safe_result = {
+                    k: v
+                    for k, v in exec_res.items()
+                    if k not in {"image_base64", "image_bytes", "screenshot"}
+                }
                 history.append(
                     {
                         "step": step_idx + 1,
                         "primitive": plan.primitive,
                         "args": clean_args,
-                        "success": False,
-                        "error": "Blocked duplicate retry of previously eliminated action.",
+                        "description": plan.human_description,
+                        "result": safe_result,
                     }
                 )
-                last_state_hash = None
-                continue
+                last_state_hash = state_hash
 
-            # 6. Re-verify kill-switch immediately prior to executing primitive
-            if self._is_emergency_stopped():
-                msg = "Emergency stop signal detected. Aborted before executing next action."
-                await self._notify(msg)
-                return AutonomousLoopResult(
-                    status="cancelled",
-                    goal=goal,
-                    spoken_summary=msg,
-                    steps_executed=steps_executed,
-                    vision_calls=vision_calls,
-                    aborted_by_kill_switch=True,
-                    eliminated_actions=sorted(self.eliminated_actions),
-                    history=history,
-                )
-
-            if plan.narration:
-                await self._notify(plan.narration)
-
-            # 7. Dispatch primitive
-            if plan.primitive == "os_shell":
-                exec_res = await self.os_shell(
-                    command=str(clean_args.get("command") or ""),
-                    reason=str(clean_args.get("reason") or plan.human_description or goal),
-                    working_dir=clean_args.get("working_dir"),
-                )
-            elif plan.primitive == "uia_action":
-                exec_res = await self.uia_action(
-                    op=str(clean_args.get("op") or "inspect"),
-                    target_id=clean_args.get("target_id"),
-                    value=clean_args.get("value") if clean_args.get("value") is not None else clean_args.get("text"),
-                )
-            elif plan.primitive == "browser_cdp":
-                exec_res = await self.browser_cdp(
-                    op=str(clean_args.get("op") or "extract"),
-                    selector=clean_args.get("selector"),
-                    value=clean_args.get("value") if clean_args.get("value") is not None else clean_args.get("text"),
-                )
-            elif plan.primitive == "vision_gui":
-                exec_res = await self.vision_gui(
-                    op=str(clean_args.get("op") or "observe"),
-                    x=clean_args.get("x"),
-                    y=clean_args.get("y"),
-                    text=clean_args.get("text") if clean_args.get("text") is not None else clean_args.get("value"),
-                )
-            else:
-                exec_res = {"success": False, "error": f"Unknown primitive '{plan.primitive}'"}
-
-            steps_executed += 1
-
-            if exec_res.get("aborted_by_kill_switch"):
-                msg = "Emergency stop signal detected. Aborted autonomous laptop control immediately."
-                await self._notify(msg)
-                return AutonomousLoopResult(
-                    status="cancelled",
-                    goal=goal,
-                    spoken_summary=msg,
-                    steps_executed=steps_executed,
-                    vision_calls=vision_calls,
-                    aborted_by_kill_switch=True,
-                    eliminated_actions=sorted(self.eliminated_actions),
-                    history=history,
-                )
-
-            if not exec_res.get("success"):
-                self.eliminated_actions.add(sig)
-
-            safe_result = {
-                k: v
-                for k, v in exec_res.items()
-                if k not in {"image_base64", "image_bytes", "screenshot"}
-            }
-            history.append(
-                {
-                    "step": step_idx + 1,
-                    "primitive": plan.primitive,
-                    "args": clean_args,
-                    "description": plan.human_description,
-                    "result": safe_result,
-                }
+            msg = f"Stopped after reaching the {self.max_steps}-step limit without completing: {goal}"
+            self.session_store.record_command(self.session_id, goal, status="failed")
+            await self._notify(msg)
+            await self._emit_event("error", step=steps_executed, detail=msg)
+            return AutonomousLoopResult(
+                status="failed",
+                goal=goal,
+                spoken_summary=msg,
+                steps_executed=steps_executed,
+                vision_calls=vision_calls,
+                eliminated_actions=sorted(self.eliminated_actions),
+                history=history,
             )
-            last_state_hash = state_hash
-
-        msg = f"Stopped after reaching the {self.max_steps}-step limit without completing: {goal}"
-        await self._notify(msg)
-        return AutonomousLoopResult(
-            status="failed",
-            goal=goal,
-            spoken_summary=msg,
-            steps_executed=steps_executed,
-            vision_calls=vision_calls,
-            eliminated_actions=sorted(self.eliminated_actions),
-            history=history,
-        )
+        finally:
+            # Zero-image-storage guarantee: drop all RAM screenshot references on exit
+            self._screenshot_history.clear()
+            self._pending_observe_b64 = None

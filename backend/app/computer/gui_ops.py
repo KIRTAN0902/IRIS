@@ -215,12 +215,37 @@ class GuiOps:
         return GuiOps.click(x=x, y=y, button="right", clicks=1)
 
     @staticmethod
+    def scale_normalized_point(nx: int | float, ny: int | float) -> tuple[int, int]:
+        """Map normalized 0..999 (or 0..1000) coordinates onto DPI-aware primary monitor pixels."""
+        sw, sh = GuiOps.get_screen_size()
+        cx = max(0.0, min(1000.0, float(nx)))
+        cy = max(0.0, min(1000.0, float(ny)))
+        px = min(max(0, sw - 1), int(round(cx * sw / 1000.0)))
+        py = min(max(0, sh - 1), int(round(cy * sh / 1000.0)))
+        return (px, py)
+
+    @staticmethod
+    def wait(seconds: float = 0.5) -> dict[str, Any]:
+        """Pause briefly between UI transitions while respecting the emergency kill-switch."""
+        dur = max(0.05, min(10.0, float(seconds)))
+        end = time.monotonic() + dur
+        while time.monotonic() < end:
+            if session_manager.is_kill_switch_engaged:
+                raise KillSwitchTriggeredError("Wait aborted: Emergency kill-switch engaged.")
+            time.sleep(min(0.1, max(0.01, end - time.monotonic())))
+        return {"success": True, "waited_seconds": round(dur, 2)}
+
+    @staticmethod
     def drag(from_x: int, from_y: int, to_x: int, to_y: int, duration: float = 0.4) -> dict[str, Any]:
         """Drag mouse from (from_x, from_y) to (to_x, to_y)."""
+        if is_desktop_locked():
+            return {"success": False, "error": "Workstation is locked; mouse input blocked."}
         pyautogui.moveTo(from_x, from_y)
         time.sleep(0.05)
         pyautogui.dragTo(to_x, to_y, duration=duration, button="left")
         return {"success": True, "from": {"x": from_x, "y": from_y}, "to": {"x": to_x, "y": to_y}}
+
+    drag_and_drop = drag
 
     @staticmethod
     def scroll(clicks: int = 3, direction: str = "down") -> dict[str, Any]:
@@ -305,8 +330,9 @@ class GuiOps:
             except Exception:
                 pass
 
-        # If text is very long or multiline, clipboard paste is 100x faster and safer
-        if len(normalized) > 120 or "\n" in normalized or use_clipboard_fallback:
+        # If text is > 60 chars or multiline (essays, code, paths), clipboard paste is
+        # dramatically faster and preserves formatting while restoring the user's clipboard.
+        if len(normalized) > 60 or "\n" in normalized or use_clipboard_fallback:
             prev_clip = None
             try:
                 prev_clip = pyperclip.paste()
@@ -322,7 +348,7 @@ class GuiOps:
             finally:
                 time.sleep(0.12)
                 try:
-                    if prev_clip is not None and prev_clip != normalized:
+                    if prev_clip is not None:
                         pyperclip.copy(prev_clip)
                 except Exception:
                     pass
@@ -359,8 +385,9 @@ class GuiOps:
 
     @staticmethod
     def hotkey(*keys: str) -> dict[str, Any]:
-        """Execute a keyboard shortcut combination (e.g. 'ctrl', 'c' or 'alt', 'tab')."""
-        clean_keys = [k.lower().strip() for k in keys if k]
+        """Execute a keyboard shortcut combination (e.g. 'win', 'left' or 'ctrl', 'l' or 'alt', 'tab')."""
+        alias = {"windows": "win", "winleft": "win", "control": "ctrl", "return": "enter", "esc": "escape"}
+        clean_keys = [alias.get(k.lower().strip(), k.lower().strip()) for k in keys if k and k.strip()]
         if not clean_keys:
             return {"success": False, "error": "No keys supplied"}
         pyautogui.hotkey(*clean_keys)

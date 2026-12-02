@@ -370,12 +370,33 @@ export interface WakeWordStatus {
   last_error: string | null;
 }
 
+export interface HandsfreeCommandResponse {
+  handsfree: boolean;
+  speak: string | null;
+  task_id?: string;
+  session_id?: string;
+  text?: string;
+  status?: string;
+  approval_resolved?: boolean;
+  approved?: boolean;
+  cancelled?: boolean;
+}
+
 export const voiceApi = {
   status: () => api.get<VoiceStatus>("/voice/status"),
   transcribe: (audio: Blob) => api.postBlob<{ text: string }>("/voice/transcribe", audio),
   speak: (text: string, voice?: string) => api.postForBlob("/voice/speak", voice ? { text, voice } : { text }),
   /** Raw 16-bit mono PCM streamed as it is generated; rate in the X-Sample-Rate header. */
   speakStream: (text: string, voice?: string) => api.postForStream("/voice/speak/stream", voice ? { text, voice } : { text }),
+  handsfreeCommandAudio: (audio: Blob, sessionId: string) =>
+    api.postBlob<HandsfreeCommandResponse>(`/voice/handsfree/command?session_id=${encodeURIComponent(sessionId)}`, audio),
+  handsfreeCommandText: (text: string, sessionId: string) =>
+    api.post<HandsfreeCommandResponse>("/voice/handsfree/command", { text, session_id: sessionId }),
+  cancelHandsfree: (taskId?: string, sessionId?: string) =>
+    api.post<{ cancelled: boolean; task_id?: string | null }>("/voice/handsfree/cancel", {
+      task_id: taskId,
+      session_id: sessionId,
+    }),
   wakeWordStatus: () => api.get<WakeWordStatus>("/voice/wake-word/status"),
   configureWakeWord: (payload: {
     enabled?: boolean;

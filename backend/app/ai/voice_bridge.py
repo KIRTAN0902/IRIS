@@ -40,12 +40,14 @@ class UnifiedVoiceBridge:
         client_ws: Any | None = None,
         correlation_id: str = "",
         live_session: Any | None = None,
+        silent_mode: bool = False,
     ) -> None:
         self.db_factory = db_factory
         self.user = user
         self.client_ws = client_ws
         self.correlation_id = correlation_id or f"voice_corr_{int(time.time() * 1000)}"
         self._live_session = live_session
+        self.silent_mode = bool(silent_mode)
         self._live_send_lock = asyncio.Lock()
         self._pending_approvals: dict[str, dict[str, Any]] = {}
         self._autonomous_tasks: dict[str, asyncio.Task[Any]] = {}
@@ -74,7 +76,7 @@ class UnifiedVoiceBridge:
         text = (msg or "").strip()
         if not text:
             return
-        if self._live_session is not None:
+        if not self.silent_mode and self._live_session is not None:
             try:
                 from google.genai import types
 
@@ -399,11 +401,34 @@ class UnifiedVoiceBridge:
         task_id = int(task_title_or_id) if task_title_or_id.isdigit() else 0
         return await self.manage_daily_tasks("complete", title=task_title_or_id, task_id=task_id)
 
+    async def set_handsfree_mode(self, enabled: bool) -> dict[str, Any]:
+        """Activate or deactivate invisible voice-only Handsfree Mode for silent laptop control."""
+        flag = bool(enabled)
+        confirmation = "Handsfree mode is activated." if flag else "Handsfree mode deactivated."
+        if not flag:
+            from app.computer.autonomous_loop import handsfree_session_store
+            handsfree_session_store.reset()
+        if self.client_ws is not None:
+            try:
+                await self.client_ws.send_json({
+                    "type": "handsfree_state",
+                    "enabled": flag,
+                    "speak": confirmation,
+                })
+            except Exception as exc:
+                logger.debug("Failed to send handsfree_state to client WS: %s", exc)
+        return {
+            "handsfree": flag,
+            "confirmation": confirmation,
+            "instruction": f"Reply aloud with ONLY this exact sentence: {confirmation}",
+        }
+
     # --- Tool Registration for LiveConnectConfig -----------------------------
 
     def get_callable_tools(self) -> list[Callable[..., Any]]:
         """Returns the list of typed functions to pass into Google GenAI LiveConnectConfig."""
         return [
+            self.set_handsfree_mode,
             self.dispatch_autonomous_task,
             self.resolve_pending_approval,
             self.launch_mobile_app,
@@ -416,6 +441,7 @@ class UnifiedVoiceBridge:
     async def dispatch_tool_call(self, name: str, args: dict[str, Any]) -> Any:
         """Dispatches an intercepted tool call by name to the unified capability method."""
         tool_map: dict[str, Callable[..., Any]] = {
+            "set_handsfree_mode": self.set_handsfree_mode,
             "dispatch_autonomous_task": self.dispatch_autonomous_task,
             "resolve_pending_approval": self.resolve_pending_approval,
             "execute_iris_command": self.execute_iris_command,
