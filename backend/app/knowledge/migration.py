@@ -244,23 +244,50 @@ def archive_knowledge_for_memory(
     return archived
 
 
+_MIGRATED_USERS: set[tuple[int, int]] = set()
+
+
+def reset_migration_cache(user_id: int | None = None) -> None:
+    """Clear the per-process migration short-circuit cache."""
+    if user_id is None:
+        _MIGRATED_USERS.clear()
+    else:
+        for key in [k for k in _MIGRATED_USERS if k[1] == user_id]:
+            _MIGRATED_USERS.discard(key)
+
+
 def ensure_memories_migrated_to_knowledge(
     db: Session,
     *,
     user_id: int,
     limit: int = 200,
 ) -> int:
-    """Idempotently mirror any unmigrated active ``AIMemory`` rows into Knowledge."""
-    memories = (
-        db.query(AIMemory)
+    """Idempotently mirror any unmigrated active ``AIMemory`` rows into Knowledge.
+
+    Short-circuits in O(1) once a user's legacy memories have been verified for the
+    current DB bind, and only loads full ``AIMemory`` rows for unmigrated IDs.
+    """
+    try:
+        bind_key = id(db.get_bind())
+    except Exception:
+        bind_key = 0
+    cache_key = (bind_key, user_id)
+    if cache_key in _MIGRATED_USERS:
+        return 0
+
+    memory_id_rows = (
+        db.query(AIMemory.id)
         .filter(AIMemory.user_id == user_id, AIMemory.is_active.is_(True))
         .order_by(AIMemory.importance.desc(), AIMemory.updated_at.desc())
         .limit(max(1, min(limit, 500)))
         .all()
     )
-    if not memories:
+    if not memory_id_rows:
+        _MIGRATED_USERS.add(cache_key)
         return 0
-    expected_refs = {f"memory:{m.id}" for m in memories}
+
+    memory_ids = [row[0] for row in memory_id_rows]
+    expected_refs = {f"memory:{mid}" for mid in memory_ids}
     existing_refs = {
         row[0]
         for row in db.query(KnowledgeSource.source_ref)
@@ -271,9 +298,16 @@ def ensure_memories_migrated_to_knowledge(
         )
         .all()
     }
-    missing = [m for m in memories if f"memory:{m.id}" not in existing_refs]
-    if not missing:
+    missing_ids = [mid for mid in memory_ids if f"memory:{mid}" not in existing_refs]
+    if not missing_ids:
+        _MIGRATED_USERS.add(cache_key)
         return 0
+
+    missing = (
+        db.query(AIMemory)
+        .filter(AIMemory.user_id == user_id, AIMemory.id.in_(missing_ids))
+        .all()
+    )
     migrated = 0
     for mem in missing:
         try:
@@ -287,6 +321,7 @@ def ensure_memories_migrated_to_knowledge(
             )
     if migrated:
         db.flush()
+    _MIGRATED_USERS.add(cache_key)
     return migrated
 
 

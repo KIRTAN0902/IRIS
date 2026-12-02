@@ -161,8 +161,8 @@ def test_live_connect_config_enables_compression_resumption_and_explicit_vad():
     assert cfg.context_window_compression.sliding_window is not None
     assert cfg.context_window_compression.sliding_window.target_tokens == 12_000
     assert cfg.session_resumption is not None
-    assert cfg.session_resumption.transparent is True
-    assert cfg.explicit_vad_signal is True
+    assert not getattr(cfg.session_resumption, "transparent", False)
+    assert not getattr(cfg, "explicit_vad_signal", False)
 
 
 def test_openapi_schema_builds_cleanly():

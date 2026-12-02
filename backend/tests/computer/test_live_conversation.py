@@ -5,6 +5,13 @@ import os
 import sys
 import time
 
+import pytest
+
+pytestmark = pytest.mark.skipif(
+    not os.environ.get("IRIS_RUN_LIVE_DESKTOP_TESTS"),
+    reason="Live physical-desktop LLM test; set IRIS_RUN_LIVE_DESKTOP_TESTS=1 to run",
+)
+
 from app.core.database import SessionLocal
 from app.core.security import get_current_user
 from app.agent.agent import default_agent

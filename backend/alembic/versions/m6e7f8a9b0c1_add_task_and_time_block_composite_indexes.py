@@ -22,23 +22,25 @@ branch_labels = None
 depends_on = None
 
 
-def _existing_index_names(table_name: str) -> set[str]:
+def _existing_index_names(table_name: str) -> set[str] | None:
     bind = op.get_bind()
     inspector = sa.inspect(bind)
     if not inspector.has_table(table_name):
-        return set()
+        return None
     return {idx["name"] for idx in inspector.get_indexes(table_name) if idx.get("name")}
 
 
 def upgrade() -> None:
-    if "ix_tasks_user_status_deadline" not in _existing_index_names("tasks"):
+    task_indexes = _existing_index_names("tasks")
+    if task_indexes is not None and "ix_tasks_user_status_deadline" not in task_indexes:
         op.create_index(
             "ix_tasks_user_status_deadline",
             "tasks",
             ["user_id", "status", "deadline"],
             unique=False,
         )
-    if "ix_time_blocks_user_window" not in _existing_index_names("time_blocks"):
+    tb_indexes = _existing_index_names("time_blocks")
+    if tb_indexes is not None and "ix_time_blocks_user_window" not in tb_indexes:
         op.create_index(
             "ix_time_blocks_user_window",
             "time_blocks",
@@ -48,7 +50,9 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    if "ix_time_blocks_user_window" in _existing_index_names("time_blocks"):
+    tb_indexes = _existing_index_names("time_blocks")
+    if tb_indexes is not None and "ix_time_blocks_user_window" in tb_indexes:
         op.drop_index("ix_time_blocks_user_window", table_name="time_blocks")
-    if "ix_tasks_user_status_deadline" in _existing_index_names("tasks"):
+    task_indexes = _existing_index_names("tasks")
+    if task_indexes is not None and "ix_tasks_user_status_deadline" in task_indexes:
         op.drop_index("ix_tasks_user_status_deadline", table_name="tasks")

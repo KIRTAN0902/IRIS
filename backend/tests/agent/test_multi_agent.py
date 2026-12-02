@@ -53,10 +53,10 @@ def test_subagent_tool_scoping():
 
     assert scribe.name == "Scribe"
     assert "create_diary_entry" in [t.name for t in scribe.registry.list_tools()]
-    assert "log_transaction" in [t.name for t in scribe.registry.list_tools()]
-    assert "check_routine" in [t.name for t in scribe.registry.list_tools()]
+    assert "search_knowledge" in [t.name for t in scribe.registry.list_tools()]
+    assert "manage_knowledge" in [t.name for t in scribe.registry.list_tools()]
 
-    assert bubba.name == "BUBBA"
+    assert bubba.name == "Workspace"
     assert "list_unread_emails" in [t.name for t in bubba.registry.list_tools()]
     assert "search_google_drive" in [t.name for t in bubba.registry.list_tools()]
     assert "run_laptop_terminal_command" not in [t.name for t in bubba.registry.list_tools()]
@@ -66,11 +66,11 @@ def test_supervisor_route_intent():
     """Verify intent router classifies requests to appropriate worker domains."""
     supervisor = get_iris_supervisor()
 
-    # Operator routes
-    assert "operator" in supervisor.route_intent("run command pytest in backend")
-    assert "operator" in supervisor.route_intent("open terminal in Desktop")
-    assert "operator" in supervisor.route_intent("read file main.py")
-    assert "operator" in supervisor.route_intent("start autonomous coding for user auth")
+    # Developer (formerly Operator) routes
+    assert "developer" in supervisor.route_intent("run command pytest in backend")
+    assert "developer" in supervisor.route_intent("open terminal in Desktop")
+    assert "developer" in supervisor.route_intent("read file main.py")
+    assert "developer" in supervisor.route_intent("start autonomous coding for user auth")
 
     # Planner routes
     assert "planner" in supervisor.route_intent("plan my day with 2 deep work time blocks")
@@ -79,13 +79,13 @@ def test_supervisor_route_intent():
 
     # Scribe routes
     assert "scribe" in supervisor.route_intent("save this note in my diary: AI continuity")
-    assert "scribe" in supervisor.route_intent("record my bench press workout 80kg 3 sets")
-    assert "scribe" in supervisor.route_intent("log expense 150 for lunch")
+    assert "scribe" in supervisor.route_intent("write a technical report on auth architecture")
+    assert "scribe" in supervisor.route_intent("draft document for our API documentation")
 
-    # BUBBA routes
-    assert "bubba" in supervisor.route_intent("check my unread emails from client")
-    assert "bubba" in supervisor.route_intent("search google drive for startup pitch")
-    assert "bubba" in supervisor.route_intent("draft email to Alex about project status")
+    # Workspace (formerly BUBBA) routes
+    assert "workspace" in supervisor.route_intent("check my unread emails from client")
+    assert "workspace" in supervisor.route_intent("search google drive for startup pitch")
+    assert "workspace" in supervisor.route_intent("draft email to Alex about project status")
 
     # General / chit-chat (Handled by Orchestrator directly)
     assert len(supervisor.route_intent("How does gravity work?")) == 0
@@ -235,10 +235,10 @@ async def test_supervisor_route_intent_async():
 
     # Fast deterministic route
     res = await supervisor.route_intent_async("lock laptop")
-    assert "operator" in res
+    assert "developer" in res
 
     res2 = await supervisor.route_intent_async("check my unread emails")
-    assert "bubba" in res2
+    assert "workspace" in res2
 
     # Fast chitchat short-circuit
     res_chitchat = await supervisor.route_intent_async("hi")
@@ -257,12 +257,12 @@ async def test_supervisor_single_token_jev_mapping(monkeypatch):
     supervisor = get_iris_supervisor()
 
     test_cases = [
-        ("A", ["operator"]),
+        ("A", ["developer"]),
         ("B", ["planner"]),
         ("C", ["scribe"]),
-        ("D", ["bubba"]),
+        ("D", ["workspace"]),
         ("E", []),
-        ("[A]", ["operator"]),
+        ("[A]", ["developer"]),
         ("B.", ["planner"]),
     ]
 
@@ -276,14 +276,14 @@ async def test_supervisor_single_token_jev_mapping(monkeypatch):
         mock_client.post.return_value = mock_resp
 
         monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: mock_client)
-        monkeypatch.setattr("app.core.config.settings.nvidia_api_key", "test-nvidia-key")
-        monkeypatch.setattr("app.core.config.settings.groq_api_key", "test-groq-key")
+        monkeypatch.setattr("app.core.config.settings.ai_router_model", "gemini:gemini-3.5-flash-lite")
+        monkeypatch.setattr("app.core.config.settings.gemini_api_key", "test-gemini-key")
 
         res = await supervisor.route_intent_async("ambiguous query with no obvious keywords here")
         assert res == expected
         called_payload = mock_client.post.call_args[1]["json"]
         assert called_payload["max_tokens"] == 10
-        assert called_payload.get("chat_template_kwargs") == {"enable_thinking": False}
+        assert called_payload.get("reasoning_effort") == "none"
 
 
 @pytest.mark.asyncio

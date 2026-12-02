@@ -210,9 +210,9 @@ def _build_live_connect_config(
             sliding_window=types.SlidingWindow(target_tokens=12_000),
         )
     if hasattr(types, "SessionResumptionConfig"):
-        kwargs["session_resumption"] = types.SessionResumptionConfig(transparent=True)
-    if "explicit_vad_signal" in getattr(types.LiveConnectConfig, "model_fields", {}):
-        kwargs["explicit_vad_signal"] = True
+        # Note: transparent=True and explicit_vad_signal=True are rejected by
+        # Gemini Developer API (AI Studio) and only supported on Vertex AI.
+        kwargs["session_resumption"] = types.SessionResumptionConfig()
     return types.LiveConnectConfig(**kwargs)
 
 
