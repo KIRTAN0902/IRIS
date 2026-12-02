@@ -37,14 +37,18 @@ def is_sqlite_url(url: str) -> bool:
     return url.startswith("sqlite")
 
 
-def is_serverless_or_transaction_pooler(url: str) -> bool:
-    """Detect if running in serverless (Vercel/Lambda) or using transaction pooler (port 6543)."""
+def is_serverless_environment() -> bool:
+    """Detect if running in an ephemeral serverless runtime (Vercel/Lambda)."""
     return bool(
         os.environ.get("VERCEL")
         or os.environ.get("AWS_LAMBDA_FUNCTION_NAME")
         or os.environ.get("SERVERLESS") == "true"
-        or ":6543" in url
     )
+
+
+def is_serverless_or_transaction_pooler(url: str) -> bool:
+    """Detect if running in serverless (Vercel/Lambda) or using transaction pooler (port 6543)."""
+    return bool(is_serverless_environment() or ":6543" in url)
 
 
 def is_persistent_database_configured() -> bool:
@@ -79,16 +83,25 @@ if _is_sqlite:
         "connect_args": {"check_same_thread": False},
         "pool_pre_ping": True,
     }
-elif is_serverless_or_transaction_pooler(resolved_db_url):
-    # Vercel Serverless / Supabase Transaction Pooler (:6543) -> NullPool
-    # Ephemeral serverless lambdas must not maintain idle connection pools.
+elif is_serverless_environment():
+    # Ephemeral serverless lambdas (Vercel/Lambda) must not maintain idle connection pools.
     from sqlalchemy.pool import NullPool
 
     engine_kwargs = {
         "poolclass": NullPool,
         "pool_pre_ping": True,
-        # Transaction poolers can't keep server-side prepared statements, which
-        # psycopg 3 creates automatically after 5 runs of the same query.
+        "connect_args": {"prepare_threshold": None} if ":6543" in resolved_db_url else {},
+    }
+elif ":6543" in resolved_db_url:
+    # Long-running local/server host talking to Supabase Transaction Pooler (:6543):
+    # Keep a warm persistent QueuePool to avoid paying TCP+TLS+auth per request,
+    # while disabling psycopg3 server-side prepared statements for PgBouncer compatibility.
+    engine_kwargs = {
+        "pool_size": 8,
+        "max_overflow": 12,
+        "pool_timeout": 15,
+        "pool_recycle": 180,
+        "pool_pre_ping": False,
         "connect_args": {"prepare_threshold": None},
     }
 else:

@@ -75,9 +75,12 @@ class Settings(BaseSettings):
     ai_stt_provider: str = "groq"
     ai_stt_model: str = "whisper-large-v3-turbo"
     ai_tts_provider: str = "gemini"
-    # Comma-separated: later models are tried when an earlier one is rate-limited.
-    ai_tts_model: str = "gemini-3.8-live,gemini-3.8-flash-tts,gemini-3.1-flash-tts-preview"
-    ai_tts_voice: str = "Puck"
+    # Comma-separated: later models are tried when an earlier one is rate-limited or unavailable.
+    # Never place gemini-3.8-live in REST TTS; Live is reserved for bidirectional WS audio.
+    ai_tts_model: str = "gemini-3.8-flash-lite-tts,gemini-3.8-flash-tts"
+    ai_tts_voice: str = "Aoede"
+    ai_tts_kokoro_enabled: bool = True
+    ai_tts_kokoro_voice: str = "af_heart"
     ai_live_model: str = "gemini-3.8-live"
     ai_live_enabled: bool = True
     # Spoken replies stay in English (India) unless the client explicitly

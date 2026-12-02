@@ -64,6 +64,19 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         logging.getLogger(__name__).warning("wake_word_startup_skipped error=%s", exc)
 
+    # Pre-warm Live voice context cache off the event loop so first WS /api/voice/live
+    # connection has ~0ms DB wait. Kokoro-82M stays lazy-loaded (0 MB RAM until needed).
+    import threading
+
+    def _prewarm_voice_stack() -> None:
+        try:
+            from app.api.routes.voice import _load_live_voice_context
+            _load_live_voice_context(force_refresh=True)
+        except Exception:
+            pass
+
+    threading.Thread(target=_prewarm_voice_stack, name="iris-voice-prewarm", daemon=True).start()
+
     # Durable knowledge jobs run off the request path and survive restarts via
     # leased database rows. Serverless deployments never start this loop and
     # instead drain a bounded batch through POST /api/knowledge/jobs/drain.

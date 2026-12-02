@@ -172,6 +172,8 @@ class TextToSpeech:
     model: str
     #: Sample rate of :meth:`stream`'s raw 16-bit mono PCM, or None if unsupported.
     stream_rate: int | None = None
+    last_engine: str | None = None
+    last_model: str | None = None
 
     async def synthesize(self, text: str) -> SpeechAudio:
         raise NotImplementedError
@@ -185,87 +187,114 @@ class GeminiTextToSpeech(TextToSpeech):
     provider = "gemini"
     stream_rate = 24000
 
-    def __init__(self, model: str, voice: str, api_key: str, language: str | None = None) -> None:
-        # "a,b": try b when a is rate-limited (free tiers have small per-minute quotas).
-        self.models = [m.strip() for m in model.split(",") if m.strip()]
+    def __init__(
+        self,
+        model: str,
+        voice: str,
+        api_key: str,
+        language: str | None = None,
+        *,
+        kokoro_fallback: TextToSpeech | None = None,
+    ) -> None:
+        # "a,b": try b when a is rate-limited or unavailable.
+        # Never use gemini-*-live models as unary/REST TTS; reserve Live for bidirectional WS.
+        parsed = [m.strip() for m in model.split(",") if m.strip() and not self._is_live_model(m)]
+        self.models = parsed or ["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"]
         self.model = self.models[0]
         self.voice = voice
         self.language = normalise_voice_language(language or settings.ai_voice_language)
         self._key = api_key
+        self._kokoro_fallback = kokoro_fallback
+        self.last_engine = "STREAM_TTS"
+        self.last_model = self.model
 
     @staticmethod
     def _is_live_model(model: str) -> bool:
         return "live" in model.lower()
 
+    @staticmethod
+    def _is_fallback_worthy(exc: VoiceError) -> bool:
+        if exc.rate_limited:
+            return True
+        msg = str(exc)
+        return any(code in msg for code in ("HTTP 404", "HTTP 503", "HTTP 502", "HTTP 500", "unreachable"))
+
     async def synthesize(self, text: str) -> SpeechAudio:
+        last_exc: VoiceError | None = None
         for i, model in enumerate(self.models):
             try:
-                return await self._synthesize(model, text)
+                audio = await self._synthesize_rest(model, text)
+                self.last_engine = "STREAM_TTS"
+                self.last_model = model
+                return audio
             except VoiceError as exc:
-                if not exc.rate_limited or i == len(self.models) - 1:
-                    raise
-                logger.info("TTS model %s is rate-limited; trying %s", model, self.models[i + 1])
-        raise VoiceError("No TTS model configured.")
+                last_exc = exc
+                if self._is_fallback_worthy(exc) and i < len(self.models) - 1:
+                    logger.info("TTS model %s failed (%s); trying %s", model, exc, self.models[i + 1])
+                    continue
+                if self._kokoro_fallback is not None:
+                    logger.warning("Gemini TTS failed (%s); failing over to local Kokoro-82M", exc)
+                    audio = await self._kokoro_fallback.synthesize(text)
+                    self.last_engine = "LOCAL_KOKORO"
+                    self.last_model = self._kokoro_fallback.model
+                    return audio
+                raise
+        raise last_exc or VoiceError("No TTS model configured.")
 
     async def stream(self, text: str) -> AsyncIterator[bytes]:
+        import asyncio
+
+        # When local Kokoro-82M is already warm in RAM, cap cloud REST TTS wait to 2.5s
+        # so free-tier Gemini REST stalls (9-15s) immediately fail over to ~300ms local neural speech.
+        fast_cloud_timeout = 2.5 if (self._kokoro_fallback is not None and _kokoro_singleton is not None) else None
+
         for i, model in enumerate(self.models):
             started = False
             try:
-                async for chunk in self._stream(model, text):
+                gen = self._stream(model, text)
+                if fast_cloud_timeout is not None:
+                    try:
+                        first_chunk = await asyncio.wait_for(anext(gen), timeout=fast_cloud_timeout)
+                    except TimeoutError as exc:
+                        raise VoiceError(f"Cloud TTS {model} exceeded {fast_cloud_timeout}s first-audio budget.") from exc
+                    except StopAsyncIteration as exc:
+                        raise VoiceError(f"Speech synthesis returned no audio from {model}.") from exc
+                    self.last_engine = "STREAM_TTS"
+                    self.last_model = model
+                    started = True
+                    yield first_chunk
+                    async for chunk in gen:
+                        yield chunk
+                    return
+
+                async for chunk in gen:
+                    if not started:
+                        self.last_engine = "STREAM_TTS"
+                        self.last_model = model
                     started = True
                     yield chunk
-                return
+                if started:
+                    return
+                raise VoiceError(f"Speech synthesis returned no audio from {model}.")
             except VoiceError as exc:
                 # Once audio has gone out, switching voices mid-sentence is worse than stopping.
-                if started or not exc.rate_limited or i == len(self.models) - 1:
+                if started:
                     raise
-                logger.info("TTS model %s is rate-limited; trying %s", model, self.models[i + 1])
+                if self._is_fallback_worthy(exc) and i < len(self.models) - 1:
+                    logger.info("TTS stream model %s failed (%s); trying %s", model, exc, self.models[i + 1])
+                    continue
+                if self._kokoro_fallback is not None:
+                    logger.warning("Gemini stream TTS slow/failed (%s); failing over to local Kokoro-82M", exc)
+                    async for chunk in self._kokoro_fallback.stream(text):
+                        self.last_engine = "LOCAL_KOKORO"
+                        self.last_model = self._kokoro_fallback.model
+                        yield chunk
+                    return
+                raise
 
     async def _stream(self, model: str, text: str) -> AsyncIterator[bytes]:
-        if self._is_live_model(model):
-            async for chunk in self._stream_live(model, text):
-                yield chunk
-            return
         async for chunk in self._stream_rest(model, text):
             yield chunk
-
-    async def _stream_live(self, model: str, text: str) -> AsyncIterator[bytes]:
-        try:
-            from google.genai import types
-
-            client = get_genai_client()
-            config = types.LiveConnectConfig(
-                response_modalities=["AUDIO"],
-                speech_config=types.SpeechConfig(
-                    language_code=self.language,
-                    voice_config=types.VoiceConfig(
-                        prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=self.voice)
-                    ),
-                ),
-            )
-            prompt = (
-                "Read the following text aloud in English with natural conversational intonation. "
-                "Do not translate it, do not answer in Spanish, and do not add any preamble or "
-                "commentary. Speak only the text:\n\n"
-                f"{text}"
-            )
-            async with client.aio.live.connect(model=model, config=config) as session:
-                await session.send_client_content(
-                    turns=[types.Content(role="user", parts=[types.Part.from_text(text=prompt)])],
-                    turn_complete=True,
-                )
-                async for response in session.receive():
-                    sc = response.server_content
-                    if sc and sc.model_turn:
-                        for part in sc.model_turn.parts:
-                            if part.inline_data and part.inline_data.data:
-                                yield part.inline_data.data
-                    if sc and sc.turn_complete:
-                        break
-        except Exception as exc:
-            rate_limited = "429" in str(exc) or "quota" in str(exc).lower()
-            logger.warning("Gemini Live TTS streaming failed (model=%s): %s", model, exc)
-            raise VoiceError(f"Speech synthesis failed with live model {model}: {exc}", rate_limited=rate_limited) from exc
 
     async def _stream_rest(self, model: str, text: str) -> AsyncIterator[bytes]:
         try:
@@ -302,21 +331,6 @@ class GeminiTextToSpeech(TextToSpeech):
             },
         }
 
-    async def _synthesize(self, model: str, text: str) -> SpeechAudio:
-        if self._is_live_model(model):
-            return await self._synthesize_live(model, text)
-        return await self._synthesize_rest(model, text)
-
-    async def _synthesize_live(self, model: str, text: str) -> SpeechAudio:
-        chunks = []
-        async for chunk in self._stream_live(model, text):
-            chunks.append(chunk)
-        if not chunks:
-            raise VoiceError(f"Speech synthesis returned no audio from live model {model}.")
-        pcm = b"".join(chunks)
-        wav = _pcm_to_wav(pcm, self.stream_rate)
-        return SpeechAudio(data=wav, mime_type="audio/wav")
-
     async def _synthesize_rest(self, model: str, text: str) -> SpeechAudio:
         response = await _post(
             "Speech synthesis",
@@ -334,6 +348,170 @@ class GeminiTextToSpeech(TextToSpeech):
                     data, mime = _pcm_to_wav(data, _rate_from_mime(mime)), "audio/wav"
                 return SpeechAudio(data=data, mime_type=mime)
         raise VoiceError("Speech synthesis returned no audio.")
+
+
+_kokoro_singleton = None
+
+
+def _kokoro_model_paths() -> tuple[str, str] | None:
+    import os
+    from pathlib import Path
+
+    candidates = [
+        Path(os.environ.get("LOCALAPPDATA", Path.home())) / "IRIS" / "models" / "kokoro",
+        Path.home() / ".iris" / "models" / "kokoro",
+    ]
+    for folder in candidates:
+        voices_path = folder / "voices-v1.0.bin"
+        if not voices_path.exists():
+            continue
+        for model_name in ("kokoro-v1.0.int8.onnx", "kokoro-v1.0.onnx"):
+            model_path = folder / model_name
+            if model_path.exists():
+                return str(model_path), str(voices_path)
+    return None
+
+
+def is_kokoro_available() -> bool:
+    if not getattr(settings, "ai_tts_kokoro_enabled", True):
+        return False
+    if _kokoro_model_paths() is None:
+        return False
+    try:
+        import kokoro_onnx  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def _get_kokoro_engine():
+    global _kokoro_singleton
+    if _kokoro_singleton is not None:
+        return _kokoro_singleton
+    paths = _kokoro_model_paths()
+    if not paths:
+        raise VoiceError("Kokoro ONNX model files are not installed locally.")
+    from kokoro_onnx import Kokoro
+
+    _kokoro_singleton = Kokoro(paths[0], paths[1])
+    return _kokoro_singleton
+
+
+def prewarm_kokoro() -> bool:
+    """Warm Kokoro-82M ONNX session into RAM in a background thread so fallback is ~300ms."""
+    if not is_kokoro_available():
+        return False
+    try:
+        engine = _get_kokoro_engine()
+        engine.create("Ready.", voice=getattr(settings, "ai_tts_kokoro_voice", "af_heart") or "af_heart", speed=1.0, lang="en-us")
+        logger.info("Local Kokoro-82M neural TTS pre-warmed and ready.")
+        return True
+    except Exception as exc:
+        logger.debug("Kokoro pre-warm skipped: %s", exc)
+        return False
+
+
+def _split_sentences(text: str) -> list[str]:
+    import re
+
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    if not cleaned:
+        return []
+    parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+", cleaned) if p.strip()]
+    return parts or [cleaned]
+
+
+class LocalKokoroTTS(TextToSpeech):
+    """Offline neural TTS fallback using Kokoro-82M ONNX (24 kHz 16-bit mono PCM)."""
+
+    provider = "local_kokoro"
+    model = "kokoro-82m-onnx"
+    stream_rate = 24000
+
+    def __init__(self, voice: str | None = None) -> None:
+        self.voice = (voice or getattr(settings, "ai_tts_kokoro_voice", "af_heart") or "af_heart").strip()
+        self.last_engine = "LOCAL_KOKORO"
+        self.last_model = self.model
+
+    def _synth_sentence_pcm(self, sentence: str) -> bytes:
+        import numpy as np
+
+        engine = _get_kokoro_engine()
+        samples, _sr = engine.create(sentence, voice=self.voice, speed=1.0, lang="en-us")
+        clipped = np.clip(samples, -1.0, 1.0)
+        pcm16 = (clipped * 32767.0).astype("<i2")
+        return pcm16.tobytes()
+
+    async def stream(self, text: str) -> AsyncIterator[bytes]:
+        import asyncio
+
+        sentences = _split_sentences(text)
+        if not sentences:
+            return
+        self.last_engine = "LOCAL_KOKORO"
+        self.last_model = self.model
+        for sentence in sentences:
+            try:
+                pcm = await asyncio.to_thread(self._synth_sentence_pcm, sentence)
+            except Exception as exc:
+                raise VoiceError(f"Local Kokoro TTS failed: {exc}") from exc
+            if pcm:
+                yield pcm
+
+    async def synthesize(self, text: str) -> SpeechAudio:
+        chunks = [chunk async for chunk in self.stream(text)]
+        if not chunks:
+            raise VoiceError("Local Kokoro TTS returned no audio.")
+        return SpeechAudio(data=_pcm_to_wav(b"".join(chunks), self.stream_rate), mime_type="audio/wav")
+
+
+class ResilientTextToSpeech(TextToSpeech):
+    """Cloud neural TTS primary with automatic offline Kokoro-82M neural fallback."""
+
+    def __init__(self, primary: TextToSpeech, fallback: TextToSpeech | None = None) -> None:
+        self.primary = primary
+        self.fallback = fallback
+        self.provider = primary.provider
+        self.model = primary.model
+        self.stream_rate = primary.stream_rate or (fallback.stream_rate if fallback else None)
+        self.last_engine = "STREAM_TTS"
+        self.last_model = primary.model
+
+    async def synthesize(self, text: str) -> SpeechAudio:
+        try:
+            audio = await self.primary.synthesize(text)
+            self.last_engine = self.primary.last_engine or "STREAM_TTS"
+            self.last_model = self.primary.last_model or self.primary.model
+            return audio
+        except VoiceError as exc:
+            if self.fallback is None:
+                raise
+            logger.warning("Primary TTS (%s) failed: %s; failing over to %s", self.primary.provider, exc, self.fallback.provider)
+            audio = await self.fallback.synthesize(text)
+            self.last_engine = self.fallback.last_engine or "LOCAL_KOKORO"
+            self.last_model = self.fallback.last_model or self.fallback.model
+            return audio
+
+    async def stream(self, text: str) -> AsyncIterator[bytes]:
+        started = False
+        try:
+            async for chunk in self.primary.stream(text):
+                if not started:
+                    self.last_engine = self.primary.last_engine or "STREAM_TTS"
+                    self.last_model = self.primary.last_model or self.primary.model
+                started = True
+                yield chunk
+            if started:
+                return
+        except VoiceError as exc:
+            if started or self.fallback is None:
+                raise
+            logger.warning("Primary stream TTS (%s) failed: %s; failing over to %s", self.primary.provider, exc, self.fallback.provider)
+        if self.fallback is not None:
+            async for chunk in self.fallback.stream(text):
+                self.last_engine = self.fallback.last_engine or "LOCAL_KOKORO"
+                self.last_model = self.fallback.last_model or self.fallback.model
+                yield chunk
 
 
 class OpenAICompatibleTextToSpeech(TextToSpeech):
@@ -425,20 +603,30 @@ def get_speech_to_text() -> SpeechToText | None:
     return gemini_fallback_stt
 
 
-def get_text_to_speech() -> TextToSpeech | None:
-    """The configured text-to-speech provider, or None when disabled/unconfigured."""
+def get_text_to_speech(voice_override: str | None = None) -> TextToSpeech | None:
+    """The configured text-to-speech provider, with offline Kokoro-82M neural fallback."""
     name = (settings.ai_tts_provider or "none").lower()
+    if name == "none":
+        return None
+    chosen_voice = (voice_override or settings.ai_tts_voice or "Aoede").strip()
+    kokoro_fallback = LocalKokoroTTS() if is_kokoro_available() else None
+
+    if name == "local_kokoro":
+        return kokoro_fallback
+
     if name == "gemini" and _gemini_key():
         return GeminiTextToSpeech(
             settings.ai_tts_model,
-            settings.ai_tts_voice,
+            chosen_voice,
             _gemini_key(),
             settings.ai_voice_language,
+            kokoro_fallback=kokoro_fallback,
         )
     if name == "openai_compatible" and settings.ai_voice_base_url:
-        return OpenAICompatibleTextToSpeech(
-            settings.ai_tts_model, settings.ai_tts_voice, settings.ai_voice_base_url, settings.ai_voice_api_key
+        primary = OpenAICompatibleTextToSpeech(
+            settings.ai_tts_model, chosen_voice, settings.ai_voice_base_url, settings.ai_voice_api_key
         )
+        return ResilientTextToSpeech(primary=primary, fallback=kokoro_fallback) if kokoro_fallback else primary
     return None
 
 

@@ -14,6 +14,7 @@ import { cn, fmtTime, humanDuration, urgencyLabel } from "@/lib/format";
 import type { RankedTasksResponse } from "@/api/endpoints";
 import type { ChatMessageOut, TaskOut } from "@/types/api";
 import { useVoiceSession } from "@/features/home/VoiceSession";
+import { VOICE_ENGINE_LABELS } from "@/features/home/voice";
 import { IrisSphere } from "@/features/home/IrisSphere";
 import { OrchestratedDashboard } from "@/features/home/OrchestratedDashboard";
 import { launchPhoneApp } from "@/lib/appLauncher";
@@ -599,7 +600,7 @@ function SphereDock({ voice }: { voice: ReturnType<typeof useVoiceSession> }) {
       <span className="pointer-events-none absolute inset-2 rounded-full bg-ai/10 blur-xl transition group-hover:bg-ai/20" aria-hidden/>
       <IrisSphere phase={voice.phase} level={voice.level} size={size}/>
     </button>
-    <div className="flex h-5 items-center gap-2 text-[11px] text-ink-faint" role="status" aria-live="polite"><span className={cn("capitalize", active && "text-ai font-medium")}>{label}</span>{active && <button onClick={voice.end} className="underline decoration-ops-line-bright underline-offset-2 hover:text-ink" aria-label="End voice session">End</button>}</div>
+    <div className="flex h-5 items-center gap-2 text-[11px] text-ink-faint" role="status" aria-live="polite"><span className={cn("capitalize", active && "text-ai font-medium")}>{label}</span>{active && voice.engineMode !== "IDLE" && <span className={cn("rounded-full px-1.5 py-px text-[9.5px] font-semibold", voice.engineMode === "LIVE" ? "bg-emerald-500/15 text-emerald-400" : voice.engineMode === "STREAM_TTS" ? "bg-sky-500/15 text-sky-400" : voice.engineMode === "LOCAL_KOKORO" ? "bg-violet-500/15 text-violet-400" : "bg-amber-500/15 text-amber-400")}>{VOICE_ENGINE_LABELS[voice.engineMode]}</span>}{active && <button onClick={voice.end} className="underline decoration-ops-line-bright underline-offset-2 hover:text-ink" aria-label="End voice session">End</button>}</div>
     {caption && active && <p className="max-w-full truncate text-xs text-ink-dim">{caption}</p>}
     {voice.notice && <p className="max-w-full truncate text-xs text-caution" role="status">{voice.notice}</p>}
   </div>;

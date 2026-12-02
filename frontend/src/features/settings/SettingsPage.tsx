@@ -22,6 +22,9 @@ import type { AIStatusOut } from "@/types/api";
 import { PermissionsPanel } from "@/features/settings/PermissionsPanel";
 import { KnowledgePage } from "@/features/knowledge/KnowledgePage";
 import { MeshPage } from "@/features/mesh/MeshPage";
+import { getSavedVoiceName, setSavedVoiceName } from "@/features/home/voice";
+
+const VOICE_PRESETS = ["Aoede", "Charon", "Kore", "Fenrir", "Puck", "Leda", "Orus", "Zephyr", "Gacrux", "Umbriel"] as const;
 
 export type SettingsTab = "general" | "knowledge" | "mesh" | "ai" | "permissions";
 
@@ -338,6 +341,25 @@ export function SettingsPage() {
                   </p>
                   <p className="text-[11px] text-ink-faint">Fast transcription backup</p>
                 </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-ops-raised/20 px-3.5 py-2.5 border border-ops-line/70">
+                <div>
+                  <p className="font-medium text-ink text-[12.5px]">Gemini Voice Preset</p>
+                  <p className="text-[11px] text-ink-faint">Applies to both Gemini Live Audio and Neural TTS streaming</p>
+                </div>
+                <select
+                  aria-label="Gemini Voice Preset"
+                  defaultValue={getSavedVoiceName() || aiStatus?.voice?.tts_voice || "Aoede"}
+                  onChange={(e) => setSavedVoiceName(e.target.value)}
+                  className="rounded-lg border border-ops-line bg-ops-panel px-2.5 py-1.5 text-xs font-medium text-ink focus:border-ai focus:outline-hidden"
+                >
+                  {VOICE_PRESETS.map((v) => (
+                    <option key={v} value={v}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
               </div>
             </div>
           </Panel>

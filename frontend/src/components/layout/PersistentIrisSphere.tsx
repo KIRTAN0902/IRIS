@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useLocation } from "react-router-dom";
 import { useLensStore } from "@/stores/lensStore";
 import { useVoiceSession } from "@/features/home/VoiceSession";
+import { VOICE_ENGINE_LABELS } from "@/features/home/voice";
 import { IrisSphere } from "@/features/home/IrisSphere";
 import { cn } from "@/lib/format";
 
@@ -150,6 +151,23 @@ export function PersistentIrisSphere() {
           )}
         />
         <span className="capitalize">{label}</span>
+        {active && voice.engineMode !== "IDLE" && (
+          <span
+            className={cn(
+              "rounded-full px-1.5 py-px text-[9.5px] font-semibold tracking-tight",
+              voice.engineMode === "LIVE"
+                ? "bg-emerald-500/15 text-emerald-400"
+                : voice.engineMode === "STREAM_TTS"
+                ? "bg-sky-500/15 text-sky-400"
+                : voice.engineMode === "LOCAL_KOKORO"
+                ? "bg-violet-500/15 text-violet-400"
+                : "bg-amber-500/15 text-amber-400",
+            )}
+            title={voice.lastLatencyMs ? `First audio: ${voice.lastLatencyMs}ms` : undefined}
+          >
+            {VOICE_ENGINE_LABELS[voice.engineMode]}
+          </span>
+        )}
         {!active && voice.wakeWord?.enabled && (
           <button
             type="button"

@@ -32,14 +32,16 @@ MAX_AUDIO_BYTES = 4 * 1024 * 1024
 
 SUPPORTED_LIVE_LANGUAGES = ("en-IN", "en-US", "en-GB")
 SUPPORTED_LIVE_VOICES = (
-    "Puck",
+    "Aoede",
     "Charon",
     "Kore",
     "Fenrir",
-    "Aoede",
+    "Puck",
     "Leda",
     "Orus",
     "Zephyr",
+    "Gacrux",
+    "Umbriel",
 )
 
 
@@ -65,7 +67,7 @@ def _normalise_voice(raw: str | None) -> str:
     for candidate in SUPPORTED_LIVE_VOICES:
         if configured.lower() == candidate.lower():
             return candidate
-    return "Puck"
+    return "Aoede"
 
 
 def _live_language(websocket: WebSocket) -> str:
@@ -94,6 +96,7 @@ def _fail(exc: voice.VoiceError) -> AppError:
 
 class SpeakIn(BaseModel):
     text: str = Field(..., min_length=1, max_length=2000)
+    voice: str | None = Field(default=None, max_length=64)
 
 
 @router.get("/status")
@@ -102,13 +105,20 @@ def voice_status(_: User = Depends(current_user)) -> dict:
     stt, tts = voice.get_speech_to_text(), voice.get_text_to_speech()
     return {
         "stt": {"enabled": stt is not None, "provider": stt.provider if stt else None, "model": stt.model if stt else None},
-        "tts": {"enabled": tts is not None, "provider": tts.provider if tts else None, "model": tts.model if tts else None},
+        "tts": {
+            "enabled": tts is not None,
+            "provider": tts.provider if tts else None,
+            "model": tts.model if tts else None,
+            "voice": _normalise_voice(settings.ai_tts_voice),
+            "kokoro_available": voice.is_kokoro_available(),
+        },
         "live": {
             "enabled": voice.is_live_enabled(),
             "model": settings.ai_live_model,
             "voice": _normalise_voice(settings.ai_tts_voice),
             "language": _normalise_language(settings.ai_voice_language),
             "supported_languages": list(SUPPORTED_LIVE_LANGUAGES),
+            "supported_voices": list(SUPPORTED_LIVE_VOICES),
         },
     }
 
@@ -138,14 +148,23 @@ async def transcribe(request: Request, _: User = Depends(current_user)) -> dict:
 @router.post("/speak")
 async def speak(payload: SpeakIn, _: User = Depends(current_user)) -> Response:
     """Turn text into speech; returns the audio bytes."""
-    tts = voice.get_text_to_speech()
+    tts = voice.get_text_to_speech(voice_override=payload.voice) if payload.voice else voice.get_text_to_speech()
     if tts is None:
         raise VoiceUnavailableError("Text-to-speech is not configured.")
     try:
         audio = await tts.synthesize(payload.text.strip())
     except voice.VoiceError as exc:
         raise _fail(exc) from exc
-    return Response(content=audio.data, media_type=audio.mime_type, headers={"Cache-Control": "no-store"})
+    engine = getattr(tts, "last_engine", None) or ("LOCAL_KOKORO" if tts.provider == "local_kokoro" else "STREAM_TTS")
+    return Response(
+        content=audio.data,
+        media_type=audio.mime_type,
+        headers={
+            "Cache-Control": "no-store",
+            "X-Voice-Engine": engine,
+            "X-Voice-Model": getattr(tts, "last_model", None) or tts.model,
+        },
+    )
 
 
 @router.post("/speak/stream")
@@ -155,7 +174,7 @@ async def speak_stream(payload: SpeakIn, _: User = Depends(current_user)) -> Res
     The first chunk is fetched before responding, so rate limits and outages
     still come back as 429/503 and the client can fall back.
     """
-    tts = voice.get_text_to_speech()
+    tts = voice.get_text_to_speech(voice_override=payload.voice) if payload.voice else voice.get_text_to_speech()
     if tts is None:
         raise VoiceUnavailableError("Text-to-speech is not configured.")
     if not tts.stream_rate:
@@ -168,6 +187,9 @@ async def speak_stream(payload: SpeakIn, _: User = Depends(current_user)) -> Res
     except voice.VoiceError as exc:
         raise _fail(exc) from exc
 
+    engine = getattr(tts, "last_engine", None) or ("LOCAL_KOKORO" if tts.provider == "local_kokoro" else "STREAM_TTS")
+    model_used = getattr(tts, "last_model", None) or tts.model
+
     async def body():
         yield first
         try:
@@ -179,7 +201,12 @@ async def speak_stream(payload: SpeakIn, _: User = Depends(current_user)) -> Res
     return StreamingResponse(
         body(),
         media_type="application/octet-stream",
-        headers={"X-Sample-Rate": str(tts.stream_rate), "Cache-Control": "no-store"},
+        headers={
+            "X-Sample-Rate": str(tts.stream_rate),
+            "X-Voice-Engine": engine,
+            "X-Voice-Model": model_used,
+            "Cache-Control": "no-store",
+        },
     )
 
 
@@ -190,7 +217,7 @@ def _build_live_connect_config(
     system_instruction: str,
     tools_list: list,
 ):
-    """Build Gemini Live config with sliding-window compression, session resumption, and explicit VAD."""
+    """Build Gemini Live config with sliding-window compression, session resumption, and audio transcription."""
     from google.genai import types
 
     kwargs: dict = {
@@ -204,6 +231,9 @@ def _build_live_connect_config(
         "system_instruction": types.Content(parts=[types.Part.from_text(text=system_instruction)]),
         "tools": tools_list,
     }
+    if hasattr(types, "AudioTranscriptionConfig"):
+        kwargs["output_audio_transcription"] = types.AudioTranscriptionConfig()
+        kwargs["input_audio_transcription"] = types.AudioTranscriptionConfig()
     if hasattr(types, "ContextWindowCompressionConfig") and hasattr(types, "SlidingWindow"):
         kwargs["context_window_compression"] = types.ContextWindowCompressionConfig(
             trigger_tokens=24_000,
@@ -216,8 +246,24 @@ def _build_live_connect_config(
     return types.LiveConnectConfig(**kwargs)
 
 
-def _load_live_voice_context() -> tuple[User | None, str, str, str]:
-    """Load user, Standing Operator Profile, personal model, and situation snapshot synchronously in a worker thread."""
+_LIVE_CONTEXT_CACHE: tuple[float, tuple[User | None, str, str, str]] | None = None
+_LIVE_CONTEXT_TTL_SECONDS = 60.0
+
+
+def _load_live_voice_context(*, force_refresh: bool = False) -> tuple[User | None, str, str, str]:
+    """Load user, Standing Operator Profile, personal model, and situation snapshot synchronously in a worker thread.
+
+    Cached for 60s so opening WS /api/voice/live never stalls on remote Postgres queries.
+    """
+    global _LIVE_CONTEXT_CACHE
+    import time
+
+    now = time.monotonic()
+    if not force_refresh and _LIVE_CONTEXT_CACHE is not None:
+        cached_at, cached_val = _LIVE_CONTEXT_CACHE
+        if (now - cached_at) < _LIVE_CONTEXT_TTL_SECONDS and cached_val[0] is not None:
+            return cached_val
+
     from app.core.database import SessionLocal
     from app.core.security import get_current_user
     from app.intelligence.personal_model import build_personal_model, render_personal_model
@@ -245,7 +291,10 @@ def _load_live_voice_context() -> tuple[User | None, str, str, str]:
             pm = build_personal_model(db, user)
             compact_pm = render_personal_model(pm, detail="compact", include_standing_profile=False)
             pm_text = f"{standing_profile}\n\n{compact_pm}".strip() if standing_profile else compact_pm
-    return user, user_name, pm_text, situation_text
+    result = (user, user_name, pm_text, situation_text)
+    if user is not None:
+        _LIVE_CONTEXT_CACHE = (now, result)
+    return result
 
 
 @router.websocket("/live")
@@ -265,6 +314,8 @@ async def voice_live_websocket(
 
         language = _live_language(websocket)
         voice_name = _live_voice(websocket)
+        raw_rate = websocket.query_params.get("input_rate") or "16000"
+        input_rate = 16000 if str(raw_rate) not in ("16000", "24000") else int(raw_rate)
         language_label = "English (India)" if language == "en-IN" else f"English ({language})"
 
         user: User | None = None
@@ -283,11 +334,11 @@ async def voice_live_websocket(
 
         client = voice.get_genai_client()
         system_instruction = (
-            f"You are IRIS, an intelligent, sovereign personal AI companion and desktop workstation orchestrator for {user_name}.\n"
-            f"Language: {language_label}. Always reply in clear, natural English (Indian English for en-IN); never switch languages unless explicitly asked.\n"
-            "Voice style: 1-3 crisp, natural spoken sentences. No markdown, lists, or filler. Ground every answer in the real tasks, schedule, and situation below.\n"
+            f"You are IRIS, a natural, warm, sovereign AI companion and workstation orchestrator for {user_name}.\n"
+            f"Language: {language_label}. Always reply in clear, natural English (Indian English for en-IN); never switch languages unless asked.\n"
+            "Voice style: Speak naturally using contractions in 1-2 crisp sentences. Never read markdown, bullets, code symbols, or filler. Ground answers in the real context below.\n"
             "Tool rules:\n"
-            "- Windows laptop/desktop/browser/file/app work -> ALWAYS call dispatch_autonomous_task(goal, context) so it runs asynchronously without blocking speech.\n"
+            "- Windows laptop/desktop/browser/file/app work -> ALWAYS call dispatch_autonomous_task(goal, context) immediately so it runs asynchronously without delaying speech.\n"
             "- [IRIS STATUS] approval prompts with approval_token -> ask verbal yes/no confirmation, then call resolve_pending_approval(approval_token, approved).\n"
             "- Phone apps, screen perception, tasks, or general IRIS actions -> launch_mobile_app, inspect_current_screen, query_screen_followup, manage_daily_tasks, or execute_iris_command.\n\n"
             f"{pm_text}\n\n"
@@ -308,16 +359,17 @@ async def voice_live_websocket(
         )
 
         model_name = settings.ai_live_model or "gemini-3.8-live"
-        await websocket.send_json({
-            "type": "ready",
-            "model": model_name,
-            "voice": voice_name,
-            "language": language,
-            "sample_rate": 24000,
-        })
-
         async with client.aio.live.connect(model=model_name, config=live_config) as session:
             bridge.attach_live_session(session)
+            await websocket.send_json({
+                "type": "ready",
+                "model": model_name,
+                "voice": voice_name,
+                "language": language,
+                "sample_rate": 24000,
+                "input_rate": input_rate,
+                "engine": "LIVE",
+            })
 
             async def client_to_gemini():
                 import json
@@ -327,9 +379,9 @@ async def voice_live_websocket(
                     if msg.get("type") == "websocket.disconnect":
                         break
                     if "bytes" in msg and msg["bytes"]:
-                        # Raw audio PCM chunk from microphone
+                        # Raw 16-bit mono PCM chunk from microphone
                         await session.send_realtime_input(
-                            audio=types.Blob(data=msg["bytes"], mime_type="audio/pcm;rate=24000")
+                            audio=types.Blob(data=msg["bytes"], mime_type=f"audio/pcm;rate={input_rate}")
                         )
                     elif "text" in msg and msg["text"]:
                         try:
@@ -394,10 +446,17 @@ async def voice_live_websocket(
                     sc = response.server_content
                     if sc and sc.model_turn:
                         for part in sc.model_turn.parts:
-                            if getattr(part, 'text', None):
-                                await websocket.send_json({'type': 'text', 'text': part.text})
                             if part.inline_data and part.inline_data.data:
                                 await websocket.send_bytes(part.inline_data.data)
+                            if getattr(part, "text", None):
+                                await websocket.send_json({"type": "text", "text": part.text})
+                    if sc:
+                        out_tr = getattr(sc, "output_transcription", None)
+                        if out_tr and getattr(out_tr, "text", None):
+                            await websocket.send_json({"type": "text", "text": out_tr.text})
+                        in_tr = getattr(sc, "input_transcription", None)
+                        if in_tr and getattr(in_tr, "text", None):
+                            await websocket.send_json({"type": "input_transcript", "text": in_tr.text})
                     if sc and sc.turn_complete:
                         await websocket.send_json({"type": "turn_complete"})
                     if sc and sc.interrupted:

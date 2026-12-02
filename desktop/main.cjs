@@ -42,12 +42,15 @@ try {
   log('Failed to set userData path: ' + e);
 }
 
+const START_HIDDEN = process.argv.includes('--hidden');
 let mainWindow = null;
 let tray = null;
 let isQuitting = false;
 let hasNotifiedTray = false;
 let watchdogTimer = null;
 let distWatcher = null;
+let backendProc = null;
+let backendLogFd = null;
 let rendererRecoveryCount = 0;
 let rendererRecoveryResetTimer = null;
 let backendStartRetryDelayMs = 30_000;
@@ -141,36 +144,80 @@ function checkUrl(targetUrl, timeoutMs = 4000) {
   });
 }
 
+function stopBackend() {
+  if (!backendProc) return;
+  const proc = backendProc;
+  backendProc = null;
+  try {
+    if (proc.pid && process.platform === 'win32') {
+      spawn('taskkill', ['/PID', String(proc.pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      log(`Terminated managed backend process tree PID=${proc.pid}`);
+    } else {
+      proc.kill('SIGTERM');
+    }
+  } catch (err) {
+    log(`Backend stop error: ${err?.message || err}`);
+  }
+  if (backendLogFd !== null) {
+    try { fs.closeSync(backendLogFd); } catch {}
+    backendLogFd = null;
+  }
+}
+
 async function ensureServices() {
-  // Ensure local IRIS intelligence backend engine daemon is running
+  if (isQuitting) return;
+  // Ensure local IRIS intelligence backend is running as a single managed child process
   const backendUp = await checkUrl(BACKEND_URL);
   if (backendUp) {
     backendStartRetryDelayMs = 30_000;
     backendNextStartAt = 0;
     return;
   }
+  if (backendProc && !backendProc.killed && backendProc.exitCode === null) {
+    // Backend child is already booting; wait for next check instead of spawning a duplicate
+    return;
+  }
   if (Date.now() < backendNextStartAt) return;
 
   backendNextStartAt = Date.now() + backendStartRetryDelayMs;
   backendStartRetryDelayMs = Math.min(backendStartRetryDelayMs * 2, 5 * 60_000);
-  log('Backend offline; attempting to start the IRIS backend daemon.');
-  const vbsScript = path.join(REPO_ROOT, 'start-mesh-silent.vbs');
-  if (fs.existsSync(vbsScript)) {
+  log('Backend offline; spawning managed IRIS backend process.');
+  const backendDir = path.join(REPO_ROOT, 'backend');
+  const pythonExe = path.join(backendDir, '.venv', 'Scripts', 'python.exe');
+  if (fs.existsSync(pythonExe)) {
     try {
-      const child = spawn('wscript.exe', [vbsScript], {
-        cwd: REPO_ROOT,
-        detached: true,
-        stdio: 'ignore',
-        windowsHide: true,
+      if (backendLogFd !== null) {
+        try { fs.closeSync(backendLogFd); } catch {}
+      }
+      backendLogFd = fs.openSync(path.join(backendDir, 'uvicorn.log'), 'a');
+      const child = spawn(
+        pythonExe,
+        ['-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', '8000', '--log-level', 'info'],
+        {
+          cwd: backendDir,
+          detached: false,
+          stdio: ['ignore', backendLogFd, backendLogFd],
+          windowsHide: true,
+        },
+      );
+      backendProc = child;
+      child.once('error', (err) => {
+        log(`Managed backend start failed: ${err.message}`);
+        if (backendProc === child) backendProc = null;
       });
-      child.once('error', (err) => log(`Backend start failed: ${err.name}`));
-      child.unref();
-      log('Spawned backend via start-mesh-silent.vbs');
+      child.once('exit', (code, signal) => {
+        log(`Managed backend exited (code=${code}, signal=${signal})`);
+        if (backendProc === child) backendProc = null;
+      });
+      log(`Spawned managed backend PID=${child.pid}`);
     } catch (err) {
-      log(`Backend start failed: ${err.name}`);
+      log(`Managed backend start failed: ${err.message}`);
     }
   } else {
-    log('Backend start script is unavailable.');
+    log('Backend Python executable is unavailable: ' + pythonExe);
   }
 }
 
@@ -202,8 +249,12 @@ function createWindow() {
   Menu.setApplicationMenu(null);
 
   mainWindow.once('ready-to-show', () => {
-    mainWindow.show();
-    mainWindow.focus();
+    if (!START_HIDDEN) {
+      mainWindow.show();
+      mainWindow.focus();
+    } else {
+      log('Started with --hidden: keeping window in system tray.');
+    }
   });
 
   mainWindow.webContents.on('render-process-gone', (_event, details) => {
@@ -223,13 +274,15 @@ function createWindow() {
     }, 800);
   });
 
-  // Safety fallback: ensure window is displayed within 500ms
-  setTimeout(() => {
-    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
-      mainWindow.show();
-      mainWindow.focus();
-    }
-  }, 500);
+  // Safety fallback: ensure window is displayed within 500ms (unless started --hidden in tray)
+  if (!START_HIDDEN) {
+    setTimeout(() => {
+      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+        mainWindow.show();
+        mainWindow.focus();
+      }
+    }, 500);
+  }
 
   mainWindow.on('close', (event) => {
     if (!isQuitting) {
@@ -840,6 +893,7 @@ app.on('before-quit', () => {
     wakeStreamReq = null;
   }
   clearTimeout(rendererRecoveryResetTimer);
+  stopBackend();
 });
 
 app.on('will-quit', () => {

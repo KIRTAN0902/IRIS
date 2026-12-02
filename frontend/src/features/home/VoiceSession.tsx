@@ -93,9 +93,8 @@ export function VoiceSessionProvider({ children }: { children: ReactNode }) {
       void refreshStatus();
       const cmd = (msg.command_text || "").trim();
       if (cmd) {
-        void onUtteranceRef.current(cmd).finally(() => {
-          void voiceApi.setWakeWordState("standby", "wake_command_completed").catch(() => undefined);
-        });
+        // Route "Hey IRIS <command>" straight through Gemini Live for sub-2s voice reply + async tool dispatch
+        void voiceStartRef.current(cmd);
       } else if (voicePhaseRef.current === "off") {
         void voiceStartRef.current();
       }

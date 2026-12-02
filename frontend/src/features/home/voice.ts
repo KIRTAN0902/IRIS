@@ -13,6 +13,74 @@ import { launchPhoneApp } from "@/lib/appLauncher";
 
 export type VoicePhase = "off" | "starting" | "listening" | "paused" | "transcribing" | "thinking" | "speaking";
 
+export type VoiceEngineMode = "IDLE" | "LIVE" | "STREAM_TTS" | "LOCAL_KOKORO" | "BROWSER";
+
+export const VOICE_ENGINE_LABELS: Record<VoiceEngineMode, string> = {
+  IDLE: "",
+  LIVE: "Live Audio",
+  STREAM_TTS: "Neural TTS",
+  LOCAL_KOKORO: "Offline Neural",
+  BROWSER: "Browser Fallback",
+};
+
+export const VOICE_NAME_STORAGE_KEY = "iris_voice_name";
+
+export function getSavedVoiceName(): string | undefined {
+  try {
+    const v = localStorage.getItem(VOICE_NAME_STORAGE_KEY)?.trim();
+    return v || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function setSavedVoiceName(name: string): void {
+  try {
+    if (name.trim()) localStorage.setItem(VOICE_NAME_STORAGE_KEY, name.trim());
+    else localStorage.removeItem(VOICE_NAME_STORAGE_KEY);
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
+const LIVE_INPUT_SAMPLE_RATE = 16000;
+/** AudioWorklet processor source: downsamples mic frames to 16 kHz mono Int16 PCM (~32 ms chunks). */
+const PCM16_WORKLET_CODE = `
+class IrisPcm16CaptureProcessor extends AudioWorkletProcessor {
+  constructor(options) {
+    super();
+    this.targetRate = (options && options.processorOptions && options.processorOptions.targetRate) || 16000;
+    this.chunkSamples = (options && options.processorOptions && options.processorOptions.chunkSamples) || 512;
+    this.buffer = new Int16Array(this.chunkSamples);
+    this.offset = 0;
+  }
+  process(inputs) {
+    const input = inputs && inputs[0] && inputs[0][0];
+    if (!input || input.length === 0) return true;
+    let sumSq = 0;
+    for (let i = 0; i < input.length; i++) sumSq += input[i] * input[i];
+    const rms = Math.sqrt(sumSq / input.length);
+    const ratio = sampleRate / this.targetRate;
+    const outLen = Math.max(1, Math.round(input.length / ratio));
+    for (let o = 0; o < outLen; o++) {
+      const start = Math.floor(o * ratio);
+      const end = Math.min(input.length, Math.max(start + 1, Math.floor((o + 1) * ratio)));
+      let acc = 0;
+      for (let j = start; j < end; j++) acc += input[j];
+      const s = Math.max(-1, Math.min(1, acc / (end - start)));
+      this.buffer[this.offset++] = s < 0 ? s * 0x8000 : s * 0x7fff;
+      if (this.offset >= this.chunkSamples) {
+        const out = this.buffer.slice(0, this.offset);
+        this.port.postMessage({ pcm: out.buffer, rms, chunkMs: (this.offset / this.targetRate) * 1000 }, [out.buffer]);
+        this.offset = 0;
+      }
+    }
+    return true;
+  }
+}
+registerProcessor("iris-pcm16-capture", IrisPcm16CaptureProcessor);
+`;
+
 /** The phone's fallback recognizer: Hindi also picks up English words. */
 const FALLBACK_LANG = "hi-IN";
 /** A pause this long ends what the user is saying. */
@@ -22,8 +90,8 @@ const NO_SPEECH_MS = 9000;
 const MAX_UTTERANCE_MS = 30_000;
 /** After a provider rate limit, use the phone's voice for this long. */
 const TTS_COOLDOWN_MS = 60_000;
-/** Don't wait longer than this for the voice model; the phone's voice is instant. */
-const TTS_WAIT_MS = 7000;
+/** Wait long enough for cloud neural TTS or cold local Kokoro before falling back to browser speechSynthesis. */
+const TTS_WAIT_MS = 15_000;
 /** Talking over IRIS for this long interrupts it. */
 const BARGE_IN_MS = 450;
 /** Ignore the start of IRIS's reply, when its own voice is loudest in the mic. */
@@ -40,11 +108,17 @@ function recognizerClass(): (new () => Recognizer) | null {
 }
 const canRecord = () => typeof MediaRecorder !== "undefined" && !!navigator.mediaDevices?.getUserMedia;
 
-function getVoiceLiveWsUrl(): string {
+function getVoiceLiveWsUrl(inputRate = LIVE_INPUT_SAMPLE_RATE): string {
+  const params = new URLSearchParams({ input_rate: String(inputRate) });
+  const savedVoice = getSavedVoiceName();
+  if (savedVoice) params.set("voice", savedVoice);
+  const qs = params.toString();
+
   const base = import.meta.env.VITE_API_URL?.replace(/\/+$/, "");
   if (base && base.startsWith("http")) {
     const wsBase = base.replace(/^http/, "ws");
-    return wsBase.endsWith("/api") ? `${wsBase}/voice/live` : `${wsBase}/api/voice/live`;
+    const root = wsBase.endsWith("/api") ? `${wsBase}/voice/live` : `${wsBase}/api/voice/live`;
+    return `${root}?${qs}`;
   }
   if (
     typeof window !== "undefined" &&
@@ -53,11 +127,11 @@ function getVoiceLiveWsUrl(): string {
       !window.location.host ||
       window.location.host === "app")
   ) {
-    return "ws://127.0.0.1:8000/api/voice/live";
+    return `ws://127.0.0.1:8000/api/voice/live?${qs}`;
   }
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
   const apiPath = base ? (base.endsWith("/api") ? base : `${base}/api`) : "/api";
-  return `${proto}//${window.location.host}${apiPath}/voice/live`;
+  return `${proto}//${window.location.host}${apiPath}/voice/live?${qs}`;
 }
 
 function floatTo16BitPCM(float32Array: Float32Array): Int16Array {
@@ -69,10 +143,10 @@ function floatTo16BitPCM(float32Array: Float32Array): Int16Array {
   return pcm16;
 }
 
-function downsampleTo24k(input: Float32Array, inputRate: number): Float32Array {
-  if (inputRate === 24000) return input;
-  const ratio = inputRate / 24000;
-  const newLength = Math.round(input.length / ratio);
+function downsampleTo16k(input: Float32Array, inputRate: number): Float32Array {
+  if (inputRate === LIVE_INPUT_SAMPLE_RATE) return input;
+  const ratio = inputRate / LIVE_INPUT_SAMPLE_RATE;
+  const newLength = Math.max(1, Math.round(input.length / ratio));
   const result = new Float32Array(newLength);
   let offsetResult = 0;
   let offsetInput = 0;
@@ -105,8 +179,9 @@ interface Session {
   ctx: AudioContext | null;
   analyser: AnalyserNode | null;
   stream: MediaStream | null;
-  processor?: ScriptProcessorNode | null;
+  processor?: AudioNode | null;
   muteGain?: GainNode | null;
+  workletUrl?: string | null;
   /** Latest microphone loudness (RMS) while recording. */
   level: number;
   /** The room's background loudness, learned while listening. */
@@ -123,6 +198,8 @@ interface Session {
 
 export function useVoiceConversation(onUtterance: (text: string) => Promise<string | null>) {
   const [phase, setPhase] = useState<VoicePhase>("off");
+  const [engineMode, setEngineMode] = useState<VoiceEngineMode>("IDLE");
+  const [lastLatencyMs, setLastLatencyMs] = useState<number | null>(null);
   const [heard, setHeard] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
   /** What IRIS is saying right now (shown as a caption). */
@@ -148,10 +225,15 @@ export function useVoiceConversation(onUtterance: (text: string) => Promise<stri
     }
     s.processor?.disconnect();
     s.muteGain?.disconnect();
+    if (s.workletUrl) {
+      URL.revokeObjectURL(s.workletUrl);
+      s.workletUrl = null;
+    }
     s.stream?.getTracks().forEach((t) => t.stop());
     s.ctx?.close().catch(() => {});
     session.current = null;
     setPhase("off");
+    setEngineMode("IDLE");
   }, []);
 
   useEffect(() => end, [end]);
@@ -396,31 +478,49 @@ export function useVoiceConversation(onUtterance: (text: string) => Promise<stri
   const speak = async (s: Session, text: string) => {
     s.lastSaid = text;
     const rateLimited = (err: unknown) => err instanceof ApiError && err.status === 429;
+    const savedVoice = getSavedVoiceName();
+    const startedAt = performance.now();
 
-    // 1. Streamed: starts playing while the rest of the audio is generated.
+    // 1. Streamed neural TTS (Gemini Flash Lite/Flash TTS -> automatic backend Kokoro-82M fallback).
     if (s.ttsServer && s.ttsStream && s.ctx && Date.now() > s.ttsBlockedUntil) {
       try {
-        const response = await withTimeout(voiceApi.speakStream(text), TTS_WAIT_MS);
+        const response = await withTimeout(voiceApi.speakStream(text, savedVoice), TTS_WAIT_MS);
+        const engineHdr = (response.headers.get("X-Voice-Engine") || "").toUpperCase();
+        const mode: VoiceEngineMode = engineHdr === "LOCAL_KOKORO" ? "LOCAL_KOKORO" : "STREAM_TTS";
+        setEngineMode(mode);
+        const firstAudioMs = Math.round(performance.now() - startedAt);
+        setLastLatencyMs(firstAudioMs);
+        console.info(`[IRIS Voice] speakStream engine=${mode} model=${response.headers.get("X-Voice-Model") || "unknown"} first_audio_ms=${firstAudioMs}`);
         if (s.active) await playPcm(s, response, Number(response.headers.get("X-Sample-Rate")) || 24000);
         return;
       } catch (err) {
+        console.warn("[IRIS Voice] Stream TTS failed:", err);
         if (rateLimited(err)) s.ttsBlockedUntil = Date.now() + TTS_COOLDOWN_MS;
         else if (err instanceof ApiError) s.ttsStream = false; // provider can't stream: use whole clips
       }
     }
-    // 2. Whole clip.
+    // 2. Whole clip neural TTS.
     if (s.ttsServer && !s.ttsStream && Date.now() > s.ttsBlockedUntil) {
       try {
-        const audio = await withTimeout(voiceApi.speak(text), TTS_WAIT_MS);
+        const audio = await withTimeout(voiceApi.speak(text, savedVoice), TTS_WAIT_MS);
+        setEngineMode("STREAM_TTS");
+        const firstAudioMs = Math.round(performance.now() - startedAt);
+        setLastLatencyMs(firstAudioMs);
+        console.info(`[IRIS Voice] speak clip first_audio_ms=${firstAudioMs}`);
         if (s.active) await play(s, audio);
         return;
       } catch (err) {
+        console.warn("[IRIS Voice] Clip TTS failed:", err);
         if (rateLimited(err)) s.ttsBlockedUntil = Date.now() + TTS_COOLDOWN_MS;
         else if (err instanceof ApiError && err.code === "VOICE_UNAVAILABLE") s.ttsServer = false;
       }
     }
-    // 3. The phone's own voice.
-    if (s.active) await speakWithPhone(s, text);
+    // 3. Last resort: browser speechSynthesis — never silent, always surfaced in UI + logs.
+    if (s.active) {
+      setEngineMode("BROWSER");
+      console.warn("[IRIS Voice] Falling back to browser speechSynthesis (backend TTS unavailable).");
+      await speakWithPhone(s, text);
+    }
   };
 
   // --- full-duplex live websocket ------------------------------------------------
@@ -503,8 +603,13 @@ export function useVoiceConversation(onUtterance: (text: string) => Promise<stri
         }
       };
 
+      let lastSpeechActiveTs = 0;
+      let awaitingFirstAudio = false;
+
       s.finish = () => {
         if (ws.readyState === WebSocket.OPEN) {
+          lastSpeechActiveTs = performance.now();
+          awaitingFirstAudio = true;
           ws.send(JSON.stringify({ type: "end_of_turn" }));
         }
       };
@@ -515,60 +620,98 @@ export function useVoiceConversation(onUtterance: (text: string) => Promise<stri
           ws.close();
           return;
         }
-        try {
-          const source = ctx.createMediaStreamSource(s.stream);
-          const processor = ctx.createScriptProcessor(4096, 1, 1);
-          const muteGain = ctx.createGain();
-          muteGain.gain.value = 0;
+        void (async () => {
+          try {
+            const source = ctx.createMediaStreamSource(s.stream!);
+            const muteGain = ctx.createGain();
+            muteGain.gain.value = 0;
+            s.muteGain = muteGain;
 
-          s.processor = processor;
-          s.muteGain = muteGain;
+            let loudMs = 0;
+            const handleFrame = (pcmBuffer: ArrayBuffer, rms: number, chunkMs: number) => {
+              if (!s.active || s.paused || ws.readyState !== WebSocket.OPEN) {
+                s.level = 0;
+                return;
+              }
+              s.level = rms;
+              const speechGate = Math.max(0.018, s.floor * 2.4);
 
-          let loudMs = 0;
-          processor.onaudioprocess = (e) => {
-            if (!s.active || s.paused || ws.readyState !== WebSocket.OPEN) {
-              s.level = 0;
-              return;
-            }
-            const input = e.inputBuffer.getChannelData(0);
-            const chunkMs = (input.length / (ctx.sampleRate || 48000)) * 1000;
-            let sum = 0;
-            for (let i = 0; i < input.length; i++) sum += input[i] * input[i];
-            const rms = Math.sqrt(sum / input.length);
-            s.level = rms;
-
-            // Barge-in detection while IRIS is speaking
-            if (activeSources.length > 0) {
-              if (rms > Math.max(0.08, s.floor * 4)) {
-                loudMs += chunkMs;
-                if (loudMs >= BARGE_IN_MS) {
-                  s.bargedIn = true;
-                  s.interrupt?.();
+              // Barge-in detection while IRIS is speaking
+              if (activeSources.length > 0) {
+                if (rms > Math.max(0.08, s.floor * 4)) {
+                  loudMs += chunkMs;
+                  if (loudMs >= BARGE_IN_MS) {
+                    s.bargedIn = true;
+                    s.interrupt?.();
+                    loudMs = 0;
+                  }
+                } else {
                   loudMs = 0;
                 }
               } else {
                 loudMs = 0;
+                if (rms > speechGate) {
+                  lastSpeechActiveTs = performance.now();
+                  awaitingFirstAudio = true;
+                } else {
+                  s.floor = s.floor * 0.98 + rms * 0.02;
+                }
+                ws.send(pcmBuffer);
               }
-            } else {
-              loudMs = 0;
-              s.floor = s.floor * 0.98 + rms * 0.02;
-              // Stream PCM chunk to Gemini Live WebSocket
-              const downsampled = downsampleTo24k(input, ctx.sampleRate);
-              const pcm16 = floatTo16BitPCM(downsampled);
-              ws.send(pcm16.buffer);
-            }
-          };
+            };
 
-          source.connect(processor);
-          processor.connect(muteGain);
-          muteGain.connect(ctx.destination);
-        } catch {
-          ws.close();
-        }
+            if (ctx.audioWorklet && typeof AudioWorkletNode !== "undefined") {
+              const workletBlob = new Blob([PCM16_WORKLET_CODE], { type: "application/javascript" });
+              const workletUrl = URL.createObjectURL(workletBlob);
+              s.workletUrl = workletUrl;
+              await ctx.audioWorklet.addModule(workletUrl);
+              if (!s.active || ws.readyState !== WebSocket.OPEN) return;
+              const workletNode = new AudioWorkletNode(ctx, "iris-pcm16-capture", {
+                numberOfInputs: 1,
+                numberOfOutputs: 1,
+                channelCount: 1,
+                processorOptions: { targetRate: LIVE_INPUT_SAMPLE_RATE, chunkSamples: 512 },
+              });
+              workletNode.port.onmessage = (ev: MessageEvent<{ pcm: ArrayBuffer; rms: number; chunkMs: number }>) => {
+                if (ev.data?.pcm) handleFrame(ev.data.pcm, ev.data.rms, ev.data.chunkMs);
+              };
+              s.processor = workletNode;
+              source.connect(workletNode);
+              workletNode.connect(muteGain);
+              muteGain.connect(ctx.destination);
+            } else {
+              // Fallback for environments without AudioWorklet (small 1024-sample buffer ~21ms @ 48kHz)
+              const processor = ctx.createScriptProcessor(1024, 1, 1);
+              s.processor = processor;
+              processor.onaudioprocess = (e) => {
+                const input = e.inputBuffer.getChannelData(0);
+                const chunkMs = (input.length / (ctx.sampleRate || 48000)) * 1000;
+                let sum = 0;
+                for (let i = 0; i < input.length; i++) sum += input[i] * input[i];
+                const rms = Math.sqrt(sum / input.length);
+                const downsampled = downsampleTo16k(input, ctx.sampleRate);
+                const pcm16 = floatTo16BitPCM(downsampled);
+                handleFrame(pcm16.buffer as ArrayBuffer, rms, chunkMs);
+              };
+              source.connect(processor);
+              processor.connect(muteGain);
+              muteGain.connect(ctx.destination);
+            }
+          } catch (err) {
+            console.warn("[IRIS Voice] Live audio capture init failed:", err);
+            ws.close();
+          }
+        })();
       };
 
       ws.onmessage = (e) => {
         if (e.data instanceof ArrayBuffer) {
+          if (awaitingFirstAudio && lastSpeechActiveTs > 0) {
+            const latency = Math.round(performance.now() - lastSpeechActiveTs);
+            awaitingFirstAudio = false;
+            setLastLatencyMs(latency);
+            console.info(`[IRIS Voice] turn_end_to_first_audio_ms=${latency} engine=LIVE`);
+          }
           setPhase("speaking");
           playChunk(e.data, 24000);
           return;
@@ -580,9 +723,13 @@ export function useVoiceConversation(onUtterance: (text: string) => Promise<stri
               if (!resolved) {
                 resolved = true;
                 s.live = true;
+                setEngineMode("LIVE");
                 setPhase("listening");
+                console.info(`[IRIS Voice] Connected to Gemini Live model=${data.model} voice=${data.voice} input_rate=${data.input_rate || LIVE_INPUT_SAMPLE_RATE}`);
                 resolve(true);
               }
+            } else if (data.type === "input_transcript" && data.text) {
+              setHeard((prev) => (prev ? `${prev} ${data.text}`.trim() : String(data.text)));
             } else if (data.type === "launch_mobile_app" && data.app) {
               void launchPhoneApp(data.app);
             } else if (data.type === "request_screen_capture") {
@@ -652,7 +799,9 @@ export function useVoiceConversation(onUtterance: (text: string) => Promise<stri
           resolved = true;
           resolve(false);
         } else if (s.active) {
+          console.warn("[IRIS Voice] Gemini Live WS closed unexpectedly; falling back to turn-based voice pipeline.");
           s.live = false;
+          setEngineMode(s.ttsServer ? "STREAM_TTS" : "BROWSER");
           s.processor?.disconnect();
           s.muteGain?.disconnect();
           s.processor = null;
@@ -712,8 +861,15 @@ export function useVoiceConversation(onUtterance: (text: string) => Promise<stri
     }
   };
 
-  const start = useCallback(async () => {
-    if (session.current) return;
+  const start = useCallback(async (initialCommand?: string) => {
+    const trimmedCmd = (initialCommand || "").trim();
+    if (session.current) {
+      if (trimmedCmd && session.current.live && session.current.ws?.readyState === WebSocket.OPEN) {
+        setHeard(trimmedCmd);
+        session.current.ws.send(JSON.stringify({ type: "text", text: trimmedCmd }));
+      }
+      return;
+    }
     // Unlock audio playback while we're still inside the user's tap.
     const audio = new Audio(silentWavUrl());
     audio.play().catch(() => {});
@@ -740,7 +896,7 @@ export function useVoiceConversation(onUtterance: (text: string) => Promise<stri
     };
     session.current = s;
     setNotice(null);
-    setHeard("");
+    setHeard(trimmedCmd);
     setPhase("starting");
 
     statusRequest ??= voiceApi.status().catch(() => {
@@ -776,10 +932,28 @@ export function useVoiceConversation(onUtterance: (text: string) => Promise<stri
 
     if (s.active && status?.live?.enabled && s.stream && ctx) {
       const liveOk = await connectLive(s);
-      if (liveOk) return;
+      if (liveOk) {
+        if (trimmedCmd && s.ws && s.ws.readyState === WebSocket.OPEN) {
+          setHeard(trimmedCmd);
+          s.ws.send(JSON.stringify({ type: "text", text: trimmedCmd }));
+        }
+        return;
+      }
     }
 
-    if (s.active) void converse(s);
+    if (s.active) {
+      if (trimmedCmd) {
+        setPhase("thinking");
+        const reply = await onUtteranceRef.current(trimmedCmd);
+        if (s.active && reply) {
+          const spoken = toSpeech(reply);
+          setSaid(spoken);
+          setPhase("speaking");
+          await speak(s, spoken);
+        }
+      }
+      if (s.active) void converse(s);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [end]);
 
@@ -834,7 +1008,20 @@ export function useVoiceConversation(onUtterance: (text: string) => Promise<stri
     }
   }, []);
 
-  return { phase, heard, said, notice, level, start, end, tap, captureScreen, dismissNotice: () => setNotice(null) };
+  return {
+    phase,
+    engineMode,
+    lastLatencyMs,
+    heard,
+    said,
+    notice,
+    level,
+    start,
+    end,
+    tap,
+    captureScreen,
+    dismissNotice: () => setNotice(null),
+  };
 }
 
 /** Plain, speakable text: no markdown, and short enough to read aloud. */

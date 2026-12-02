@@ -320,8 +320,21 @@ export const chatApi = {
 
 export interface VoiceStatus {
   stt: { enabled: boolean; provider: string | null; model: string | null };
-  tts: { enabled: boolean; provider: string | null; model: string | null };
-  live?: { enabled: boolean; model: string | null; voice: string | null };
+  tts: {
+    enabled: boolean;
+    provider: string | null;
+    model: string | null;
+    voice?: string | null;
+    kokoro_available?: boolean;
+  };
+  live?: {
+    enabled: boolean;
+    model: string | null;
+    voice: string | null;
+    language?: string | null;
+    supported_languages?: string[];
+    supported_voices?: string[];
+  };
 }
 
 export interface MicrophoneDevice {
@@ -360,9 +373,9 @@ export interface WakeWordStatus {
 export const voiceApi = {
   status: () => api.get<VoiceStatus>("/voice/status"),
   transcribe: (audio: Blob) => api.postBlob<{ text: string }>("/voice/transcribe", audio),
-  speak: (text: string) => api.postForBlob("/voice/speak", { text }),
+  speak: (text: string, voice?: string) => api.postForBlob("/voice/speak", voice ? { text, voice } : { text }),
   /** Raw 16-bit mono PCM streamed as it is generated; rate in the X-Sample-Rate header. */
-  speakStream: (text: string) => api.postForStream("/voice/speak/stream", { text }),
+  speakStream: (text: string, voice?: string) => api.postForStream("/voice/speak/stream", voice ? { text, voice } : { text }),
   wakeWordStatus: () => api.get<WakeWordStatus>("/voice/wake-word/status"),
   configureWakeWord: (payload: {
     enabled?: boolean;
