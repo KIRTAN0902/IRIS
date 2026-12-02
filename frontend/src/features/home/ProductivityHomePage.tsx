@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import {
   AlertCircle,
   ArrowRight,
@@ -33,12 +34,53 @@ import {
 } from "@/hooks/queries";
 import { useFocusStore } from "@/stores";
 import { useLensStore } from "@/stores/lensStore";
+import { useVoiceSession } from "@/features/home/VoiceSession";
 import { cn } from "@/lib/format";
 
 export function ProductivityHomePage() {
   const navigate = useNavigate();
+  const activeLens = useLensStore((s) => s.activeLens);
+  const settingsOpen = useLensStore((s) => s.settingsOpen);
+  const historyDrawerOpen = useLensStore((s) => s.historyDrawerOpen);
   const setActiveLens = useLensStore((s) => s.setActiveLens);
   const setHorizonTab = useLensStore((s) => s.setHorizonTab);
+  const voice = useVoiceSession();
+
+  // Spacebar toggles voice listening on/off strictly on the Home screen
+  useEffect(() => {
+    if (activeLens !== "home") return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code !== "Space" || e.repeat || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) {
+        return;
+      }
+      if (settingsOpen || historyDrawerOpen) return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (activeEl) {
+        const tag = activeEl.tagName;
+        if (
+          tag === "INPUT" ||
+          tag === "TEXTAREA" ||
+          tag === "SELECT" ||
+          tag === "BUTTON" ||
+          tag === "A" ||
+          activeEl.isContentEditable ||
+          activeEl.getAttribute("contenteditable") === "true" ||
+          activeEl.closest('[role="dialog"], [aria-modal="true"]')
+        ) {
+          return;
+        }
+      }
+      if (document.querySelector('[role="dialog"], [aria-modal="true"]')) return;
+      e.preventDefault();
+      if (voice.phase === "off") {
+        void voice.start();
+      } else {
+        voice.end();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [activeLens, settingsOpen, historyDrawerOpen, voice]);
 
   const situation = useSituation();
   const recommendation = useRecommendation({ use_ai: false });

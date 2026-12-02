@@ -425,6 +425,13 @@ class UnifiedVoiceBridge:
 
     # --- Tool Registration for LiveConnectConfig -----------------------------
 
+    NON_BLOCKING_TOOLS: frozenset[str] = frozenset({
+        "dispatch_autonomous_task",
+        "execute_iris_command",
+        "manage_daily_tasks",
+        "inspect_current_screen",
+    })
+
     def get_callable_tools(self) -> list[Callable[..., Any]]:
         """Returns the list of typed functions to pass into Google GenAI LiveConnectConfig."""
         return [
@@ -438,8 +445,33 @@ class UnifiedVoiceBridge:
             self.execute_iris_command,
         ]
 
+    def get_live_tools(self, client: Any = None) -> list[Any]:
+        """Build Gemini Live Tool declarations with Behavior.NON_BLOCKING on slow tools."""
+        from types import SimpleNamespace
+        from google.genai import types
+
+        api_client = getattr(client, "_api_client", None) or SimpleNamespace(vertexai=False)
+        decls = []
+        for fn in self.get_callable_tools():
+            fn_name = getattr(fn, "__name__", "")
+            behavior = (
+                types.Behavior.NON_BLOCKING
+                if (fn_name in self.NON_BLOCKING_TOOLS and hasattr(types, "Behavior"))
+                else None
+            )
+            decl = types.FunctionDeclaration.from_callable(
+                client=api_client,
+                callable=fn,
+                behavior=behavior,
+            )
+            decls.append(decl)
+        return [types.Tool(function_declarations=decls)]
+
     async def dispatch_tool_call(self, name: str, args: dict[str, Any]) -> Any:
         """Dispatches an intercepted tool call by name to the unified capability method."""
+        import time as _time
+
+        t0 = _time.perf_counter()
         tool_map: dict[str, Callable[..., Any]] = {
             "set_handsfree_mode": self.set_handsfree_mode,
             "dispatch_autonomous_task": self.dispatch_autonomous_task,
@@ -464,10 +496,27 @@ class UnifiedVoiceBridge:
         fn = tool_map.get(name)
         if not fn:
             logger.warning("Voice tool '%s' not recognized; falling back to unified supervisor", name)
-            return await self.execute_iris_command(f"{name} {args}")
+            res = await self.execute_iris_command(f"{name} {args}")
+            logger.info(
+                "[VOICE_TRACE] mode=LIVE_WS event=bridge_tool tool=%s fallback=supervisor tool_call_ms=%s",
+                name,
+                round((_time.perf_counter() - t0) * 1000.0, 1),
+            )
+            return res
 
         try:
-            return await fn(**args)
+            res = await fn(**args)
+            logger.info(
+                "[VOICE_TRACE] mode=LIVE_WS event=bridge_tool tool=%s status=ok tool_call_ms=%s",
+                name,
+                round((_time.perf_counter() - t0) * 1000.0, 1),
+            )
+            return res
         except Exception as exc:
             logger.exception("Error executing voice tool %s: %s", name, exc)
+            logger.info(
+                "[VOICE_TRACE] mode=LIVE_WS event=bridge_tool tool=%s status=error tool_call_ms=%s",
+                name,
+                round((_time.perf_counter() - t0) * 1000.0, 1),
+            )
             return f"Error executing {name}: {exc}"

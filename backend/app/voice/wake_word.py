@@ -155,7 +155,8 @@ class WakeWordService:
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
-        self._enabled: bool = os.getenv("IRIS_WAKE_WORD_ENABLED", "true").lower() in {"1", "true", "yes", "on"}
+        env_flag = os.getenv("WAKE_WORD_ENABLED", os.getenv("IRIS_WAKE_WORD_ENABLED", "false"))
+        self._enabled: bool = env_flag.lower() in {"1", "true", "yes", "on"}
         self._paused: bool = False
         self._state: WakeWordState = WakeWordState.STANDBY if self._enabled else WakeWordState.DISABLED
         self._sensitivity: float = 0.75

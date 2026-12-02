@@ -208,6 +208,31 @@ class OpenAICompatibleProvider(AIProvider):
         if fast_turn.get() and caps.fast_body:
             body.update(caps.fast_body)
         body.update(self._extra_body)
+
+        # Enforce strict model safeguards (e.g. gemini-4-hydrogen: no sampling params,
+        # strict thinking_level enum, no thinking_budget, and no low output token caps).
+        if not caps.supports_sampling_params:
+            body.pop("temperature", None)
+            body.pop("top_p", None)
+            body.pop("top_k", None)
+        if caps.valid_thinking_levels:
+            from app.ai.providers.gemini import thinking_level_override
+
+            body.pop("thinking_budget", None)
+            req_level = thinking_level_override.get() or body.get("reasoning_effort")
+            if isinstance(req_level, str):
+                norm = req_level.strip().lower()
+                if norm in {"minimal", "none"}:
+                    norm = "low"
+                if norm in caps.valid_thinking_levels:
+                    body["reasoning_effort"] = norm
+                else:
+                    body["reasoning_effort"] = "medium" if "medium" in caps.valid_thinking_levels else caps.valid_thinking_levels[0]
+            elif "reasoning_effort" not in body:
+                body["reasoning_effort"] = "medium" if "medium" in caps.valid_thinking_levels else caps.valid_thinking_levels[0]
+            cur_max = body.get(caps.max_tokens_param)
+            if cur_max is not None and int(cur_max) < 16_384:
+                body[caps.max_tokens_param] = caps.max_output_tokens
         return body
 
     def _adapt_to_rejection(self, body: dict[str, Any], error_text: str) -> bool:

@@ -45,8 +45,10 @@ class Settings(BaseSettings):
 
     # Provider-neutral model settings. These win over the legacy per-vendor
     # variables below, so switching models is only ever an .env change.
-    ai_model: str | None = "gemini-3.8-flash"
-    ai_fallback_model: str | None = "gemini-3.5-flash-lite"
+    ai_model: str | None = "gemini-4-hydrogen"
+    ai_fallback_model: str | None = "gemini-3.8-flash"
+    ai_hydrogen_thinking_level: str = "medium"
+    ai_handsfree_thinking_level: str = "low"
     ai_base_url: str | None = None
     ai_api_key: str | None = None
     ai_timeout_seconds: float | None = None
@@ -81,8 +83,11 @@ class Settings(BaseSettings):
     ai_tts_voice: str = "Aoede"
     ai_tts_kokoro_enabled: bool = True
     ai_tts_kokoro_voice: str = "af_heart"
+    ai_prefer_kokoro_first: bool = False
     ai_live_model: str = "gemini-3.8-live"
     ai_live_enabled: bool = True
+    # Offline "HEY IRIS" wake-word listener is disabled by default (zero idle mic/RAM).
+    wake_word_enabled: bool = False
     # Spoken replies stay in English (India) unless the client explicitly
     # requests another supported English variant.
     ai_voice_language: str = "en-IN"
@@ -100,8 +105,8 @@ class Settings(BaseSettings):
 
     # Gemini (AI Studio free-tier aligned)
     gemini_api_key: str | None = None
-    gemini_model: str = "gemini-3.8-flash"
-    gemini_fallback_model: str | None = "gemini-3.5-flash-lite"
+    gemini_model: str = "gemini-4-hydrogen"
+    gemini_fallback_model: str | None = "gemini-3.8-flash"
     gemini_timeout_seconds: float = 45.0
 
     # Groq Cloud (Ultra-fast LPU inference)
@@ -113,11 +118,11 @@ class Settings(BaseSettings):
     # Multi-Agent Routing & System 1 Decision Router (Jev alternative)
     ai_multi_agent_enabled: bool = True
     ai_router_model: str = "gemini:gemini-3.5-flash-lite"
-    ai_orchestrator_model: str = "gemini:gemini-3.8-flash"
-    ai_operator_model: str = "gemini:gemini-3.8-flash"
-    ai_planner_model: str = "gemini:gemini-3.8-flash"
+    ai_orchestrator_model: str = "gemini:gemini-4-hydrogen"
+    ai_operator_model: str = "gemini:gemini-4-hydrogen"
+    ai_planner_model: str = "gemini:gemini-4-hydrogen"
     ai_scribe_model: str = "gemini:gemini-3.5-flash-lite"
-    ai_bubba_model: str = "gemini:gemini-3.8-flash"
+    ai_bubba_model: str = "gemini:gemini-4-hydrogen"
     ai_notification_model: str = "gemini:gemini-3.5-flash-lite"
     ai_vision_model: str = "gemini:gemini-3.1-flash-lite"
 

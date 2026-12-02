@@ -314,7 +314,7 @@ def test_gemini_enabled_property():
     p_enabled = GeminiProvider(api_key="fake-gemini-key")
     assert p_enabled.enabled is True
     assert p_enabled.name == "gemini"
-    assert p_enabled.model == "gemini-3.8-flash"
+    assert p_enabled.model == "gemini-4-hydrogen"
 
 
 @pytest.mark.asyncio

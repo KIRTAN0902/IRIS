@@ -39,29 +39,68 @@ T = TypeVar("T", bound=BaseModel)
 
 GEMINI_OPENAI_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 
-# Free context caching on Gemini AI Studio (gemini-3.8-flash).
+# Free context caching on Gemini AI Studio (gemini-3.8-flash only; gemini-4-hydrogen uses implicit prefix caching).
 _CONTEXT_CACHE_MIN_CHARS = 8192
 _CONTEXT_CACHE_MAX_ENTRIES = 16
 _CONTEXT_CACHE_SUPPORTED_MODELS = ("gemini-3.8-flash",)
 
+_HYDROGEN_VALID_THINKING_LEVELS = ("low", "medium", "high", "xhigh")
+_HYDROGEN_MIN_OUTPUT_TOKENS = 16_384
+_HYDROGEN_MAX_OUTPUT_TOKENS = 65_536
+_PAID_ONLY_GEMINI_MODELS = ("gemini-4-argon", "gemini-4-carbon", "gemini-4-neon")
+
 active_turn_backend: ContextVar[OpenAICompatibleProvider | None] = ContextVar(
     "active_turn_backend", default=None
 )
+thinking_level_override: ContextVar[str | None] = ContextVar(
+    "thinking_level_override", default=None
+)
+
+
+def is_gemini_4_hydrogen(model_name: str | None) -> bool:
+    clean = (model_name or "").replace("models/", "").strip().lower()
+    return clean == "gemini-4-hydrogen" or clean.startswith("gemini-4-hydrogen-")
+
+
+def is_paid_only_gemini_model(model_name: str | None) -> bool:
+    """Block paid-only Gemini 4 / Pro-Preview models on Google Developer free-tier routing."""
+    clean = (model_name or "").replace("models/", "").strip().lower()
+    if not clean or is_gemini_4_hydrogen(clean):
+        return False
+    if "pro-preview" in clean:
+        return True
+    return any(clean == blocked or clean.startswith(f"{blocked}-") for blocked in _PAID_ONLY_GEMINI_MODELS)
+
+
+def normalize_hydrogen_thinking_level(level: str | None, *, default: str | None = None) -> str:
+    """Return a valid gemini-4-hydrogen thinking_level ('low', 'medium', 'high', 'xhigh')."""
+    fallback = (default or getattr(settings, "ai_hydrogen_thinking_level", "medium") or "medium").strip().lower()
+    if fallback not in _HYDROGEN_VALID_THINKING_LEVELS:
+        fallback = "medium"
+    raw = (level or "").strip().lower()
+    if not raw:
+        return fallback
+    if raw in {"minimal", "none"}:
+        return "low"
+    if raw in _HYDROGEN_VALID_THINKING_LEVELS:
+        return raw
+    return fallback
 
 
 class GeminiProvider(AIProvider):
     """AIProvider implementation for Google Gemini.
 
     Structured output uses the native SDK (server-side schema enforcement +
-    optional free context caching on gemini-3.8-flash); multi-turn chat and
-    tool calling go through Gemini's OpenAI-compatible endpoint so the agent
-    harness can drive Gemini like any other model.
+    optional free context caching on gemini-3.8-flash; implicit prefix caching
+    on gemini-4-hydrogen); multi-turn chat and tool calling go through Gemini's
+    OpenAI-compatible endpoint so the agent harness can drive Gemini like any
+    other model while preserving thought_signature across tool turns.
     """
 
     def __init__(
         self,
         api_key: str | None = None,
-        model: str = "gemini-3.8-flash",
+        model: str = "gemini-4-hydrogen",
         fallback_model: str | None = None,
         timeout_seconds: float = 45.0,
         *,
@@ -69,8 +108,20 @@ class GeminiProvider(AIProvider):
         **chat_kwargs: Any,
     ):
         self._api_key = api_key or ""
-        self._model = model or "gemini-3.8-flash"
+        self._model = model or "gemini-4-hydrogen"
+        if is_paid_only_gemini_model(self._model):
+            raise AIConfigurationError(
+                f"Model '{self._model}' is blocked on Google Developer free-tier routing. "
+                "Use 'gemini-4-hydrogen' or 'gemini-3.8-flash' instead.",
+                provider="gemini",
+            )
         self._fallback_model = fallback_model if (fallback_model and fallback_model != self._model) else None
+        if self._fallback_model and is_paid_only_gemini_model(self._fallback_model):
+            logger.warning(
+                "Blocked paid-only fallback model '%s'; substituting 'gemini-3.8-flash'.",
+                self._fallback_model,
+            )
+            self._fallback_model = "gemini-3.8-flash" if self._model != "gemini-3.8-flash" else "gemini-3.5-flash-lite"
         self._timeout = timeout_seconds
         self._client = None
         self._context_caches: dict[str, tuple[str, float]] = {}
@@ -84,16 +135,32 @@ class GeminiProvider(AIProvider):
             self._api_key and settings.gemini_api_key and self._api_key == settings.gemini_api_key
         )
         has_fallback_chain = bool(self._fallback_model or is_live_key)
-        primary_kwargs = dict(chat_kwargs)
-        if has_fallback_chain:
-            if (primary_kwargs.get("max_retries") or 0) > 1:
-                primary_kwargs["max_retries"] = 1
-            primary_kwargs.setdefault("fast_fail_on_429", True)
-        if is_live_key and "gemma" not in chat_model.lower():
-            primary_kwargs["extra_body"] = {
-                "reasoning_effort": "none",
-                **(primary_kwargs.get("extra_body") or {}),
-            }
+
+        def _prepare_backend_kwargs(target_model: str, base_kwargs: dict[str, Any], *, fast_fail: bool) -> dict[str, Any]:
+            kw = dict(base_kwargs)
+            if (kw.get("max_retries") or 0) > 1:
+                kw["max_retries"] = 1
+            if fast_fail:
+                kw.setdefault("fast_fail_on_429", True)
+            extra = dict(kw.get("extra_body") or {})
+            if is_gemini_4_hydrogen(target_model):
+                kw.pop("temperature", None)
+                extra.pop("temperature", None)
+                extra.pop("top_p", None)
+                extra.pop("top_k", None)
+                extra.pop("thinking_budget", None)
+                extra["reasoning_effort"] = normalize_hydrogen_thinking_level(extra.get("reasoning_effort"))
+                if kw.get("max_tokens") is not None and int(kw["max_tokens"]) < _HYDROGEN_MIN_OUTPUT_TOKENS:
+                    kw["max_tokens"] = _HYDROGEN_MAX_OUTPUT_TOKENS
+                kw["extra_body"] = extra
+            elif is_live_key and "gemma" not in target_model.lower():
+                kw["extra_body"] = {
+                    "reasoning_effort": "none",
+                    **extra,
+                }
+            return kw
+
+        primary_kwargs = _prepare_backend_kwargs(self._model, chat_kwargs, fast_fail=has_fallback_chain)
         per_attempt_timeout = min(timeout_seconds, 22.0) if self._fallback_model else timeout_seconds
         self._chat_backend = OpenAICompatibleProvider(
             name="gemini",
@@ -111,16 +178,7 @@ class GeminiProvider(AIProvider):
                 if self._fallback_model.startswith("gemma-") and not self._fallback_model.startswith("models/")
                 else self._fallback_model
             )
-            fb_kwargs = dict(chat_kwargs)
-            if (fb_kwargs.get("max_retries") or 0) > 1:
-                fb_kwargs["max_retries"] = 1
-            if is_live_key:
-                fb_kwargs.setdefault("fast_fail_on_429", True)
-            if is_live_key and "gemma" not in fallback_chat_model.lower():
-                fb_kwargs["extra_body"] = {
-                    "reasoning_effort": "none",
-                    **(fb_kwargs.get("extra_body") or {}),
-                }
+            fb_kwargs = _prepare_backend_kwargs(self._fallback_model, chat_kwargs, fast_fail=is_live_key)
             self._fallback_chat_backend = OpenAICompatibleProvider(
                 name="gemini",
                 label="Gemini",
@@ -142,7 +200,7 @@ class GeminiProvider(AIProvider):
             }
             free_tier_candidates = [
                 cand
-                for cand in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.8-flash")
+                for cand in ("gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
                 if cand not in seen_models
             ]
             for idx, cand in enumerate(free_tier_candidates):
@@ -385,6 +443,9 @@ class GeminiProvider(AIProvider):
             if not settings.ai_context_cache_enabled or len(system) < _CONTEXT_CACHE_MIN_CHARS:
                 return None
             clean_m = model_to_use.replace("models/", "").lower()
+            # gemini-4-hydrogen (and gemini-4-*) relies on automatic implicit prefix caching.
+            if is_gemini_4_hydrogen(clean_m) or clean_m.startswith("gemini-4-"):
+                return None
             if not any(clean_m.startswith(m) for m in _CONTEXT_CACHE_SUPPORTED_MODELS):
                 return None
             caches_api = getattr(client, "caches", None)
@@ -427,10 +488,16 @@ class GeminiProvider(AIProvider):
             )
             cached_name = _maybe_get_context_cache(normalized_model)
             config_kwargs: dict[str, Any] = {
-                "temperature": self._caps.structured_temperature,
                 "response_mime_type": "application/json",
                 "response_schema": clean_response_schema,
             }
+            if is_gemini_4_hydrogen(normalized_model):
+                resolved_level = normalize_hydrogen_thinking_level(thinking_level_override.get())
+                if hasattr(types, "ThinkingConfig"):
+                    config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=resolved_level)
+                config_kwargs["max_output_tokens"] = _HYDROGEN_MAX_OUTPUT_TOKENS
+            else:
+                config_kwargs["temperature"] = self._caps.structured_temperature
             if cached_name:
                 config_kwargs["cached_content"] = cached_name
             else:

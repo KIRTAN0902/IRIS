@@ -221,6 +221,7 @@ def test_06_hitl_approval_and_parameter_tampering_gate():
 def test_07_wake_word_accuracy_privacy_and_recovery():
     """Verify offline 'HEY IRIS' false-positive suppression, sensitivity, pause/disable, mic enumeration, and cooldown."""
     svc = WakeWordService()
+    svc.configure(enabled=True)
     svc.start(spawn_worker=False)
     mics = list_input_microphones()
     assert isinstance(mics, list)

@@ -53,6 +53,8 @@ export function PersistentIrisSphere() {
         ? '"Hey IRIS" · Standby'
         : wakePaused
         ? '"Hey IRIS" · Paused'
+        : isHome
+        ? "Ready · Space to speak"
         : "Ready · tap to speak"
       : voice.phase === "paused"
       ? "Paused · tap to resume"

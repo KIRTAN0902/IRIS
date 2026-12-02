@@ -42,6 +42,12 @@ class ModelCapabilities:
     system_role: bool = True
     # Endpoint accepts a temperature parameter.
     supports_temperature: bool = True
+    # Endpoint accepts sampling parameters (temperature, top_p, top_k).
+    supports_sampling_params: bool = True
+    # Whether explicit cachedContents API is supported (Hydrogen uses implicit prefix caching).
+    explicit_context_cache: bool = False
+    # Allowed thinking_level / reasoning_effort values for models with strict enums.
+    valid_thinking_levels: tuple[str, ...] = ()
     # Name of the output-length parameter.
     max_tokens_param: MaxTokensParam = "max_tokens"
     # Approximate context window in tokens; drives history/tool-result budgets.
@@ -217,6 +223,32 @@ MODEL_PROFILES: list[tuple[str, dict[str, Any]]] = [
     ("gpt-4o*", {"json_mode": "json_schema", "image_input": True, "context_window": 128_000}),
     ("gpt-4.1*", {"json_mode": "json_schema", "image_input": True, "context_window": 1_000_000}),
     ("claude*", {"json_mode": "none", "image_input": True, "context_window": 200_000, "max_output_tokens": 8_192}),
+    (
+        "*gemini-4-hydrogen*",
+        {
+            "native_tools": True,
+            "image_input": True,
+            "json_mode": "json_object",
+            "reasoning": True,
+            "supports_temperature": False,
+            "supports_sampling_params": False,
+            "explicit_context_cache": False,
+            "valid_thinking_levels": ("low", "medium", "high", "xhigh"),
+            "context_window": 1_000_000,
+            "max_output_tokens": 65_536,
+            "fast_body": {"reasoning_effort": "low"},
+        },
+    ),
+    (
+        "*gemini-3.8-flash*",
+        {
+            "image_input": True,
+            "explicit_context_cache": True,
+            "context_window": 1_000_000,
+            "max_output_tokens": 8_192,
+            "fast_body": {"reasoning_effort": "none"},
+        },
+    ),
     ("gemini*", {"image_input": True, "context_window": 1_000_000, "max_output_tokens": 8_192, "fast_body": {"reasoning_effort": "none"}}),
     ("*llama-3.2-vision*", {"image_input": True, "context_window": 131_072}),
     ("*llama-3.3*", {"context_window": 131_072}),

@@ -31,10 +31,10 @@ def _build_agent_models() -> dict[str, Any]:
     from app.core.config import settings
 
     orchestrator_p, orchestrator_m = _parse_spec(
-        settings.ai_orchestrator_model or settings.ai_model or "gemini:gemini-3.8-flash",
+        settings.ai_orchestrator_model or settings.ai_model or "gemini:gemini-4-hydrogen",
         default_provider=settings.ai_provider or "gemini",
     )
-    fallback_model_name = settings.ai_fallback_model or settings.gemini_fallback_model or "gemini-3.5-flash-lite"
+    fallback_model_name = settings.ai_fallback_model or settings.gemini_fallback_model or "gemini-3.8-flash"
     router_p, router_m = _parse_spec(settings.ai_router_model, "gemini")
     scribe_p, scribe_m = _parse_spec(settings.ai_scribe_model, "gemini")
     planner_p, planner_m = _parse_spec(settings.ai_planner_model, "gemini")

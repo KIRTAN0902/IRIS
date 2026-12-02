@@ -339,3 +339,157 @@ def test_factory_uses_groq_when_key_and_provider_configured(monkeypatch):
     stt = voice.get_speech_to_text()
     assert isinstance(stt, voice.ResilientSpeechToText)
     assert isinstance(stt.primary, voice.GroqSpeechToText)
+
+
+def test_live_connect_config_sets_hybrid_vad_and_omits_thinking_config():
+    from google.genai import types
+    from app.api.routes.voice import _build_live_connect_config
+
+    cfg = _build_live_connect_config(
+        language="en-IN",
+        voice_name="Aoede",
+        system_instruction="Be concise.",
+        tools_list=[],
+    )
+    assert cfg.realtime_input_config is not None
+    aad = cfg.realtime_input_config.automatic_activity_detection
+    assert aad is not None
+    assert aad.silence_duration_ms == 350
+    assert aad.prefix_padding_ms == 100
+    assert aad.end_of_speech_sensitivity == types.EndSensitivity.END_SENSITIVITY_HIGH
+    assert getattr(cfg, "thinking_config", None) is None
+    assert cfg.session_resumption is not None
+    assert getattr(cfg.session_resumption, "transparent", None) is None
+
+
+def test_voice_bridge_marks_slow_tools_non_blocking():
+    from types import SimpleNamespace
+    from google.genai import types
+    from app.ai.voice_bridge import UnifiedVoiceBridge
+
+    bridge = UnifiedVoiceBridge(lambda: None, SimpleNamespace(id="u1", name="Kirtan"))
+    tools = bridge.get_live_tools()
+    assert len(tools) == 1
+    decls = {d.name: d for d in tools[0].function_declarations}
+    for slow_name in ("dispatch_autonomous_task", "execute_iris_command", "manage_daily_tasks", "inspect_current_screen"):
+        assert decls[slow_name].behavior == types.Behavior.NON_BLOCKING
+    assert decls["set_handsfree_mode"].behavior != types.Behavior.NON_BLOCKING
+
+
+@pytest.mark.asyncio
+async def test_local_first_kokoro_used_before_cloud_tts_and_falls_back_on_error(monkeypatch):
+    class FakeLocalKokoro(voice.TextToSpeech):
+        provider = "local_kokoro"
+        model = "kokoro-v1.0.int8"
+        stream_rate = 24000
+
+        def __init__(self, fail: bool = False) -> None:
+            self.fail = fail
+            self.calls = 0
+
+        async def stream(self, text: str):
+            self.calls += 1
+            if self.fail:
+                raise voice.VoiceError("kokoro error")
+            yield b"\x01\x02" * 64
+
+    cloud_calls = 0
+
+    async def fake_stream_rest(self, model: str, text: str):
+        nonlocal cloud_calls
+        cloud_calls += 1
+        yield b"\x03\x04" * 64
+
+    monkeypatch.setattr(voice.GeminiTextToSpeech, "_stream_rest", fake_stream_rest)
+
+    # 1. Healthy Kokoro runs first with 0 cloud calls
+    kokoro_ok = FakeLocalKokoro(fail=False)
+    tts = voice.GeminiTextToSpeech(
+        "gemini-3.8-flash-lite-tts",
+        "Aoede",
+        "fake-key",
+        kokoro_fallback=kokoro_ok,
+        prefer_kokoro_first=True,
+    )
+    chunks = [c async for c in tts.stream("Hello")]
+    assert len(chunks) == 1
+    assert kokoro_ok.calls == 1
+    assert cloud_calls == 0
+    assert tts.last_engine == "LOCAL_KOKORO"
+
+    # 2. Failing Kokoro seamlessly falls back to Gemini cloud TTS
+    kokoro_bad = FakeLocalKokoro(fail=True)
+    tts2 = voice.GeminiTextToSpeech(
+        "gemini-3.8-flash-lite-tts",
+        "Aoede",
+        "fake-key",
+        kokoro_fallback=kokoro_bad,
+        prefer_kokoro_first=True,
+    )
+    chunks2 = [c async for c in tts2.stream("Hello")]
+    assert len(chunks2) == 1
+    assert kokoro_bad.calls == 1
+    assert cloud_calls == 1
+    assert tts2.last_engine == "STREAM_TTS"
+
+
+@pytest.mark.asyncio
+async def test_default_cascade_is_cloud_first_and_keeps_kokoro_unloaded(monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "gemini_api_key", "fake-key")
+    monkeypatch.setattr(settings, "ai_tts_provider", "gemini")
+    monkeypatch.setattr(settings, "ai_tts_model", "gemini-3.8-flash-lite-tts,gemini-3.8-flash-tts")
+    monkeypatch.setattr(settings, "ai_prefer_kokoro_first", False)
+    monkeypatch.setattr(voice, "_kokoro_singleton", None)
+
+    cloud_models_tried: list[str] = []
+
+    async def fake_stream_rest(self, model: str, text: str):
+        cloud_models_tried.append(model)
+        yield b"\x05\x06" * 64
+
+    monkeypatch.setattr(voice.GeminiTextToSpeech, "_stream_rest", fake_stream_rest)
+
+    tts = voice.get_text_to_speech()
+    assert isinstance(tts, voice.GeminiTextToSpeech)
+    assert tts._prefer_kokoro_first is False
+
+    chunks = [c async for c in tts.stream("Hello Kirtan, IRIS is ready.")]
+    assert len(chunks) == 1
+    assert cloud_models_tried == ["gemini-3.8-flash-lite-tts"]
+    assert tts.last_engine == "STREAM_TTS"
+    assert voice._kokoro_singleton is None
+
+
+@pytest.mark.asyncio
+async def test_cloud_429_fails_over_to_chunked_kokoro_stream(monkeypatch):
+    class FakeChunkedKokoro(voice.LocalKokoroTTS):
+        def __init__(self) -> None:
+            super().__init__(voice="af_heart")
+            self.clauses: list[str] = []
+
+        def _synth_sentence_pcm(self, sentence: str) -> bytes:
+            self.clauses.append(sentence)
+            return b"\x01\x02" * 32
+
+    async def always_429(self, model: str, text: str):
+        raise voice.VoiceError("Speech synthesis failed (HTTP 429).", rate_limited=True)
+        yield b""  # pragma: no cover
+
+    monkeypatch.setattr(voice.GeminiTextToSpeech, "_stream_rest", always_429)
+
+    kokoro = FakeChunkedKokoro()
+    tts = voice.GeminiTextToSpeech(
+        "gemini-3.8-flash-lite-tts,gemini-3.8-flash-tts",
+        "Aoede",
+        "fake-key",
+        kokoro_fallback=kokoro,
+        prefer_kokoro_first=False,
+    )
+    text = "Good evening Kirtan, everything is synced and ready. What should we focus on next?"
+    chunks = [c async for c in tts.stream(text)]
+    assert tts.last_engine == "LOCAL_KOKORO"
+    assert len(chunks) >= 2
+    assert len(kokoro.clauses) >= 2
+    assert kokoro.clauses[0].endswith((".", "!", "?", ";", ","))

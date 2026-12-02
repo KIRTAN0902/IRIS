@@ -1,8 +1,8 @@
-const { app, BrowserWindow, Tray, Menu, globalShortcut, ipcMain, shell, Notification, protocol, net, dialog, powerMonitor } = require('electron');
+const { app, BrowserWindow, Menu, globalShortcut, ipcMain, shell, Notification, protocol, net, dialog } = require('electron');
 const path = require('path');
 const os = require('os');
 const http = require('http');
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 const fs = require('fs');
 const url = require('url');
 const {
@@ -42,19 +42,15 @@ try {
   log('Failed to set userData path: ' + e);
 }
 
-const START_HIDDEN = process.argv.includes('--hidden');
 let mainWindow = null;
 let tray = null;
 let isQuitting = false;
-let hasNotifiedTray = false;
-let watchdogTimer = null;
 let distWatcher = null;
 let backendProc = null;
 let backendLogFd = null;
 let rendererRecoveryCount = 0;
 let rendererRecoveryResetTimer = null;
-let backendStartRetryDelayMs = 30_000;
-let backendNextStartAt = 0;
+const BACKEND_PID_FILE = path.join(REPO_ROOT, 'desktop', 'backend.pid');
 
 const BACKEND_URL = 'http://127.0.0.1:8000/health';
 const APP_URL = 'iris://app/index.html';
@@ -145,22 +141,38 @@ function checkUrl(targetUrl, timeoutMs = 4000) {
 }
 
 function stopBackend() {
-  if (!backendProc) return;
   const proc = backendProc;
   backendProc = null;
-  try {
-    if (proc.pid && process.platform === 'win32') {
-      spawn('taskkill', ['/PID', String(proc.pid), '/T', '/F'], {
-        stdio: 'ignore',
-        windowsHide: true,
-      });
-      log(`Terminated managed backend process tree PID=${proc.pid}`);
-    } else {
-      proc.kill('SIGTERM');
-    }
-  } catch (err) {
-    log(`Backend stop error: ${err?.message || err}`);
+  let targetPid = proc?.pid || null;
+  if (!targetPid && fs.existsSync(BACKEND_PID_FILE)) {
+    try {
+      const parsed = Number(fs.readFileSync(BACKEND_PID_FILE, 'utf8').trim());
+      if (Number.isInteger(parsed) && parsed > 0) targetPid = parsed;
+    } catch {}
   }
+
+  if (targetPid) {
+    try {
+      if (process.platform === 'win32') {
+        execFileSync('taskkill', ['/F', '/T', '/PID', String(targetPid)], {
+          stdio: 'ignore',
+          windowsHide: true,
+        });
+        log(`Terminated managed backend process tree PID=${targetPid}`);
+      } else if (proc) {
+        proc.kill('SIGTERM');
+      } else {
+        process.kill(targetPid, 'SIGTERM');
+      }
+    } catch (err) {
+      log(`Backend stop note (PID=${targetPid}): ${err?.message || err}`);
+    }
+  }
+
+  try {
+    if (fs.existsSync(BACKEND_PID_FILE)) fs.unlinkSync(BACKEND_PID_FILE);
+  } catch {}
+
   if (backendLogFd !== null) {
     try { fs.closeSync(backendLogFd); } catch {}
     backendLogFd = null;
@@ -169,22 +181,16 @@ function stopBackend() {
 
 async function ensureServices() {
   if (isQuitting) return;
-  // Ensure local IRIS intelligence backend is running as a single managed child process
+  // Ensure local IRIS intelligence backend is running as a single foreground-owned child process
   const backendUp = await checkUrl(BACKEND_URL);
   if (backendUp) {
-    backendStartRetryDelayMs = 30_000;
-    backendNextStartAt = 0;
     return;
   }
   if (backendProc && !backendProc.killed && backendProc.exitCode === null) {
-    // Backend child is already booting; wait for next check instead of spawning a duplicate
     return;
   }
-  if (Date.now() < backendNextStartAt) return;
 
-  backendNextStartAt = Date.now() + backendStartRetryDelayMs;
-  backendStartRetryDelayMs = Math.min(backendStartRetryDelayMs * 2, 5 * 60_000);
-  log('Backend offline; spawning managed IRIS backend process.');
+  log('Backend offline; spawning foreground-owned IRIS backend process.');
   const backendDir = path.join(REPO_ROOT, 'backend');
   const pythonExe = path.join(backendDir, '.venv', 'Scripts', 'python.exe');
   if (fs.existsSync(pythonExe)) {
@@ -201,9 +207,17 @@ async function ensureServices() {
           detached: false,
           stdio: ['ignore', backendLogFd, backendLogFd],
           windowsHide: true,
+          env: {
+            ...process.env,
+            IRIS_EPHEMERAL_MODE: '1',
+            WAKE_WORD_ENABLED: 'false',
+          },
         },
       );
       backendProc = child;
+      if (child.pid) {
+        try { fs.writeFileSync(BACKEND_PID_FILE, String(child.pid), 'utf8'); } catch {}
+      }
       child.once('error', (err) => {
         log(`Managed backend start failed: ${err.message}`);
         if (backendProc === child) backendProc = null;
@@ -212,7 +226,7 @@ async function ensureServices() {
         log(`Managed backend exited (code=${code}, signal=${signal})`);
         if (backendProc === child) backendProc = null;
       });
-      log(`Spawned managed backend PID=${child.pid}`);
+      log(`Spawned foreground-owned backend PID=${child.pid}`);
     } catch (err) {
       log(`Managed backend start failed: ${err.message}`);
     }
@@ -220,11 +234,6 @@ async function ensureServices() {
     log('Backend Python executable is unavailable: ' + pythonExe);
   }
 }
-
-// Watchdog: automatically restart backend if it goes down while IRIS desktop runs
-watchdogTimer = setInterval(() => {
-  ensureServices().catch((err) => log(`Watchdog ensureServices error: ${err?.message || err}`));
-}, 30000);
 
 function createWindow() {
   mainWindow = new BrowserWindow({
@@ -249,12 +258,8 @@ function createWindow() {
   Menu.setApplicationMenu(null);
 
   mainWindow.once('ready-to-show', () => {
-    if (!START_HIDDEN) {
-      mainWindow.show();
-      mainWindow.focus();
-    } else {
-      log('Started with --hidden: keeping window in system tray.');
-    }
+    mainWindow.show();
+    mainWindow.focus();
   });
 
   mainWindow.webContents.on('render-process-gone', (_event, details) => {
@@ -274,34 +279,17 @@ function createWindow() {
     }, 800);
   });
 
-  // Safety fallback: ensure window is displayed within 500ms (unless started --hidden in tray)
-  if (!START_HIDDEN) {
-    setTimeout(() => {
-      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
-        mainWindow.show();
-        mainWindow.focus();
-      }
-    }, 500);
-  }
-
-  mainWindow.on('close', (event) => {
-    if (!isQuitting) {
-      event.preventDefault();
-      mainWindow.hide();
-
-      if (!hasNotifiedTray && Notification.isSupported()) {
-        try {
-          new Notification({
-            title: 'IRIS is running in the background',
-            body: 'Press Alt+I or click the tray icon anytime to open IRIS.',
-            icon: PNG_ICON_PATH,
-          }).show();
-        } catch {
-          // Ignore notification errors
-        }
-        hasNotifiedTray = true;
-      }
+  // Safety fallback: ensure window is displayed within 500ms
+  setTimeout(() => {
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+      mainWindow.show();
+      mainWindow.focus();
     }
+  }, 500);
+
+  // True quit on close: no minimize-to-tray persistence
+  mainWindow.on('closed', () => {
+    mainWindow = null;
   });
 
   mainWindow.webContents.setWindowOpenHandler(({ url: openUrl }) => {
@@ -724,7 +712,7 @@ ipcMain.on('window-maximize', (event) => {
 });
 
 ipcMain.on('window-close', (event) => {
-  if (isTrustedIpcSender(event)) mainWindow.hide();
+  if (isTrustedIpcSender(event)) mainWindow.close();
 });
 
 ipcMain.handle('coding-select-directory', async (event) => {
@@ -835,8 +823,6 @@ app.whenReady().then(() => {
   });
 
   createWindow();
-  createTray();
-  startWakeWordEventStream();
 
   globalShortcut.register('Alt+I', () => {
     toggleWindow();
@@ -861,22 +847,6 @@ app.whenReady().then(() => {
     triggerEmergencyKillSwitch('global_shortcut_pause');
   });
 
-  // Pause wake-word & active computer session if Windows workstation locks
-  try {
-    powerMonitor.on('lock-screen', () => {
-      log('Workstation locked: pausing wake-word listener for privacy.');
-      postLocalBackendJson('/api/voice/wake-word/configure', { paused: true });
-    });
-    powerMonitor.on('unlock-screen', () => {
-      log('Workstation unlocked: restoring wake-word preference (paused=' + wakeWordPausedByUser + ').');
-      if (!wakeWordPausedByUser) {
-        postLocalBackendJson('/api/voice/wake-word/configure', { paused: false });
-      }
-    });
-  } catch (err) {
-    log('powerMonitor listener registration failed: ' + err.message);
-  }
-
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
     else showWindow();
@@ -885,21 +855,26 @@ app.whenReady().then(() => {
 
 app.on('before-quit', () => {
   isQuitting = true;
-  if (watchdogTimer) clearInterval(watchdogTimer);
   if (distWatcher) distWatcher.close();
-  if (wakeStreamRetryTimer) clearTimeout(wakeStreamRetryTimer);
-  if (wakeStreamReq) {
-    try { wakeStreamReq.destroy(); } catch {}
-    wakeStreamReq = null;
-  }
   clearTimeout(rendererRecoveryResetTimer);
+  if (tray) {
+    try { tray.destroy(); } catch {}
+    tray = null;
+  }
   stopBackend();
 });
 
 app.on('will-quit', () => {
   globalShortcut.unregisterAll();
+  stopBackend();
 });
 
-app.on('window-all-closed', (event) => {
-  event.preventDefault();
+app.on('window-all-closed', () => {
+  isQuitting = true;
+  if (tray) {
+    try { tray.destroy(); } catch {}
+    tray = null;
+  }
+  stopBackend();
+  app.quit();
 });

@@ -59,18 +59,23 @@ async def lifespan(app: FastAPI):
     await relay_daemon.start()
     try:
         import os
-        if os.name == "nt":
+        if os.name == "nt" and settings.wake_word_enabled:
             wake_word_service.start(spawn_worker=True)
     except Exception as exc:
         logging.getLogger(__name__).warning("wake_word_startup_skipped error=%s", exc)
 
-    # Pre-warm Live voice context cache off the event loop so first WS /api/voice/live
-    # connection has ~0ms DB wait. Kokoro-82M stays lazy-loaded (0 MB RAM until needed).
+    # Pre-warm Live voice bridge imports, GenAI client, and context cache off the event loop
+    # so first WS /api/voice/live connection has ~0ms import/DB wait. Kokoro-82M stays lazy-loaded.
     import threading
 
     def _prewarm_voice_stack() -> None:
         try:
+            from app.ai import voice as voice_mod
+            from app.ai.voice_bridge import UnifiedVoiceBridge  # noqa: F401
             from app.api.routes.voice import _load_live_voice_context
+
+            if voice_mod.is_live_enabled():
+                voice_mod.get_genai_client()
             _load_live_voice_context(force_refresh=True)
         except Exception:
             pass
@@ -112,6 +117,12 @@ async def lifespan(app: FastAPI):
     await relay_daemon.stop()
     try:
         wake_word_service.stop()
+    except Exception:
+        pass
+    try:
+        from app.ai.voice import close_shared_http_client
+
+        await close_shared_http_client()
     except Exception:
         pass
 
@@ -206,6 +217,7 @@ def create_app() -> FastAPI:
         reviews,
         schedule,
         startup,
+        system,
         tasks,
         ui_orchestrator,
         users,
@@ -218,6 +230,7 @@ def create_app() -> FastAPI:
     api = settings.api_prefix
     app.include_router(health.router)  # /health at root (Vercel/health-check probes)
     app.include_router(health.router, prefix=api)  # /api/health for frontend api.get("/health")
+    app.include_router(system.router, prefix=api)
     app.include_router(users.router, prefix=api)
     app.include_router(tasks.router, prefix=api)
     app.include_router(goals.router, prefix=api)

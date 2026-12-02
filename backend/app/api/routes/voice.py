@@ -138,47 +138,105 @@ async def transcribe(request: Request, _: User = Depends(current_user)) -> dict:
     stt = voice.get_speech_to_text()
     if stt is None:
         raise VoiceUnavailableError("Speech recognition is not configured.")
+    import time as _time
+
+    t0 = _time.perf_counter()
     try:
         text = await stt.transcribe(audio, mime_type)
     except voice.VoiceError as exc:
         raise _fail(exc) from exc
+    stt_ms = round((_time.perf_counter() - t0) * 1000.0, 1)
+    logger.info(
+        "[VOICE_TRACE] mode=TURN_CASCADE stage=stt provider=%s model=%s stt_ms=%s bytes=%s",
+        stt.provider,
+        stt.model,
+        stt_ms,
+        len(audio),
+    )
     return {"text": text}
 
 
+_VOICE_USER_CACHE: tuple[float, User] | None = None
+_VOICE_USER_TTL_SECONDS = 60.0
+
+
+def cached_voice_user(request: Request) -> User:
+    """Resolve the local operator with a 60s TTL cache so /speak/stream never stalls on DB auth."""
+    global _VOICE_USER_CACHE
+    import time
+
+    overrides = getattr(request.app, "dependency_overrides", None) or {}
+    if current_user in overrides:
+        return overrides[current_user]()
+
+    now = time.monotonic()
+    if _VOICE_USER_CACHE is not None:
+        cached_at, cached_user = _VOICE_USER_CACHE
+        if (now - cached_at) < _VOICE_USER_TTL_SECONDS:
+            return cached_user
+
+    from app.core.database import SessionLocal
+    from app.core.security import get_current_user
+
+    with SessionLocal() as db:
+        user = get_current_user(db)
+        db.expunge(user)
+    _VOICE_USER_CACHE = (now, user)
+    return user
+
+
 @router.post("/speak")
-async def speak(payload: SpeakIn, _: User = Depends(current_user)) -> Response:
+async def speak(payload: SpeakIn, _: User = Depends(cached_voice_user)) -> Response:
     """Turn text into speech; returns the audio bytes."""
+    import time as _time
+
     tts = voice.get_text_to_speech(voice_override=payload.voice) if payload.voice else voice.get_text_to_speech()
     if tts is None:
         raise VoiceUnavailableError("Text-to-speech is not configured.")
+    t0 = _time.perf_counter()
     try:
         audio = await tts.synthesize(payload.text.strip())
     except voice.VoiceError as exc:
         raise _fail(exc) from exc
+    tts_ms = round((_time.perf_counter() - t0) * 1000.0, 1)
     engine = getattr(tts, "last_engine", None) or ("LOCAL_KOKORO" if tts.provider == "local_kokoro" else "STREAM_TTS")
+    model_used = getattr(tts, "last_model", None) or tts.model
+    logger.info(
+        "[VOICE_TRACE] mode=TTS_FALLBACK stage=speak provider=%s engine=%s model=%s voice_name=%s tts_ttfa_ms=%s bytes=%s",
+        tts.provider,
+        engine,
+        model_used,
+        payload.voice or settings.ai_tts_voice,
+        tts_ms,
+        len(audio.data),
+    )
     return Response(
         content=audio.data,
         media_type=audio.mime_type,
         headers={
             "Cache-Control": "no-store",
             "X-Voice-Engine": engine,
-            "X-Voice-Model": getattr(tts, "last_model", None) or tts.model,
+            "X-Voice-Model": model_used,
+            "X-TTS-TTFA-Ms": str(tts_ms),
         },
     )
 
 
 @router.post("/speak/stream")
-async def speak_stream(payload: SpeakIn, _: User = Depends(current_user)) -> Response:
+async def speak_stream(payload: SpeakIn, _: User = Depends(cached_voice_user)) -> Response:
     """Stream speech as raw 16-bit mono PCM (rate in ``X-Sample-Rate``) while it is generated.
 
     The first chunk is fetched before responding, so rate limits and outages
     still come back as 429/503 and the client can fall back.
     """
+    import time as _time
+
     tts = voice.get_text_to_speech(voice_override=payload.voice) if payload.voice else voice.get_text_to_speech()
     if tts is None:
         raise VoiceUnavailableError("Text-to-speech is not configured.")
     if not tts.stream_rate:
         raise VoiceUnavailableError("This text-to-speech provider does not stream.")
+    t0 = _time.perf_counter()
     chunks = tts.stream(payload.text.strip())
     try:
         first = await anext(chunks)
@@ -187,8 +245,18 @@ async def speak_stream(payload: SpeakIn, _: User = Depends(current_user)) -> Res
     except voice.VoiceError as exc:
         raise _fail(exc) from exc
 
+    tts_ttfa_ms = round((_time.perf_counter() - t0) * 1000.0, 1)
     engine = getattr(tts, "last_engine", None) or ("LOCAL_KOKORO" if tts.provider == "local_kokoro" else "STREAM_TTS")
     model_used = getattr(tts, "last_model", None) or tts.model
+    logger.info(
+        "[VOICE_TRACE] mode=TTS_FALLBACK stage=speak_stream provider=%s engine=%s model=%s voice_name=%s tts_ttfa_ms=%s first_bytes=%s",
+        tts.provider,
+        engine,
+        model_used,
+        payload.voice or settings.ai_tts_voice,
+        tts_ttfa_ms,
+        len(first),
+    )
 
     async def body():
         yield first
@@ -205,6 +273,7 @@ async def speak_stream(payload: SpeakIn, _: User = Depends(current_user)) -> Res
             "X-Sample-Rate": str(tts.stream_rate),
             "X-Voice-Engine": engine,
             "X-Voice-Model": model_used,
+            "X-TTS-TTFA-Ms": str(tts_ttfa_ms),
             "Cache-Control": "no-store",
         },
     )
@@ -231,6 +300,16 @@ def _build_live_connect_config(
         "system_instruction": types.Content(parts=[types.Part.from_text(text=system_instruction)]),
         "tools": tools_list,
     }
+    if hasattr(types, "RealtimeInputConfig") and hasattr(types, "AutomaticActivityDetection"):
+        aad_kwargs: dict = {
+            "silence_duration_ms": 350,
+            "prefix_padding_ms": 100,
+        }
+        if hasattr(types, "EndSensitivity"):
+            aad_kwargs["end_of_speech_sensitivity"] = types.EndSensitivity.END_SENSITIVITY_HIGH
+        kwargs["realtime_input_config"] = types.RealtimeInputConfig(
+            automatic_activity_detection=types.AutomaticActivityDetection(**aad_kwargs)
+        )
     if hasattr(types, "AudioTranscriptionConfig"):
         kwargs["output_audio_transcription"] = types.AudioTranscriptionConfig()
         kwargs["input_audio_transcription"] = types.AudioTranscriptionConfig()
@@ -242,6 +321,7 @@ def _build_live_connect_config(
     if hasattr(types, "SessionResumptionConfig"):
         # Note: transparent=True and explicit_vad_signal=True are rejected by
         # Gemini Developer API (AI Studio) and only supported on Vertex AI.
+        # Do NOT pass thinking_config / thinking_budget to gemini-3.8-live.
         kwargs["session_resumption"] = types.SessionResumptionConfig()
     return types.LiveConnectConfig(**kwargs)
 
@@ -256,10 +336,12 @@ def _load_live_voice_context(*, force_refresh: bool = False) -> tuple[User | Non
     Cached for 60s so opening WS /api/voice/live never stalls on remote Postgres queries.
     """
     global _LIVE_CONTEXT_CACHE
+    import os
     import time
 
+    in_pytest = "PYTEST_CURRENT_TEST" in os.environ
     now = time.monotonic()
-    if not force_refresh and _LIVE_CONTEXT_CACHE is not None:
+    if not force_refresh and not in_pytest and _LIVE_CONTEXT_CACHE is not None:
         cached_at, cached_val = _LIVE_CONTEXT_CACHE
         if (now - cached_at) < _LIVE_CONTEXT_TTL_SECONDS and cached_val[0] is not None:
             return cached_val
@@ -309,9 +391,11 @@ async def voice_live_websocket(
         return
 
     try:
+        import time as _time
         from google.genai import types
         from app.core.database import SessionLocal
 
+        ws_start_ts = _time.perf_counter()
         language = _live_language(websocket)
         voice_name = _live_voice(websocket)
         raw_rate = websocket.query_params.get("input_rate") or "16000"
@@ -322,10 +406,12 @@ async def voice_live_websocket(
         user_name = "Kirtan"
         situation_text = ""
         pm_text = ""
+        t_ctx = _time.perf_counter()
         try:
             user, user_name, pm_text, situation_text = await asyncio.to_thread(_load_live_voice_context)
         except Exception as exc:
             logger.warning("Failed to render situation for voice live: %s", exc)
+        context_load_ms = round((_time.perf_counter() - t_ctx) * 1000.0, 1)
 
         if user is None:
             await websocket.send_json({"type": "error", "message": "Unable to initialize operator session."})
@@ -350,7 +436,7 @@ async def voice_live_websocket(
         from app.services.screen_perception_service import screen_perception_service
 
         bridge = UnifiedVoiceBridge(SessionLocal, user, websocket)
-        tools_list = bridge.get_callable_tools()
+        tools_list = bridge.get_live_tools(client)
 
         live_config = _build_live_connect_config(
             language=language,
@@ -360,8 +446,20 @@ async def voice_live_websocket(
         )
 
         model_name = settings.ai_live_model or "gemini-3.8-live"
+        t_live_conn = _time.perf_counter()
         async with client.aio.live.connect(model=model_name, config=live_config) as session:
+            gemini_connect_ms = round((_time.perf_counter() - t_live_conn) * 1000.0, 1)
+            ws_connect_ms = round((_time.perf_counter() - ws_start_ts) * 1000.0, 1)
             bridge.attach_live_session(session)
+            logger.info(
+                "[VOICE_TRACE] mode=LIVE_WS event=ready model=%s voice_name=%s context_load_ms=%s gemini_connect_ms=%s ws_connect_ms=%s input_rate=%s",
+                model_name,
+                voice_name,
+                context_load_ms,
+                gemini_connect_ms,
+                ws_connect_ms,
+                input_rate,
+            )
             await websocket.send_json({
                 "type": "ready",
                 "model": model_name,
@@ -370,7 +468,18 @@ async def voice_live_websocket(
                 "sample_rate": 24000,
                 "input_rate": input_rate,
                 "engine": "LIVE",
+                "ws_connect_ms": ws_connect_ms,
+                "context_load_ms": context_load_ms,
+                "gemini_connect_ms": gemini_connect_ms,
             })
+
+            turn_trace: dict[str, float | int | None] = {
+                "last_input_ts": None,
+                "first_chunk_ts": None,
+                "tool_call_ms": 0.0,
+                "pcm_bytes_out": 0,
+                "turn_num": 0,
+            }
 
             async def client_to_gemini():
                 import json
@@ -378,8 +487,10 @@ async def voice_live_websocket(
                 while True:
                     msg = await websocket.receive()
                     if msg.get("type") == "websocket.disconnect":
+                        logger.info("[VOICE_TRACE] mode=LIVE_WS event=disconnect code=%s", msg.get("code"))
                         break
                     if "bytes" in msg and msg["bytes"]:
+                        turn_trace["last_input_ts"] = _time.perf_counter()
                         # Raw 16-bit mono PCM chunk from microphone
                         await session.send_realtime_input(
                             audio=types.Blob(data=msg["bytes"], mime_type=f"audio/pcm;rate={input_rate}")
@@ -391,6 +502,7 @@ async def voice_live_websocket(
                             payload = {"type": "text", "text": msg["text"]}
                         p_type = payload.get("type", "text")
                         if p_type == "audio":
+                            turn_trace["last_input_ts"] = _time.perf_counter()
                             raw = base64.b64decode(payload.get("data", ""))
                             rate = payload.get("rate", 24000)
                             await session.send_realtime_input(
@@ -399,16 +511,22 @@ async def voice_live_websocket(
                         elif p_type == "text":
                             text = payload.get("text", "").strip()
                             if text:
+                                turn_trace["last_input_ts"] = _time.perf_counter()
+                                turn_trace["first_chunk_ts"] = None
+                                turn_trace["tool_call_ms"] = 0.0
+                                turn_trace["pcm_bytes_out"] = 0
                                 await session.send_client_content(
                                     turns=[types.Content(role="user", parts=[types.Part.from_text(text=text)])],
                                     turn_complete=True,
                                 )
                         elif p_type == "audio_stream_end":
+                            turn_trace["last_input_ts"] = _time.perf_counter()
                             try:
                                 await session.send_realtime_input(audio_stream_end=True)
                             except Exception:
                                 await session.send_client_content(turns=[], turn_complete=True)
                         elif p_type == "end_of_turn":
+                            turn_trace["last_input_ts"] = _time.perf_counter()
                             await session.send_client_content(turns=[], turn_complete=True)
                         elif p_type == "screen_capture_response":
                             screen_perception_service.complete_capture_future(payload)
@@ -421,33 +539,54 @@ async def voice_live_websocket(
                         elif p_type == "ping":
                             await websocket.send_json({"type": "pong"})
 
+            active_tool_tasks: set[asyncio.Task] = set()
+
+            async def _run_tool_and_respond(fc) -> None:
+                logger.info("Gemini Live tool call received: %s with args: %s", fc.name, fc.args)
+                t_tool = _time.perf_counter()
+                is_error = False
+                try:
+                    res_val = await bridge.dispatch_tool_call(fc.name, fc.args or {})
+                except Exception as err:
+                    is_error = True
+                    logger.exception("Error executing Live tool %s: %s", fc.name, err)
+                    res_val = f"Error executing {fc.name}: {err}"
+                tc_ms = round((_time.perf_counter() - t_tool) * 1000.0, 1)
+                turn_trace["tool_call_ms"] = float(turn_trace.get("tool_call_ms") or 0.0) + tc_ms
+                logger.info("[VOICE_TRACE] mode=LIVE_WS event=tool_call tool=%s tool_call_ms=%s", fc.name, tc_ms)
+
+                fr_kwargs: dict = {
+                    "name": fc.name,
+                    "id": fc.id,
+                    "response": res_val if isinstance(res_val, dict) else {"result": res_val},
+                }
+                if fc.name in bridge.NON_BLOCKING_TOOLS and hasattr(types, "FunctionResponseScheduling"):
+                    if is_error or (isinstance(res_val, str) and res_val.startswith("Error")):
+                        fr_kwargs["scheduling"] = types.FunctionResponseScheduling.INTERRUPT
+                    elif isinstance(res_val, dict) and res_val.get("silent"):
+                        fr_kwargs["scheduling"] = types.FunctionResponseScheduling.SILENT
+                    else:
+                        fr_kwargs["scheduling"] = types.FunctionResponseScheduling.WHEN_IDLE
+                try:
+                    await session.send_tool_response(function_responses=[types.FunctionResponse(**fr_kwargs)])
+                except Exception as e:
+                    logger.exception("Failed to send tool response to Gemini Live: %s", e)
+
             async def gemini_to_client():
                 async for response in session.receive():
                     if response.tool_call and response.tool_call.function_calls:
-                        responses = []
                         for fc in response.tool_call.function_calls:
-                            logger.info("Gemini Live tool call received: %s with args: %s", fc.name, fc.args)
-                            try:
-                                res_val = await bridge.dispatch_tool_call(fc.name, fc.args or {})
-                            except Exception as err:
-                                logger.exception("Error executing Live tool %s: %s", fc.name, err)
-                                res_val = f"Error executing {fc.name}: {err}"
-                            responses.append(
-                                types.FunctionResponse(
-                                    name=fc.name,
-                                    id=fc.id,
-                                    response=res_val if isinstance(res_val, dict) else {"result": res_val},
-                                )
-                            )
-                        try:
-                            await session.send_tool_response(function_responses=responses)
-                        except Exception as e:
-                            logger.exception("Failed to send tool response to Gemini Live: %s", e)
+                            task = asyncio.create_task(_run_tool_and_respond(fc))
+                            active_tool_tasks.add(task)
+                            task.add_done_callback(active_tool_tasks.discard)
 
                     sc = response.server_content
                     if sc and sc.model_turn:
                         for part in sc.model_turn.parts:
                             if part.inline_data and part.inline_data.data:
+                                if turn_trace["first_chunk_ts"] is None:
+                                    turn_trace["first_chunk_ts"] = _time.perf_counter()
+                                turn_trace["pcm_bytes_out"] = int(turn_trace.get("pcm_bytes_out") or 0) + len(part.inline_data.data)
                                 await websocket.send_bytes(part.inline_data.data)
                             if getattr(part, "text", None):
                                 await websocket.send_json({"type": "text", "text": part.text})
@@ -459,8 +598,43 @@ async def voice_live_websocket(
                         if in_tr and getattr(in_tr, "text", None):
                             await websocket.send_json({"type": "input_transcript", "text": in_tr.text})
                     if sc and sc.turn_complete:
+                        now_ts = _time.perf_counter()
+                        turn_trace["turn_num"] = int(turn_trace.get("turn_num") or 0) + 1
+                        first_ts = turn_trace["first_chunk_ts"]
+                        last_in = turn_trace["last_input_ts"]
+                        ttfa_ms = round((first_ts - last_in) * 1000.0, 1) if (first_ts and last_in) else None
+                        stream_ms = round((now_ts - first_ts) * 1000.0, 1) if first_ts else None
+                        metrics = {
+                            "type": "latency_metrics",
+                            "mode": "LIVE_WS",
+                            "turn": turn_trace["turn_num"],
+                            "model": model_name,
+                            "voice_name": voice_name,
+                            "ws_connect_ms": ws_connect_ms,
+                            "context_load_ms": context_load_ms,
+                            "gemini_connect_ms": gemini_connect_ms,
+                            "audio_end_to_first_chunk_ms": ttfa_ms,
+                            "first_chunk_to_turn_complete_ms": stream_ms,
+                            "tool_call_ms": round(float(turn_trace.get("tool_call_ms") or 0.0), 1),
+                            "pcm_bytes_out": int(turn_trace.get("pcm_bytes_out") or 0),
+                        }
+                        logger.info(
+                            "[VOICE_TRACE] mode=LIVE_WS event=turn_complete turn=%s model=%s voice_name=%s audio_end_to_first_chunk_ms=%s first_chunk_to_turn_complete_ms=%s tool_call_ms=%s pcm_bytes_out=%s",
+                            metrics["turn"],
+                            model_name,
+                            voice_name,
+                            ttfa_ms,
+                            stream_ms,
+                            metrics["tool_call_ms"],
+                            metrics["pcm_bytes_out"],
+                        )
+                        await websocket.send_json(metrics)
                         await websocket.send_json({"type": "turn_complete"})
+                        turn_trace["first_chunk_ts"] = None
+                        turn_trace["tool_call_ms"] = 0.0
+                        turn_trace["pcm_bytes_out"] = 0
                     if sc and sc.interrupted:
+                        turn_trace["first_chunk_ts"] = None
                         await websocket.send_json({"type": "interrupted"})
 
             t1 = asyncio.create_task(client_to_gemini())
@@ -470,11 +644,21 @@ async def voice_live_websocket(
                 for task in pending:
                     task.cancel()
             finally:
+                for task in list(active_tool_tasks):
+                    task.cancel()
+                if active_tool_tasks:
+                    await asyncio.gather(*active_tool_tasks, return_exceptions=True)
                 bridge.detach_live_session()
-    except WebSocketDisconnect:
-        logger.info("Voice live websocket disconnected by client")
+    except WebSocketDisconnect as exc:
+        logger.info(
+            "[VOICE_TRACE] mode=LIVE_WS event=close reason=client_disconnect code=%s",
+            getattr(exc, "code", None),
+        )
     except Exception as exc:
-        logger.warning("Voice live websocket error: %s", exc)
+        logger.warning(
+            "[VOICE_TRACE] mode=LIVE_WS event=error fallback_reason=%s",
+            f"{type(exc).__name__}: {exc}",
+        )
         try:
             await websocket.send_json({"type": "error", "message": str(exc)})
             await websocket.close(code=status.WS_1011_INTERNAL_ERROR)

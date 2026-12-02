@@ -393,14 +393,30 @@ export function VoiceSessionProvider({ children }: { children: ReactNode }) {
   const activateHandsfreeFromWakeRef = useRef(activateHandsfreeFromWake);
   activateHandsfreeFromWakeRef.current = activateHandsfreeFromWake;
 
-  // Cleanup headless Handsfree loop on unmount
+  // Cleanup headless Handsfree loop on unmount and on tab/window close
   useEffect(() => {
-    return () => {
+    const abortHandsfreeOnUnload = () => {
+      const wasActive = handsfreeActiveRef.current || Boolean(handsfreeBusyTaskRef.current);
       handsfreeActiveRef.current = false;
+      handsfreeBusyTaskRef.current = null;
       if (handsfreeEsRef.current) {
         handsfreeEsRef.current.close();
         handsfreeEsRef.current = null;
       }
+      if (wasActive && typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function") {
+        try {
+          navigator.sendBeacon("/api/voice/handsfree/cancel");
+        } catch {
+          /* ignore unload beacon errors */
+        }
+      }
+    };
+    window.addEventListener("pagehide", abortHandsfreeOnUnload);
+    window.addEventListener("beforeunload", abortHandsfreeOnUnload);
+    return () => {
+      window.removeEventListener("pagehide", abortHandsfreeOnUnload);
+      window.removeEventListener("beforeunload", abortHandsfreeOnUnload);
+      abortHandsfreeOnUnload();
     };
   }, []);
 
@@ -500,8 +516,16 @@ export function VoiceSessionProvider({ children }: { children: ReactNode }) {
       }
     };
 
-    void refreshStatus();
-    connectWs();
+    void refreshStatus().then(() => {
+      // Only open wake-word WS if backend explicitly enabled wake-word
+    });
+    void voiceApi.wakeWordStatus().then((st) => {
+      if (!active) return;
+      setWakeWord(st);
+      if (st?.enabled) {
+        connectWs();
+      }
+    }).catch(() => undefined);
 
     const irisDesktop = (
       window as unknown as {

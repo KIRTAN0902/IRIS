@@ -235,7 +235,7 @@ class AutonomousLaptopLoop:
         self,
         *,
         max_steps: int = 40,
-        planner_model: str = "gemini-3.8-flash",
+        planner_model: str = "gemini-4-hydrogen",
         planner_provider: AIProvider | None = None,
         execution_registry: DesktopExecutionRegistry | None = None,
         app_discovery: WindowsAppDiscovery | None = None,
@@ -274,6 +274,7 @@ class AutonomousLaptopLoop:
         self.eliminated_actions: set[str] = set()
         self._pending_observe_b64: str | None = None
         self._screenshot_history: list[dict[str, Any]] = []
+        self.thinking_level_history: list[str] = []
 
     def _get_planner(self) -> AIProvider:
         if self.planner_provider is None:
@@ -739,7 +740,17 @@ class AutonomousLaptopLoop:
         plan_state: PlanState | None = None,
         session_context: dict[str, Any] | None = None,
         screenshot_b64: str | None = None,
+        thinking_level: str | None = None,
     ) -> AutonomousPlanStep:
+        from app.ai.providers.gemini import thinking_level_override
+        from app.core.config import settings
+
+        resolved_level = (
+            thinking_level
+            or getattr(settings, "ai_handsfree_thinking_level", "low")
+            or "low"
+        )
+        self.thinking_level_history.append(resolved_level)
         provider = self._get_planner()
         if screenshot_b64:
             step_num = int(observation.get("step") or len(history) + 1)
@@ -759,28 +770,32 @@ class AutonomousLaptopLoop:
         }
         user_prompt = json.dumps(prompt_payload, ensure_ascii=False)
 
-        if active_images:
-            system_msg = f"{_SYSTEM_PROMPT}{schema_instruction(AutonomousPlanStep)}"
-            messages = [
-                ChatMessage(role="system", content=system_msg),
-                ChatMessage(
-                    role="user",
-                    content=user_prompt,
-                    images=active_images,
-                ),
-            ]
-            chat_res = await provider.chat(
-                messages,
-                response_format={"type": "json_object"},
-                temperature=0.1,
-            )
-            return parse_structured(chat_res.content, AutonomousPlanStep, provider=provider.name)
+        token = thinking_level_override.set(resolved_level)
+        try:
+            if active_images:
+                system_msg = f"{_SYSTEM_PROMPT}{schema_instruction(AutonomousPlanStep)}"
+                messages = [
+                    ChatMessage(role="system", content=system_msg),
+                    ChatMessage(
+                        role="user",
+                        content=user_prompt,
+                        images=active_images,
+                    ),
+                ]
+                chat_res = await provider.chat(
+                    messages,
+                    response_format={"type": "json_object"},
+                    temperature=0.1,
+                )
+                return parse_structured(chat_res.content, AutonomousPlanStep, provider=provider.name)
 
-        return await provider.generate_structured(
-            system=_SYSTEM_PROMPT,
-            prompt=user_prompt,
-            schema=AutonomousPlanStep,
-        )
+            return await provider.generate_structured(
+                system=_SYSTEM_PROMPT,
+                prompt=user_prompt,
+                schema=AutonomousPlanStep,
+            )
+        finally:
+            thinking_level_override.reset(token)
 
     # --- Closed Loop Execution -------------------------------------------------
 
@@ -878,6 +893,9 @@ class AutonomousLaptopLoop:
                         vision_calls += 1
 
                 # 4. Plan next step (clear local ref immediately; history prunes to <= 2 RAM screenshots)
+                # Use fast "low" thinking on normal Handsfree steps; escalate to "medium" on stalled/recovery steps.
+                last_failed = bool(last_entry and not (last_entry.get("result") or {}).get("success"))
+                step_thinking_level = "medium" if (stalled or last_failed) else None
                 try:
                     plan = await self._plan_next_step(
                         goal=goal,
@@ -887,6 +905,7 @@ class AutonomousLaptopLoop:
                         plan_state=current_plan_state,
                         session_context=session_context,
                         screenshot_b64=screenshot_b64,
+                        thinking_level=step_thinking_level,
                     )
                 except Exception as exc:
                     logger.warning("Autonomous planner failed at step %d: %s", step_idx + 1, exc)

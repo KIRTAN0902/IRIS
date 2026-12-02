@@ -118,13 +118,13 @@ def create_ai_provider(provider_name: str | None = None, model: str | None = Non
         return MockProvider(name="mock", model=_resolve_model(model, settings.ai_model, default="mock-model"))
 
     if name == "gemini":
-        resolved_model = _resolve_model(model, settings.ai_model, settings.gemini_model, default="gemini-3.8-flash")
+        resolved_model = _resolve_model(model, settings.ai_model, settings.gemini_model, default="gemini-4-hydrogen")
         resolved_fallback = _first(settings.ai_fallback_model, settings.gemini_fallback_model)
         if not resolved_fallback or resolved_fallback == resolved_model:
             resolved_fallback = (
-                "gemini-3.5-flash-lite"
-                if resolved_model != "gemini-3.5-flash-lite"
-                else "gemini-3.1-flash-lite"
+                "gemini-3.8-flash"
+                if resolved_model != "gemini-3.8-flash"
+                else "gemini-3.5-flash-lite"
             )
         return GeminiProvider(
             api_key=_first(settings.ai_api_key, settings.gemini_api_key),
