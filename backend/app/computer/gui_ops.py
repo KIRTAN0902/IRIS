@@ -26,6 +26,18 @@ from app.core.logging import get_logger
 logger = get_logger("iris.computer.gui_ops")
 
 user32 = getattr(ctypes, "windll", None).user32 if hasattr(ctypes, "windll") else None
+kernel32 = getattr(ctypes, "windll", None).kernel32 if hasattr(ctypes, "windll") else None
+
+if user32 is not None:
+    try:
+        user32.VkKeyScanW.argtypes = [wintypes.WCHAR]
+        user32.VkKeyScanW.restype = ctypes.c_short
+        user32.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
+        user32.MapVirtualKeyW.restype = wintypes.UINT
+        user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+        user32.GetAsyncKeyState.restype = ctypes.c_short
+    except Exception:
+        pass
 
 # Pointer-width ULONG_PTR for exact 64-bit / 32-bit SendInput ABI compatibility
 ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
@@ -256,8 +268,109 @@ class GuiOps:
 
     # --- 2. Keyboard Operations ---
     @staticmethod
+    def _send_vk_event(vk: int, scan: int, *, key_up: bool = False) -> None:
+        """Send a single virtual-key SendInput event (never batched across multiple characters)."""
+        inp = INPUT()
+        inp.type = INPUT_KEYBOARD
+        inp.ki = KEYBDINPUT(
+            wVk=int(vk) & 0xFFFF,
+            wScan=int(scan) & 0xFFFF,
+            dwFlags=KEYEVENTF_KEYUP if key_up else 0,
+            time=0,
+            dwExtraInfo=0,
+        )
+        arr = (INPUT * 1)(inp)
+        sent = user32.SendInput(1, arr, ctypes.sizeof(INPUT))
+        if sent == 0:
+            raise OSError(f"SendInput returned 0 for vk={vk:#x} (lastError={ctypes.GetLastError()})")
+
+    @staticmethod
+    def _release_stale_modifiers() -> None:
+        """Release any stuck Shift/Ctrl/Alt modifiers before injecting paced keystrokes."""
+        if user32 is None:
+            return
+        for mod_vk in (0x10, 0x11, 0x12):  # VK_SHIFT, VK_CONTROL, VK_MENU
+            try:
+                state = int(user32.GetAsyncKeyState(mod_vk) or 0)
+                if state & 0x8000:
+                    scan = int(user32.MapVirtualKeyW(mod_vk, 0) or 0)
+                    GuiOps._send_vk_event(mod_vk, scan, key_up=True)
+            except Exception:
+                continue
+
+    @staticmethod
+    def _type_vk_char(ch: str) -> bool:
+        """Type a single standard ASCII character via VkKeyScanW + MapVirtualKeyW hardware key events.
+
+        Returns True if handled via virtual keystrokes, False if caller should fall back to
+        single-character KEYEVENTF_UNICODE.
+        """
+        if user32 is None or not ch or len(ch) != 1 or ord(ch) > 0x7F:
+            return False
+        vk_combo = int(user32.VkKeyScanW(ch))
+        if vk_combo == -1 or (vk_combo & 0xFFFF) == 0xFFFF:
+            return False
+        vk = vk_combo & 0xFF
+        shift_state = (vk_combo >> 8) & 0xFF
+        # Only handle unshifted (0) or Shift-modified (1) standard keys; Ctrl/Alt combos fall back
+        if shift_state not in (0, 1) or vk == 0:
+            return False
+
+        scan = int(user32.MapVirtualKeyW(vk, 0) or 0)
+        needs_shift = bool(shift_state & 1)
+        shift_scan = int(user32.MapVirtualKeyW(0x10, 0) or 0) if needs_shift else 0
+
+        if needs_shift:
+            GuiOps._send_vk_event(0x10, shift_scan, key_up=False)
+        try:
+            GuiOps._send_vk_event(vk, scan, key_up=False)
+            GuiOps._send_vk_event(vk, scan, key_up=True)
+        finally:
+            if needs_shift:
+                GuiOps._send_vk_event(0x10, shift_scan, key_up=True)
+        return True
+
+    @staticmethod
+    def _mark_clipboard_excluded_from_history() -> None:
+        """Best-effort Win32 hint so temporary IRIS pastes stay out of Windows 11 Win+V history."""
+        if user32 is None or kernel32 is None or not isinstance(user32, ctypes.WinDLL):
+            return
+        opened = False
+        try:
+            if not user32.OpenClipboard(0):
+                return
+            opened = True
+            GMEM_MOVEABLE = 0x0002
+            for fmt_name in (
+                "ExcludeClipboardContentFromMonitorProcessing",
+                "CanIncludeInClipboardHistory",
+            ):
+                fmt_id = int(user32.RegisterClipboardFormatW(fmt_name) or 0)
+                if not fmt_id:
+                    continue
+                hmem = kernel32.GlobalAlloc(GMEM_MOVEABLE, ctypes.sizeof(wintypes.DWORD))
+                if not hmem:
+                    continue
+                ptr = kernel32.GlobalLock(hmem)
+                if ptr:
+                    try:
+                        ctypes.memmove(ptr, ctypes.byref(wintypes.DWORD(0)), ctypes.sizeof(wintypes.DWORD))
+                    finally:
+                        kernel32.GlobalUnlock(hmem)
+                if not user32.SetClipboardData(fmt_id, hmem):
+                    kernel32.GlobalFree(hmem)
+        except Exception:
+            pass
+        finally:
+            if opened:
+                try:
+                    user32.CloseClipboard()
+                except Exception:
+                    pass
+
+    @staticmethod
     def type_unicode_char(char: str) -> None:
-        """Type a Unicode character (including surrogate pairs) using 64-bit safe Win32 SendInput."""
+        """Type a single Unicode character (including surrogate pairs) using 64-bit safe Win32 SendInput."""
         if not char:
             return
         raw = char.encode("utf-16-le")
@@ -278,29 +391,6 @@ class GuiOps:
             raise OSError(f"SendInput returned 0 (lastError={ctypes.GetLastError()})")
 
     @staticmethod
-    def type_unicode_string(text: str) -> int:
-        """Send an entire Unicode string in a single batched Win32 SendInput call (~2-20ms, zero clipboard)."""
-        if not text:
-            return 0
-        raw = text.encode("utf-16-le")
-        code_units = [int.from_bytes(raw[i : i + 2], "little") for i in range(0, len(raw), 2)]
-        inputs_list: list[INPUT] = []
-        for unit in code_units:
-            inp_down = INPUT()
-            inp_down.type = INPUT_KEYBOARD
-            inp_down.ki = KEYBDINPUT(wVk=0, wScan=unit, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=0)
-            inp_up = INPUT()
-            inp_up.type = INPUT_KEYBOARD
-            inp_up.ki = KEYBDINPUT(wVk=0, wScan=unit, dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
-            inputs_list.extend([inp_down, inp_up])
-
-        arr = (INPUT * len(inputs_list))(*inputs_list)
-        sent = user32.SendInput(len(inputs_list), arr, ctypes.sizeof(INPUT))
-        if sent == 0:
-            raise OSError(f"SendInput returned 0 (lastError={ctypes.GetLastError()})")
-        return int(sent)
-
-    @staticmethod
     def type_text(
         text: str,
         press_enter: bool = False,
@@ -309,10 +399,13 @@ class GuiOps:
     ) -> dict[str, Any]:
         """Type text into the currently active / focused application without needing any external clipboard tool.
 
-        - Short single-line text (<= 60 chars, no newline): batched Win32 SendInput KEYEVENTF_UNICODE
-          (~20ms, never touches the clipboard).
+        - Short single-line text (<= 60 chars, no newline): paced per-character Win32 VkKeyScanW
+          virtual keystrokes (8ms normal, 18ms after space) with single-character KEYEVENTF_UNICODE
+          fallback (15ms) for non-ASCII/unmappable chars. Avoids Win11 WinUI Notepad's VK_PACKET
+          bulk-overwrite bug and never touches the clipboard.
         - Long or multiline text (> 60 chars or contains newline): internally snapshots clipboard,
-          pastes via Ctrl+V, waits ~120ms, and restores prior clipboard in try/finally.
+          pastes via Ctrl+V (marked private from Win+V history), waits ~120ms, and restores prior
+          clipboard in try/finally.
         - If press_enter=True, presses Enter afterward.
         """
         if is_desktop_locked():
@@ -390,6 +483,7 @@ class GuiOps:
                 if pyperclip is None or pyautogui is None:
                     return {"success": False, "error": "Clipboard paste unavailable on this host."}
                 pyperclip.copy(normalized)
+                GuiOps._mark_clipboard_excluded_from_history()
                 time.sleep(0.04)
                 pyautogui.hotkey("ctrl", "v")
                 time.sleep(0.12)
@@ -408,43 +502,52 @@ class GuiOps:
                 except Exception:
                     pass
 
-        # Short single-line text (<= 60 chars, no '\n'): fast Win32 SendInput KEYEVENTF_UNICODE (zero clipboard touch)
-        if interval <= 0 and "\t" not in normalized and user32 is not None:
-            try:
-                GuiOps.type_unicode_string(normalized)
-                if press_enter:
-                    GuiOps.press_key("enter")
-                return {
-                    "success": True,
-                    "method": "unicode_sendinput_batch",
-                    "length": len(normalized),
-                    "press_enter": bool(press_enter),
-                }
-            except Exception as exc:
-                logger.debug("Batched SendInput fallback to char-by-char: %s", exc)
+        # Short single-line text (<= 60 chars, no '\n'):
+        # 1. Clear stale modifier keys & allow fresh WinUI RichEdit controls ~80ms to settle.
+        GuiOps._release_stale_modifiers()
+        time.sleep(0.08)
 
+        vk_chars = 0
+        unicode_chars = 0
         for ch in normalized:
             if session_manager.is_kill_switch_engaged:
                 raise KillSwitchTriggeredError("Typing aborted: Emergency kill-switch engaged.")
-            if ch == "\n" or ch == "\r":
-                pyautogui.press("enter")
-            elif ch == "\t":
-                pyautogui.press("tab")
+            if ch == "\t":
+                if pyautogui is not None:
+                    pyautogui.press("tab")
+                time.sleep(max(interval, 0.008))
+                continue
+
+            used_vk = False
+            if user32 is not None and ord(ch) <= 0x7F:
+                try:
+                    used_vk = GuiOps._type_vk_char(ch)
+                except Exception:
+                    used_vk = False
+
+            if used_vk:
+                vk_chars += 1
+                # Extra post-space settle (18ms) lets Win11 WinUI Notepad TSF drain word boundaries cleanly
+                pace = 0.018 if ch == " " else 0.008
+                time.sleep(max(interval, pace))
             else:
+                unicode_chars += 1
                 try:
                     GuiOps.type_unicode_char(ch)
                 except Exception:
-                    pyautogui.write(ch)
-            if interval > 0:
-                time.sleep(interval)
+                    if pyautogui is not None:
+                        pyautogui.write(ch)
+                time.sleep(max(interval, 0.015))
 
         if press_enter:
             GuiOps.press_key("enter")
 
         return {
             "success": True,
-            "method": "unicode_keystrokes",
+            "method": "vk_paced_keystrokes" if vk_chars > 0 else "unicode_keystrokes",
             "length": len(normalized),
+            "vk_chars": vk_chars,
+            "unicode_chars": unicode_chars,
             "press_enter": bool(press_enter),
         }
 
