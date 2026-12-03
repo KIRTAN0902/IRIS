@@ -1703,12 +1703,9 @@ class IrisSupervisor:
             router_base_url = settings.nvidia_base_url
             router_api_key = nvidia_key
             router_model = router_spec.replace("nvidia:", "").strip()
-        elif router_spec.startswith("groq:") and groq_key:
-            router_base_url = settings.groq_base_url or "https://api.groq.com/openai/v1"
-            router_api_key = groq_key
-            router_model = router_spec.replace("groq:", "").strip()
         else:
             # Default and automatic failover to Gemini AI Studio free-tier Flash Lite
+            # (Groq is reserved strictly for Whisper voice STT, not LLM chat/routing.)
             router_base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
             router_api_key = gemini_key
             raw_m = router_spec.split(":", 1)[1].strip() if ":" in router_spec else router_spec.strip()
@@ -1749,7 +1746,7 @@ class IrisSupervisor:
         # Disable thinking on Gemini developer endpoint for sub-second routing;
         # chat_template_kwargs is only for vLLM/NVIDIA/Groq endpoints.
         if "googleapis.com" in router_base_url.lower():
-            if "gemma" not in router_model.lower():
+            if "gemma" not in router_model.lower() and "flash-lite" not in router_model.lower():
                 payload["reasoning_effort"] = "none"
         elif any(k in router_model.lower() for k in ("nemotron", "gemma", "qwen")) or "nvidia" in router_base_url.lower():
             payload["chat_template_kwargs"] = {"enable_thinking": False}

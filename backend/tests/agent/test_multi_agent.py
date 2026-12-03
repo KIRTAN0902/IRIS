@@ -283,7 +283,7 @@ async def test_supervisor_single_token_jev_mapping(monkeypatch):
         assert res == expected
         called_payload = mock_client.post.call_args[1]["json"]
         assert called_payload["max_tokens"] == 10
-        assert called_payload.get("reasoning_effort") == "none"
+        assert "reasoning_effort" not in called_payload
 
 
 @pytest.mark.asyncio

@@ -240,6 +240,17 @@ MODEL_PROFILES: list[tuple[str, dict[str, Any]]] = [
         },
     ),
     (
+        "*gemini-4-live*",
+        {
+            "native_tools": True,
+            "image_input": True,
+            "json_mode": "json_object",
+            "reasoning": True,
+            "context_window": 1_000_000,
+            "max_output_tokens": 8_192,
+        },
+    ),
+    (
         "*gemini-3.8-flash*",
         {
             "image_input": True,
@@ -249,7 +260,7 @@ MODEL_PROFILES: list[tuple[str, dict[str, Any]]] = [
             "fast_body": {"reasoning_effort": "none"},
         },
     ),
-    ("gemini*", {"image_input": True, "context_window": 1_000_000, "max_output_tokens": 8_192, "fast_body": {"reasoning_effort": "none"}}),
+    ("gemini*", {"image_input": True, "context_window": 1_000_000, "max_output_tokens": 8_192}),
     ("*llama-3.2-vision*", {"image_input": True, "context_window": 131_072}),
     ("*llama-3.3*", {"context_window": 131_072}),
     ("*llama-4*", {"image_input": True, "context_window": 1_000_000}),

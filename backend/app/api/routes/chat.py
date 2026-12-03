@@ -74,17 +74,26 @@ def get_conversation(
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found.")
 
+    from app.ai.response_sanitizer import sanitize_model_response
+
     formatted_messages: list[ChatMessageOut] = []
     for m in conv.messages:
         meta = m.metadata_json or {}
+        content = m.content
+        evidence = list(meta.get("evidence", []))
+        if m.role == "assistant" and content:
+            san = sanitize_model_response(content)
+            content = san.text
+            if san.evidence and not evidence:
+                evidence = san.evidence
         formatted_messages.append(
             ChatMessageOut(
                 id=m.id,
                 conversation_id=conv.id,
                 role=m.role,
-                content=m.content,
+                content=content,
                 actions_taken=meta.get("actions_taken", []),
-                evidence=meta.get("evidence", []),
+                evidence=evidence,
                 recommended_action=meta.get("recommended_action"),
                 source=meta.get("source", "AI"),
                 memories_updated=meta.get("memories_updated", []),

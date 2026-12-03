@@ -84,7 +84,9 @@ class Settings(BaseSettings):
     ai_tts_kokoro_enabled: bool = True
     ai_tts_kokoro_voice: str = "af_heart"
     ai_prefer_kokoro_first: bool = False
-    ai_live_model: str = "gemini-3.8-live"
+    ai_live_model: str = "gemini-4-live"
+    ai_live_fallback_models: str = "gemini-3.8-live"
+    ai_live_thinking_level: str = ""
     ai_live_enabled: bool = True
     # Offline "HEY IRIS" wake-word listener is disabled by default (zero idle mic/RAM).
     wake_word_enabled: bool = False

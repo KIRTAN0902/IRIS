@@ -153,7 +153,7 @@ class GeminiProvider(AIProvider):
                 if kw.get("max_tokens") is not None and int(kw["max_tokens"]) < _HYDROGEN_MIN_OUTPUT_TOKENS:
                     kw["max_tokens"] = _HYDROGEN_MAX_OUTPUT_TOKENS
                 kw["extra_body"] = extra
-            elif is_live_key and "gemma" not in target_model.lower():
+            elif is_live_key and "gemma" not in target_model.lower() and "flash-lite" not in target_model.lower():
                 kw["extra_body"] = {
                     "reasoning_effort": "none",
                     **extra,
@@ -198,14 +198,18 @@ class GeminiProvider(AIProvider):
                 self._model.replace("models/", ""),
                 (self._fallback_model or "").replace("models/", ""),
             }
+            # Strictly Gemini-only free-tier failover chain:
+            # gemini-4-hydrogen -> gemini-3.8-flash -> gemini-3.5-flash-lite
+            # (Groq is reserved strictly for Whisper voice STT, never chat/agent LLM failover.)
             free_tier_candidates = [
                 cand
-                for cand in ("gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
+                for cand in ("gemini-3.8-flash", "gemini-3.5-flash-lite")
                 if cand not in seen_models
             ]
             for idx, cand in enumerate(free_tier_candidates):
                 seen_models.add(cand)
-                is_last = idx == len(free_tier_candidates) - 1 and not settings.groq_api_key
+                is_last = idx == len(free_tier_candidates) - 1
+                sec_extra = {"reasoning_effort": "none"} if "flash-lite" not in cand.lower() else {}
                 self._secondary_fallbacks.append(
                     OpenAICompatibleProvider(
                         name="gemini",
@@ -217,20 +221,7 @@ class GeminiProvider(AIProvider):
                         capabilities=resolve_capabilities(cand),
                         max_retries=1,
                         fast_fail_on_429=not is_last,
-                        extra_body={"reasoning_effort": "none"},
-                    )
-                )
-            if settings.groq_api_key:
-                self._secondary_fallbacks.append(
-                    OpenAICompatibleProvider(
-                        name="groq",
-                        label="Groq",
-                        base_url=settings.groq_base_url or "https://api.groq.com/openai/v1",
-                        model=settings.groq_model or "qwen/qwen3.8-27b",
-                        api_key=settings.groq_api_key,
-                        timeout_seconds=min(timeout_seconds, 25.0),
-                        capabilities=resolve_capabilities(settings.groq_model or "qwen/qwen3.8-27b"),
-                        max_retries=1,
+                        extra_body=sec_extra,
                     )
                 )
 
@@ -331,6 +322,11 @@ class GeminiProvider(AIProvider):
                 max_tokens=max_tokens,
             )
             active_turn_backend.set(self._chat_backend)
+            logger.info(
+                "AI chat turn completed: provider=%s model=%s failover=false",
+                self._chat_backend.name,
+                self._chat_backend.model,
+            )
             return res
         except AIProviderError as exc:
             last_err: AIProviderError = exc
@@ -371,6 +367,12 @@ class GeminiProvider(AIProvider):
                         max_tokens=max_tokens,
                     )
                     active_turn_backend.set(sec_backend)
+                    logger.warning(
+                        "AI chat turn completed via failover: provider=%s model=%s primary=%s",
+                        sec_backend.name,
+                        sec_backend.model,
+                        self._model,
+                    )
                     return res
                 except AIProviderError as sec_exc:
                     last_err = sec_exc

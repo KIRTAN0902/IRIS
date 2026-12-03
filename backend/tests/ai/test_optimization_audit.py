@@ -147,7 +147,7 @@ async def test_supervisor_router_falls_back_to_gemini_when_groq_key_missing(monk
     url, body = posted[0]
     assert "generativelanguage.googleapis.com" in url
     assert body["model"] == "gemini-3.5-flash-lite"
-    assert body.get("reasoning_effort") == "none"
+    assert "reasoning_effort" not in body
 
 
 def test_live_connect_config_enables_compression_resumption_and_explicit_vad():

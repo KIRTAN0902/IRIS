@@ -279,14 +279,32 @@ async def speak_stream(payload: SpeakIn, _: User = Depends(cached_voice_user)) -
     )
 
 
+def _resolve_live_model_chain() -> list[str]:
+    """Return ordered Gemini Live models to try on WS handshake (primary -> fallbacks)."""
+    from app.ai.providers.gemini import is_paid_only_gemini_model
+
+    raw_primary = (settings.ai_live_model or "gemini-4-live").strip()
+    raw_fallbacks = (getattr(settings, "ai_live_fallback_models", "gemini-3.8-live") or "").strip()
+    candidates: list[str] = []
+    for chunk in (raw_primary, raw_fallbacks):
+        for item in chunk.split(","):
+            m = item.strip()
+            if m and not is_paid_only_gemini_model(m) and m not in candidates:
+                candidates.append(m)
+    if "gemini-3.8-live" not in candidates:
+        candidates.append("gemini-3.8-live")
+    return candidates or ["gemini-4-live", "gemini-3.8-live"]
+
+
 def _build_live_connect_config(
     *,
     language: str,
     voice_name: str,
     system_instruction: str,
     tools_list: list,
+    model_name: str | None = None,
 ):
-    """Build Gemini Live config with sliding-window compression, session resumption, and audio transcription."""
+    """Build Gemini Live config with Hybrid VAD, sliding-window compression, and session resumption."""
     from google.genai import types
 
     kwargs: dict = {
@@ -321,8 +339,17 @@ def _build_live_connect_config(
     if hasattr(types, "SessionResumptionConfig"):
         # Note: transparent=True and explicit_vad_signal=True are rejected by
         # Gemini Developer API (AI Studio) and only supported on Vertex AI.
-        # Do NOT pass thinking_config / thinking_budget to gemini-3.8-live.
         kwargs["session_resumption"] = types.SessionResumptionConfig()
+    # Keep thinking_config omitted by default for lowest TTFA and drop-in turn_complete stability;
+    # only attach thinking_level if explicitly configured via AI_LIVE_THINKING_LEVEL on gemini-4-live.
+    live_tl = (getattr(settings, "ai_live_thinking_level", "") or "").strip().lower()
+    if (
+        live_tl
+        and model_name
+        and "gemini-4-live" in model_name.lower()
+        and hasattr(types, "ThinkingConfig")
+    ):
+        kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=live_tl)
     return types.LiveConnectConfig(**kwargs)
 
 
@@ -438,17 +465,44 @@ async def voice_live_websocket(
         bridge = UnifiedVoiceBridge(SessionLocal, user, websocket)
         tools_list = bridge.get_live_tools(client)
 
-        live_config = _build_live_connect_config(
-            language=language,
-            voice_name=voice_name,
-            system_instruction=system_instruction,
-            tools_list=tools_list,
-        )
+        from contextlib import AsyncExitStack
 
-        model_name = settings.ai_live_model or "gemini-3.8-live"
-        t_live_conn = _time.perf_counter()
-        async with client.aio.live.connect(model=model_name, config=live_config) as session:
-            gemini_connect_ms = round((_time.perf_counter() - t_live_conn) * 1000.0, 1)
+        model_chain = _resolve_live_model_chain()
+        async with AsyncExitStack() as stack:
+            session = None
+            model_name = model_chain[0]
+            gemini_connect_ms = 0.0
+            last_connect_exc: Exception | None = None
+            for idx, cand_model in enumerate(model_chain):
+                live_config = _build_live_connect_config(
+                    language=language,
+                    voice_name=voice_name,
+                    system_instruction=system_instruction,
+                    tools_list=tools_list,
+                    model_name=cand_model,
+                )
+                t_live_conn = _time.perf_counter()
+                try:
+                    session = await stack.enter_async_context(
+                        client.aio.live.connect(model=cand_model, config=live_config)
+                    )
+                    model_name = cand_model
+                    gemini_connect_ms = round((_time.perf_counter() - t_live_conn) * 1000.0, 1)
+                    break
+                except Exception as conn_exc:
+                    last_connect_exc = conn_exc
+                    if idx < len(model_chain) - 1:
+                        next_model = model_chain[idx + 1]
+                        logger.warning(
+                            "[VOICE_TRACE] mode=LIVE_WS event=live_model_failover from=%s to=%s reason=%s",
+                            cand_model,
+                            next_model,
+                            f"{type(conn_exc).__name__}: {conn_exc}",
+                        )
+                        continue
+                    raise
+            if session is None:
+                raise last_connect_exc or RuntimeError("Failed to establish Gemini Live session.")
             ws_connect_ms = round((_time.perf_counter() - ws_start_ts) * 1000.0, 1)
             bridge.attach_live_session(session)
             logger.info(
@@ -591,6 +645,18 @@ async def voice_live_websocket(
                             if getattr(part, "text", None):
                                 await websocket.send_json({"type": "text", "text": part.text})
                     if sc:
+                        interaction_status = getattr(sc, "interaction_status", None)
+                        if interaction_status is not None:
+                            status_val = getattr(interaction_status, "value", interaction_status)
+                            logger.debug(
+                                "[VOICE_TRACE] mode=LIVE_WS event=interaction_status model=%s status=%s",
+                                model_name,
+                                status_val,
+                            )
+                            await websocket.send_json({
+                                "type": "interaction_status",
+                                "status": str(status_val),
+                            })
                         out_tr = getattr(sc, "output_transcription", None)
                         if out_tr and getattr(out_tr, "text", None):
                             await websocket.send_json({"type": "text", "text": out_tr.text})

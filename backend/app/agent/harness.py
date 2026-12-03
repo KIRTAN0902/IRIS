@@ -103,7 +103,7 @@ NATIVE_GUIDE = f"""
 HOW TO WORK:
 You can call tools to read and change the user's data. Tool results come back to you, so you can chain steps (look something up, then act on it) before replying.
 {_SHARED_RULES}
-- When you are done, call `{FINAL_ANSWER_TOOL}` with your reply and supporting evidence. A plain-text reply is also accepted."""
+- When you have everything you need, reply directly in clear, natural Markdown prose. Never wrap your reply in raw JSON, XML, `<tool_call>`, or `<function=final_answer>` tags."""
 
 STRUCTURED_GUIDE = """
 
@@ -265,8 +265,12 @@ class AgentHarness:
         user_message: str,
         state: _RunState,
     ) -> HarnessResult:
+        from app.ai.response_sanitizer import sanitize_model_response
+
         caps = provider.capabilities
-        tools = [*self.registry.list_tool_definitions(), FINAL_ANSWER_DEFINITION]
+        # Expose only real data/action tools on normal chat so models reply directly
+        # in natural Markdown prose instead of wrapping replies in final_answer JSON.
+        tools = list(self.registry.list_tool_definitions())
         messages = [
             ChatMessage(role="system", content=system_prompt + NATIVE_GUIDE),
             *history,
@@ -286,13 +290,37 @@ class AgentHarness:
             state.steps += 1
             if result.reasoning:
                 state.reasoning.append(result.reasoning)
-            last_content = result.content or last_content
 
-            if not result.tool_calls:
-                return self._finish(state, "native_tools", message=result.content)
+            tool_calls = list(result.tool_calls or [])
+            content_text = result.content or ""
+            sanitized = sanitize_model_response(content_text) if content_text else None
+            if sanitized and sanitized.recovered_markup:
+                logger.warning(
+                    "Recovered leaked markup from model response (provider=%s model=%s recovered_tools=%d)",
+                    provider.name,
+                    provider.model,
+                    len(sanitized.recovered_tool_calls),
+                )
+            if not tool_calls and sanitized and sanitized.recovered_tool_calls and not (last_step and step > 0):
+                tool_calls = sanitized.recovered_tool_calls
+                content_text = sanitized.text
+            elif sanitized:
+                content_text = sanitized.text
 
-            final_call = next((c for c in result.tool_calls if c.name == FINAL_ANSWER_TOOL), None)
-            work_calls = [c for c in result.tool_calls if c.name != FINAL_ANSWER_TOOL]
+            last_content = content_text or last_content
+
+            if not tool_calls:
+                return self._finish(
+                    state,
+                    "native_tools",
+                    message=content_text,
+                    evidence=sanitized.evidence if sanitized else None,
+                    recommended_action=sanitized.recommended_action if sanitized else None,
+                    missing_information=sanitized.missing_information if sanitized else None,
+                )
+
+            final_call = next((c for c in tool_calls if c.name == FINAL_ANSWER_TOOL), None)
+            work_calls = [c for c in tool_calls if c.name != FINAL_ANSWER_TOOL]
 
             if work_calls:
                 messages.append(
@@ -535,20 +563,31 @@ class AgentHarness:
         recommended_action: dict[str, Any] | None = None,
         missing_information: str | None = None,
     ) -> HarnessResult:
-        if not (message or "").strip():
+        from app.ai.response_sanitizer import sanitize_model_response
+
+        raw = (message or "").strip()
+        if not raw:
             return self._salvage(state, strategy)
+        san = sanitize_model_response(raw)
+        final_text = san.text.strip()
+        if not final_text:
+            return self._salvage(state, strategy)
+        merged_evidence = list(evidence or [])
+        for item in san.evidence:
+            if item not in merged_evidence:
+                merged_evidence.append(item)
         response = AgentResponseSchema(
             thought="\n".join(state.reasoning)[-2000:],
             actions=[],
-            message=message.strip(),
+            message=final_text,
             actions_summary=[
                 a["summary"]
                 for a in state.actions_executed
                 if a["success"] and a.get("verified", True) and a["summary"]
             ],
-            evidence=evidence or [],
-            recommended_action=recommended_action,
-            missing_information=missing_information,
+            evidence=merged_evidence,
+            recommended_action=recommended_action or san.recommended_action,
+            missing_information=missing_information or san.missing_information,
         )
         return HarnessResult(
             response=response,

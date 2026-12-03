@@ -493,3 +493,98 @@ async def test_cloud_429_fails_over_to_chunked_kokoro_stream(monkeypatch):
     assert len(chunks) >= 2
     assert len(kokoro.clauses) >= 2
     assert kokoro.clauses[0].endswith((".", "!", "?", ";", ","))
+
+
+def test_live_model_chain_defaults_to_gemini_4_live_with_3_8_failover(monkeypatch):
+    from app.ai.providers.gemini import is_paid_only_gemini_model
+    from app.api.routes.voice import _build_live_connect_config, _resolve_live_model_chain
+    from app.core.config import Settings, settings
+
+    fresh = Settings(_env_file=None)
+    assert fresh.ai_live_model == "gemini-4-live"
+    assert fresh.ai_live_fallback_models == "gemini-3.8-live"
+    assert fresh.ai_live_thinking_level == ""
+    assert is_paid_only_gemini_model("gemini-4-live") is False
+
+    monkeypatch.setattr(settings, "ai_live_model", "gemini-4-live")
+    monkeypatch.setattr(settings, "ai_live_fallback_models", "gemini-3.8-live")
+    monkeypatch.setattr(settings, "ai_live_thinking_level", "")
+    assert _resolve_live_model_chain() == ["gemini-4-live", "gemini-3.8-live"]
+
+    cfg = _build_live_connect_config(
+        language="en-IN",
+        voice_name="Aoede",
+        system_instruction="Be concise.",
+        tools_list=[],
+        model_name="gemini-4-live",
+    )
+    assert getattr(cfg, "thinking_config", None) is None
+
+
+def test_live_websocket_fails_over_from_gemini_4_live_to_3_8_and_forwards_interaction_status(client, monkeypatch):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from app.api.routes import voice as voice_routes
+    from app.core.config import settings
+
+    monkeypatch.setattr(voice, "is_live_enabled", lambda: True)
+    monkeypatch.setattr(settings, "ai_live_model", "gemini-4-live")
+    monkeypatch.setattr(settings, "ai_live_fallback_models", "gemini-3.8-live")
+    monkeypatch.setattr(
+        voice_routes,
+        "_load_live_voice_context",
+        lambda **kw: (SimpleNamespace(id=1, name="Kirtan"), "Kirtan", "", ""),
+    )
+
+    attempted_models: list[str] = []
+
+    class FakeSession:
+        async def send_client_content(self, **kwargs):
+            pass
+
+        async def send_realtime_input(self, **kwargs):
+            pass
+
+        async def receive(self):
+            yield SimpleNamespace(
+                tool_call=None,
+                server_content=SimpleNamespace(
+                    model_turn=None,
+                    output_transcription=None,
+                    input_transcription=None,
+                    interaction_status="PROCESSING",
+                    turn_complete=True,
+                    interrupted=False,
+                ),
+            )
+
+    class FakeLive:
+        @asynccontextmanager
+        async def connect(self, *, model, config):
+            attempted_models.append(model)
+            if model == "gemini-4-live":
+                raise RuntimeError("503 UNAVAILABLE on gemini-4-live")
+            yield FakeSession()
+
+    fake_client = SimpleNamespace(
+        _api_client=SimpleNamespace(vertexai=False),
+        aio=SimpleNamespace(live=FakeLive()),
+    )
+    monkeypatch.setattr(voice, "get_genai_client", lambda: fake_client)
+
+    with client.websocket_connect("/api/voice/live?input_rate=16000") as ws:
+        ready = ws.receive_json()
+        assert ready["type"] == "ready"
+        assert ready["model"] == "gemini-3.8-live"
+
+        # Receive interaction_status, latency_metrics, and turn_complete without crashing
+        seen_types = []
+        for _ in range(3):
+            msg = ws.receive_json()
+            seen_types.append(msg["type"])
+            if msg["type"] == "interaction_status":
+                assert msg["status"] == "PROCESSING"
+        assert "interaction_status" in seen_types
+        assert "turn_complete" in seen_types
+
+    assert attempted_models == ["gemini-4-live", "gemini-3.8-live"]

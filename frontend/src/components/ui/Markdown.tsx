@@ -2,12 +2,76 @@ import { Fragment, type ReactNode } from "react";
 import { cn } from "@/lib/format";
 
 /**
+ * Defensive display-time unwrap for any historical SQLite chat messages that
+ * previously stored leaked <think>, <tool_call><function=final_answer>, or raw
+ * {"answer": "...", "evidence": [...]} payloads. Preserves legitimate `<` / `>`
+ * comparisons and fenced code blocks.
+ */
+function unwrapLeakedChatMarkup(raw: string): string {
+  if (!raw) return "";
+  let text = raw;
+
+  if (/<think\b/i.test(text)) {
+    text = text.replace(/<think\b[^>]*>[\s\S]*?<\/think\s*>/gi, "");
+    text = text.replace(/<think\b[^>]*>[\s\S]*$/gi, "");
+  }
+
+  if (/<tool_call\b|<function=/i.test(text)) {
+    const match = text.match(
+      /<tool_call\b[^>]*>\s*(?:<function=[A-Za-z0-9_.-]+\s*>)?([\s\S]*?)(?:<\/function\s*>\s*)?(?:<\/tool_call\s*>|$)/i,
+    );
+    const body = (match?.[1] || "").trim();
+    const extracted = extractAnswerFromJsonLike(body);
+    if (extracted) return extracted;
+  }
+
+  const trimmed = text.trim();
+  if (trimmed.startsWith("{") && /"(?:answer|message)"\s*:/.test(trimmed)) {
+    const extracted = extractAnswerFromJsonLike(trimmed);
+    if (extracted) return extracted;
+  }
+
+  if (text.includes("\\n") && !text.includes("\n")) {
+    text = text.replace(/\\r\\n/g, "\n").replace(/\\n/g, "\n").replace(/\\t/g, "\t");
+  }
+  return text;
+}
+
+function extractAnswerFromJsonLike(body: string): string | null {
+  const start = body.indexOf("{");
+  if (start === -1) return null;
+  const candidate = body.slice(start);
+  const attempts = [candidate, `${candidate}}`, `${candidate}"}`, `${candidate}"]}`];
+  for (const attempt of attempts) {
+    try {
+      const obj = JSON.parse(attempt) as { answer?: unknown; message?: unknown };
+      const val = obj.answer ?? obj.message;
+      if (typeof val === "string" && val.trim()) {
+        return val.replace(/\\r\\n/g, "\n").replace(/\\n/g, "\n").trim();
+      }
+    } catch {
+      /* try next fallback */
+    }
+  }
+  const m = candidate.match(/"(?:answer|message)"\s*:\s*"((?:\\.|[^"\\])*)"?/);
+  if (m && m[1]) {
+    try {
+      return (JSON.parse(`"${m[1]}"`) as string).trim();
+    } catch {
+      return m[1].replace(/\\r\\n/g, "\n").replace(/\\n/g, "\n").replace(/\\"/g, '"').trim();
+    }
+  }
+  return null;
+}
+
+/**
  * Minimal, safe markdown renderer for IRIS replies (no HTML injection: output
- * is React elements only). Supports headings, paragraphs, bullet and numbered
- * lists, block quotes, tables, horizontal rules, **bold**, *italic*, `code`.
+ * is React elements only). Supports headings, paragraphs, fenced code blocks,
+ * bullet and numbered lists, block quotes, tables, horizontal rules, **bold**,
+ * *italic*, and `code`.
  */
 export function Markdown({ text, className }: { text: string; className?: string }) {
-  return <div className={cn("space-y-2.5", className)}>{renderBlocks(text)}</div>;
+  return <div className={cn("space-y-2.5", className)}>{renderBlocks(unwrapLeakedChatMarkup(text))}</div>;
 }
 
 function renderInline(text: string, keyBase = ""): ReactNode[] {
@@ -52,6 +116,25 @@ function renderBlocks(text: string): ReactNode[] {
     const line = lines[i];
     if (!line.trim()) {
       i++;
+      continue;
+    }
+
+    // Fenced code block (```lang ... ```)
+    if (/^\s*```/.test(line)) {
+      const codeLines: string[] = [];
+      i++;
+      while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) {
+        codeLines.push(lines[i++]);
+      }
+      if (i < lines.length && /^\s*```\s*$/.test(lines[i])) i++;
+      blocks.push(
+        <pre
+          key={k++}
+          className="overflow-x-auto rounded-lg border border-ops-line bg-ops-raised p-3 font-[family-name:var(--font-mono)] text-[12.5px] leading-relaxed text-ink"
+        >
+          <code>{codeLines.join("\n")}</code>
+        </pre>,
+      );
       continue;
     }
 
@@ -154,6 +237,7 @@ function renderBlocks(text: string): ReactNode[] {
       i < lines.length &&
       lines[i].trim() &&
       !/^(#{1,4})\s+/.test(lines[i]) &&
+      !/^\s*```/.test(lines[i]) &&
       !/^\s*([-*•]|\d+[.)])\s+/.test(lines[i]) &&
       !/^\s*>/.test(lines[i]) &&
       !(isTableRow(lines[i]) && i + 1 < lines.length && isTableSep(lines[i + 1]))
