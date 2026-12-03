@@ -88,6 +88,7 @@ class Settings(BaseSettings):
     ai_live_fallback_models: str = "gemini-3.8-live"
     ai_live_thinking_level: str = ""
     ai_live_enabled: bool = True
+    ai_live_smart_vision: bool = True
     # Offline "HEY IRIS" wake-word listener is disabled by default (zero idle mic/RAM).
     wake_word_enabled: bool = False
     # Spoken replies stay in English (India) unless the client explicitly

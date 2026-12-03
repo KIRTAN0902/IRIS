@@ -41,3 +41,21 @@ test('frontend asset resolution rejects traversal and stays under the build dire
   assert.equal(resolveFrontendAssetPath(root, '/%2e%2e/%2e%2e/secret.txt'), null);
   assert.equal(resolveFrontendAssetPath(root, '/%zz'), null);
 });
+
+test('horizon overlay enforces click-through, content protection, and destroy-on-exit', () => {
+  const mainSrc = fs.readFileSync(path.join(__dirname, 'main.cjs'), 'utf8');
+  const preloadSrc = fs.readFileSync(path.join(__dirname, 'preload.cjs'), 'utf8');
+  const overlayPath = path.join(__dirname, 'horizon-overlay.html');
+
+  assert.equal(fs.existsSync(overlayPath), true);
+  assert.match(mainSrc, /overlayWindow\.setIgnoreMouseEvents\(true\)/);
+  assert.match(mainSrc, /overlayWindow\.setContentProtection\(true\)/);
+  assert.match(mainSrc, /overlayWindow\.setAlwaysOnTop\(true,\s*'screen-saver'\)/);
+  assert.match(mainSrc, /overlayWindow\.destroy\(\)/);
+  assert.match(mainSrc, /iris:handsfree-overlay-show/);
+  assert.match(mainSrc, /iris:handsfree-overlay-state/);
+  assert.match(mainSrc, /iris:handsfree-overlay-hide/);
+  assert.match(preloadSrc, /showHandsfreeOverlay/);
+  assert.match(preloadSrc, /setHandsfreeOverlayState/);
+  assert.match(preloadSrc, /hideHandsfreeOverlay/);
+});

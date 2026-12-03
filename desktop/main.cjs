@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, globalShortcut, ipcMain, shell, Notification, protocol, net, dialog } = require('electron');
+const { app, BrowserWindow, Menu, globalShortcut, ipcMain, shell, Notification, protocol, net, dialog, screen } = require('electron');
 const path = require('path');
 const os = require('os');
 const http = require('http');
@@ -43,6 +43,8 @@ try {
 }
 
 let mainWindow = null;
+let overlayWindow = null;
+let overlayState = 'listening';
 let tray = null;
 let isQuitting = false;
 let distWatcher = null;
@@ -58,6 +60,8 @@ const APP_URL = 'iris://app/index.html';
 const ICON_PATH = path.join(__dirname, 'assets', 'icon.ico');
 const PNG_ICON_PATH = path.join(__dirname, 'assets', 'icon.png');
 const LOADING_HTML = path.join(__dirname, 'loading.html');
+const HORIZON_OVERLAY_HTML = path.join(__dirname, 'horizon-overlay.html');
+const VALID_OVERLAY_STATES = new Set(['listening', 'speaking', 'executing', 'approval']);
 
 // Locate local distribution directory (prioritize live workspace build)
 const candidateDistDirs = [
@@ -316,6 +320,7 @@ function createWindow() {
 
   // True quit on close: no minimize-to-tray persistence
   mainWindow.on('closed', () => {
+    destroyHandsfreeOverlay();
     mainWindow = null;
   });
 
@@ -727,6 +732,92 @@ function isTrustedIpcSender(event) {
   );
 }
 
+function applyOverlayState(state) {
+  const safeState = VALID_OVERLAY_STATES.has(state) ? state : 'listening';
+  overlayState = safeState;
+  if (overlayWindow && !overlayWindow.isDestroyed() && overlayWindow.webContents && !overlayWindow.webContents.isDestroyed()) {
+    overlayWindow.webContents
+      .executeJavaScript(`window.__setHorizonState && window.__setHorizonState(${JSON.stringify(safeState)});`, true)
+      .catch(() => {});
+  }
+}
+
+function showHandsfreeOverlay() {
+  if (isQuitting) return;
+  if (overlayWindow && !overlayWindow.isDestroyed()) {
+    applyOverlayState(overlayState);
+    if (!overlayWindow.isVisible()) overlayWindow.showInactive();
+    return;
+  }
+  const { bounds } = screen.getPrimaryDisplay();
+  overlayWindow = new BrowserWindow({
+    x: bounds.x,
+    y: bounds.y,
+    width: bounds.width,
+    height: 32,
+    frame: false,
+    transparent: true,
+    focusable: false,
+    skipTaskbar: true,
+    hasShadow: false,
+    resizable: false,
+    movable: false,
+    show: false,
+    webPreferences: {
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true,
+    },
+  });
+  overlayWindow.setAlwaysOnTop(true, 'screen-saver');
+  overlayWindow.setIgnoreMouseEvents(true);
+  overlayWindow.setContentProtection(true);
+  overlayWindow.on('closed', () => {
+    overlayWindow = null;
+  });
+  overlayWindow.webContents.once('did-finish-load', () => {
+    applyOverlayState(overlayState);
+    if (overlayWindow && !overlayWindow.isDestroyed()) {
+      overlayWindow.showInactive();
+    }
+  });
+  overlayWindow.loadFile(HORIZON_OVERLAY_HTML).catch((err) => {
+    log(`Failed to load horizon overlay: ${err?.message || err}`);
+    destroyHandsfreeOverlay();
+  });
+}
+
+function destroyHandsfreeOverlay() {
+  if (overlayWindow) {
+    try {
+      if (!overlayWindow.isDestroyed()) {
+        overlayWindow.destroy();
+      }
+    } catch {}
+    overlayWindow = null;
+  }
+  overlayState = 'listening';
+}
+
+ipcMain.on('iris:handsfree-overlay-show', (event) => {
+  if (isTrustedIpcSender(event)) showHandsfreeOverlay();
+});
+
+ipcMain.on('iris:handsfree-overlay-state', (event, state) => {
+  if (isTrustedIpcSender(event)) {
+    const nextState = typeof state === 'string' && VALID_OVERLAY_STATES.has(state) ? state : 'listening';
+    if (!overlayWindow || overlayWindow.isDestroyed()) {
+      overlayState = nextState;
+      return;
+    }
+    applyOverlayState(nextState);
+  }
+});
+
+ipcMain.on('iris:handsfree-overlay-hide', (event) => {
+  if (isTrustedIpcSender(event)) destroyHandsfreeOverlay();
+});
+
 ipcMain.on('window-minimize', (event) => {
   if (isTrustedIpcSender(event)) mainWindow.minimize();
 });
@@ -882,6 +973,7 @@ app.whenReady().then(() => {
 
 app.on('before-quit', () => {
   isQuitting = true;
+  destroyHandsfreeOverlay();
   if (distWatcher) distWatcher.close();
   clearTimeout(rendererRecoveryResetTimer);
   if (tray) {
@@ -898,6 +990,7 @@ app.on('will-quit', () => {
 
 app.on('window-all-closed', () => {
   isQuitting = true;
+  destroyHandsfreeOverlay();
   if (distWatcher) {
     try { distWatcher.close(); } catch {}
     distWatcher = null;

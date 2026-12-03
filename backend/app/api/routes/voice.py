@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from typing import Any
 
 from fastapi import APIRouter, Depends, Request, Response, WebSocket, WebSocketDisconnect, status
 from fastapi.responses import StreamingResponse
@@ -400,6 +401,14 @@ def _load_live_voice_context(*, force_refresh: bool = False) -> tuple[User | Non
             pm = build_personal_model(db, user)
             compact_pm = render_personal_model(pm, detail="compact", include_standing_profile=False)
             pm_text = f"{standing_profile}\n\n{compact_pm}".strip() if standing_profile else compact_pm
+            try:
+                from app.computer.app_registry import get_top_apps_summary
+
+                top_apps = get_top_apps_summary(limit=25)
+                if top_apps:
+                    situation_text = f"{situation_text}\n{top_apps}".strip() if situation_text else top_apps
+            except Exception:
+                pass
     result = (user, user_name, pm_text, situation_text)
     if user is not None:
         _LIVE_CONTEXT_CACHE = (now, result)
@@ -450,11 +459,14 @@ async def voice_live_websocket(
             f"You are IRIS, a natural, warm, sovereign AI companion and workstation orchestrator for {user_name}.\n"
             f"Language: {language_label}. Always reply in clear, natural English (Indian English for en-IN); never switch languages unless asked.\n"
             "Voice style: Speak naturally using contractions in 1-2 crisp sentences. Never read markdown, bullets, code symbols, or filler. Ground answers in the real context below.\n"
+            "Live Vision: You automatically receive a live snapshot of the user's Windows screen on each voice turn. Answer questions about what is on the screen directly and confidently—never claim you cannot see the screen. If the user says 'Watch my screen' or 'Stop watching', call set_screen_watch(enabled=True|False).\n"
             "Tool rules:\n"
             "- If the user asks to activate/enable/turn on or deactivate/exit/stop Handsfree Mode -> ALWAYS call set_handsfree_mode(enabled=True|False) and reply ONLY with the exact confirmation sentence returned.\n"
-            "- Windows laptop/desktop/browser/file/app work -> ALWAYS call dispatch_autonomous_task(goal, context) immediately so it runs asynchronously without delaying speech.\n"
+            "- Single app launch (e.g. 'open YouTube', 'open Notepad', 'open VS Code') -> ALWAYS call launch_app(app_name) directly (<200ms). Prefer native installed apps/PWAs listed below over browser URLs.\n"
+            "- Deterministic multi-step open+type or open+snap sequences (e.g. 'open Notepad and type hello') -> ALWAYS call execute_action_batch(actions) in ONE tool call (launch_app -> wait_for_window -> focus_window -> type_text / hotkey) instead of slow multi-turn loops.\n"
+            "- Complex or open-ended Windows laptop/desktop/browser/file work -> call dispatch_autonomous_task(goal, context) immediately so it runs asynchronously without delaying speech.\n"
             "- [IRIS STATUS] approval prompts with approval_token -> ask verbal yes/no confirmation, then call resolve_pending_approval(approval_token, approved).\n"
-            "- Phone apps, screen perception, tasks, or general IRIS actions -> launch_mobile_app, inspect_current_screen, query_screen_followup, manage_daily_tasks, or execute_iris_command.\n\n"
+            "- Phone apps, tasks, or general IRIS actions -> launch_mobile_app, manage_daily_tasks, or execute_iris_command.\n\n"
             f"{pm_text}\n\n"
             f"{situation_text}\n"
         )
@@ -535,6 +547,85 @@ async def voice_live_websocket(
                 "turn_num": 0,
             }
 
+            vision_state: dict[str, Any] = {
+                "last_hash": None,
+                "last_sent_ts": 0.0,
+                "watch_task": None,
+            }
+
+            async def _maybe_send_live_vision_frame(
+                *,
+                max_dim: int = 1024,
+                quality: int = 72,
+                force_after_seconds: float = 15.0,
+                source: str = "on_turn",
+            ) -> bool:
+                from app.computer.screen_perception import capture_live_frame_jpeg
+
+                try:
+                    jpeg_bytes, frame_hash, meta = await asyncio.to_thread(
+                        capture_live_frame_jpeg,
+                        max_dim=max_dim,
+                        quality=quality,
+                    )
+                except Exception as exc:
+                    logger.debug("Smart vision capture skipped: %s", exc)
+                    return False
+
+                if not jpeg_bytes:
+                    return False
+
+                now_mono = _time.monotonic()
+                unchanged = (
+                    frame_hash
+                    and frame_hash == vision_state["last_hash"]
+                    and (now_mono - float(vision_state["last_sent_ts"] or 0.0)) <= force_after_seconds
+                )
+                if unchanged:
+                    return False
+
+                await session.send_realtime_input(
+                    video=types.Blob(data=jpeg_bytes, mime_type="image/jpeg")
+                )
+                vision_state["last_hash"] = frame_hash
+                vision_state["last_sent_ts"] = now_mono
+                logger.info(
+                    "[VOICE_TRACE] mode=LIVE_WS event=smart_vision source=%s vision_capture_ms=%s vision_frame_bytes=%s window=%s",
+                    source,
+                    meta.get("capture_ms"),
+                    len(jpeg_bytes),
+                    (meta.get("window_title") or "")[:60],
+                )
+                return True
+
+            async def _screen_watch_loop() -> None:
+                try:
+                    while True:
+                        await _maybe_send_live_vision_frame(
+                            max_dim=768,
+                            quality=65,
+                            force_after_seconds=15.0,
+                            source="screen_watch",
+                        )
+                        await asyncio.sleep(1.0)
+                except asyncio.CancelledError:
+                    return
+                except Exception as exc:
+                    logger.debug("Screen watch loop stopped: %s", exc)
+
+            async def _set_screen_watch(enabled: bool) -> None:
+                existing = vision_state.get("watch_task")
+                if not enabled:
+                    if existing is not None and not existing.done():
+                        existing.cancel()
+                        await asyncio.gather(existing, return_exceptions=True)
+                    vision_state["watch_task"] = None
+                    return
+                if existing is None or existing.done():
+                    vision_state["watch_task"] = asyncio.create_task(_screen_watch_loop())
+
+            bridge._screen_watch_callback = _set_screen_watch
+
             async def client_to_gemini():
                 import json
 
@@ -575,6 +666,16 @@ async def voice_live_websocket(
                                 )
                         elif p_type == "audio_stream_end":
                             turn_trace["last_input_ts"] = _time.perf_counter()
+                            if getattr(settings, "ai_live_smart_vision", True):
+                                try:
+                                    await _maybe_send_live_vision_frame(
+                                        max_dim=1024,
+                                        quality=72,
+                                        force_after_seconds=15.0,
+                                        source="on_turn",
+                                    )
+                                except Exception as vision_exc:
+                                    logger.debug("Smart On-Turn Vision send failed: %s", vision_exc)
                             try:
                                 await session.send_realtime_input(audio_stream_end=True)
                             except Exception:
@@ -710,6 +811,11 @@ async def voice_live_websocket(
                 for task in pending:
                     task.cancel()
             finally:
+                watch_task = vision_state.get("watch_task")
+                if watch_task is not None and not watch_task.done():
+                    watch_task.cancel()
+                    await asyncio.gather(watch_task, return_exceptions=True)
+                vision_state["watch_task"] = None
                 for task in list(active_tool_tasks):
                     task.cancel()
                 if active_tool_tasks:

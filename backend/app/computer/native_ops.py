@@ -977,4 +977,59 @@ def focus_window(
     return NativeOps.focus_window(target)
 
 
+def wait_for_window(
+    title_or_process: str,
+    timeout_ms: int = 3000,
+    poll_interval_ms: int = 80,
+) -> dict[str, Any]:
+    """Poll `list_open_windows()` every 80ms until a matching window appears and return its hwnd."""
+    needle = (title_or_process or "").strip().lower()
+    if not needle:
+        return {"success": False, "hwnd": 0, "error": "title_or_process must not be empty."}
+
+    norm_needle = needle.replace(".exe", "").replace(" ", "")
+    start = time.perf_counter()
+    deadline = start + max(0.08, float(timeout_ms) / 1000.0)
+    sleep_s = max(0.02, float(poll_interval_ms) / 1000.0)
+
+    while True:
+        if session_manager.is_kill_switch_engaged:
+            return {
+                "success": False,
+                "hwnd": 0,
+                "aborted_by_kill_switch": True,
+                "error": "Aborted: Emergency kill-switch engaged while waiting for window.",
+                "elapsed_ms": round((time.perf_counter() - start) * 1000.0, 1),
+            }
+
+        windows = list_open_windows(max_windows=40)
+        for win in windows:
+            title = str(win.get("title") or "").lower()
+            proc = str(win.get("process") or win.get("process_name") or "").lower()
+            proc_stem = proc.removesuffix(".exe")
+            if (
+                needle in title
+                or needle in proc
+                or (norm_needle and (norm_needle in title.replace(" ", "") or norm_needle == proc_stem))
+            ):
+                return {
+                    "success": True,
+                    "hwnd": int(win.get("hwnd") or 0),
+                    "title": str(win.get("title") or ""),
+                    "process": str(win.get("process") or win.get("process_name") or ""),
+                    "window": win,
+                    "elapsed_ms": round((time.perf_counter() - start) * 1000.0, 1),
+                }
+
+        if time.perf_counter() >= deadline:
+            return {
+                "success": False,
+                "hwnd": 0,
+                "error": f"Timed out waiting for window matching '{title_or_process}' after {timeout_ms}ms.",
+                "elapsed_ms": round((time.perf_counter() - start) * 1000.0, 1),
+            }
+        time.sleep(sleep_s)
+
+
 NativeOps.list_open_windows = staticmethod(list_open_windows)
+NativeOps.wait_for_window = staticmethod(wait_for_window)

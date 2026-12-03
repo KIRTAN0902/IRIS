@@ -153,6 +153,38 @@ class UnifiedVoiceBridge:
         task.add_done_callback(_on_done)
         return {"status": "started", "task_id": task_id, "goal": clean_goal}
 
+    async def launch_app(self, app_name: str) -> dict[str, Any]:
+        """Fast-path launch of any installed Windows app, Store app, or native PWA (e.g. YouTube) in <200ms."""
+        from app.computer.app_registry import system_app_registry
+
+        return await asyncio.to_thread(system_app_registry.launch_app, app_name)
+
+    async def execute_action_batch(self, actions: list[dict[str, Any]]) -> dict[str, Any]:
+        """Execute a deterministic sequence of desktop steps (launch_app, wait_for_window, focus_window, type_text, hotkey, press_key, click, scroll, wait) in ONE tool call."""
+        loop = (
+            self._loop_factory(
+                voice_notify=self.voice_notify,
+                request_voice_approval=self.request_voice_approval,
+            )
+            if self._loop_factory is not None
+            else AutonomousLaptopLoop(
+                voice_notify=self.voice_notify,
+                request_voice_approval=self.request_voice_approval,
+            )
+        )
+        return await loop.execute_action_batch(actions)
+
+    async def set_screen_watch(self, enabled: bool) -> dict[str, Any]:
+        """Start or stop continuous 1 FPS live screen watching during a Gemini Live voice session."""
+        flag = bool(enabled)
+        callback = getattr(self, "_screen_watch_callback", None)
+        if callable(callback):
+            await callback(flag)
+        return {
+            "screen_watch": flag,
+            "message": "Live screen watch started at 1 FPS." if flag else "Live screen watch stopped.",
+        }
+
     async def resolve_pending_approval(self, approval_token: str, approved: bool) -> dict[str, Any]:
         """Resolve a paused Class C/D approval request from the user's spoken confirmation."""
         token = (approval_token or "").strip()
@@ -426,6 +458,9 @@ class UnifiedVoiceBridge:
     # --- Tool Registration for LiveConnectConfig -----------------------------
 
     NON_BLOCKING_TOOLS: frozenset[str] = frozenset({
+        "launch_app",
+        "execute_action_batch",
+        "set_screen_watch",
         "dispatch_autonomous_task",
         "execute_iris_command",
         "manage_daily_tasks",
@@ -436,6 +471,9 @@ class UnifiedVoiceBridge:
         """Returns the list of typed functions to pass into Google GenAI LiveConnectConfig."""
         return [
             self.set_handsfree_mode,
+            self.launch_app,
+            self.execute_action_batch,
+            self.set_screen_watch,
             self.dispatch_autonomous_task,
             self.resolve_pending_approval,
             self.launch_mobile_app,
@@ -474,6 +512,9 @@ class UnifiedVoiceBridge:
         t0 = _time.perf_counter()
         tool_map: dict[str, Callable[..., Any]] = {
             "set_handsfree_mode": self.set_handsfree_mode,
+            "launch_app": self.launch_app,
+            "execute_action_batch": self.execute_action_batch,
+            "set_screen_watch": self.set_screen_watch,
             "dispatch_autonomous_task": self.dispatch_autonomous_task,
             "resolve_pending_approval": self.resolve_pending_approval,
             "execute_iris_command": self.execute_iris_command,

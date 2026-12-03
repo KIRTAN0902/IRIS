@@ -12,6 +12,9 @@ contextBridge.exposeInMainWorld('irisDesktop', {
   resetKillSwitch: () => ipcRenderer.invoke('computer-reset-kill-switch'),
   getDesktopStatus: () => ipcRenderer.invoke('desktop-get-status'),
   setAutoStart: (enabled) => ipcRenderer.invoke('desktop-set-autostart', Boolean(enabled)),
+  showHandsfreeOverlay: () => ipcRenderer.send('iris:handsfree-overlay-show'),
+  setHandsfreeOverlayState: (state) => ipcRenderer.send('iris:handsfree-overlay-state', String(state || 'listening')),
+  hideHandsfreeOverlay: () => ipcRenderer.send('iris:handsfree-overlay-hide'),
   onWakeWordToggled: (callback) => {
     const handler = (_event, data) => callback(data);
     ipcRenderer.on('wake-word-toggled', handler);

@@ -272,11 +272,18 @@ class DesktopExecutionRegistry:
         if cap == "launch_app":
             app_name = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
             meta = req.metadata or {}
-            res = app_launcher.launch_app(
-                app=app_name,
-                argument=meta.get("argument"),
-                directory=cwd,
-            )
+            if meta.get("fast_path_registry") and meta.get("target"):
+                res = self._launch_registry_target(
+                    app_name=str(meta.get("app_name") or app_name),
+                    launch_type=str(meta.get("launch_type") or "exe"),
+                    target=str(meta.get("target") or ""),
+                )
+            else:
+                res = app_launcher.launch_app(
+                    app=app_name,
+                    argument=meta.get("argument"),
+                    directory=cwd,
+                )
             if res.get("success"):
                 return ExecutionResult(
                     request_id=req.request_id,
@@ -324,6 +331,64 @@ class DesktopExecutionRegistry:
             stderr=f"Unknown desktop capability '{cap}'.",
             permission_class=perm_class,
         )
+
+    @staticmethod
+    def _launch_registry_target(app_name: str, launch_type: str, target: str) -> dict[str, Any]:
+        """Fast-path launch for AUMID, Start Menu `.lnk` shortcut, or `.exe` targets (< 200ms)."""
+        import os
+        import subprocess
+
+        ltype = (launch_type or "exe").strip().lower()
+        clean_target = (target or "").strip()
+        if not clean_target:
+            return {"success": False, "error": f"Empty launch target for {app_name}."}
+
+        try:
+            if ltype == "aumid":
+                proc = subprocess.Popen(
+                    ["explorer.exe", f"shell:AppsFolder\\{clean_target}"],
+                    shell=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                return {
+                    "success": True,
+                    "pid": proc.pid,
+                    "message": f"Launched {app_name} via AUMID shell:AppsFolder\\{clean_target}",
+                }
+
+            if ltype == "shortcut":
+                if os.name == "nt" and hasattr(os, "startfile"):
+                    os.startfile(clean_target)
+                    return {
+                        "success": True,
+                        "message": f"Launched {app_name} shortcut {clean_target}",
+                    }
+                proc = subprocess.Popen(
+                    ["cmd.exe", "/c", "start", "", clean_target],
+                    shell=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                return {
+                    "success": True,
+                    "pid": proc.pid,
+                    "message": f"Launched {app_name} shortcut {clean_target}",
+                }
+
+            proc = subprocess.Popen(
+                [clean_target],
+                shell=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return {
+                "success": True,
+                "pid": proc.pid,
+                "message": f"Launched {app_name} executable {clean_target}",
+            }
+        except Exception as exc:
+            return {"success": False, "error": f"Failed to launch {app_name} ({ltype}): {exc}"}
 
 
 desktop_executor = DesktopExecutionRegistry()

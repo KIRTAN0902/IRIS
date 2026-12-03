@@ -23,13 +23,13 @@ fs.cpSync(frontendDist, path.join(packagedApp, "dist-frontend"), {
   recursive: true,
   force: true,
 });
-for (const filename of ["main.cjs", "preload.cjs", "security.cjs"]) {
+for (const filename of ["main.cjs", "preload.cjs", "security.cjs", "horizon-overlay.html"]) {
   fs.copyFileSync(path.join(root, "desktop", filename), path.join(packagedApp, filename));
 }
 
-for (const filename of ["main.cjs", "preload.cjs", "security.cjs"]) {
+for (const filename of ["main.cjs", "preload.cjs", "security.cjs", "horizon-overlay.html"]) {
   if (!fs.existsSync(path.join(packagedApp, filename))) {
     throw new Error(`Desktop sync did not install ${filename}.`);
   }
 }
-console.log("Synced frontend assets and Electron main/preload/security files.");
+console.log("Synced frontend assets and Electron main/preload/security/overlay files.");

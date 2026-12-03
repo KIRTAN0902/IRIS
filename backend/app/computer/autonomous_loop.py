@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.ai.factory import create_ai_provider
 from app.ai.provider import AIProvider, ChatMessage
 from app.ai.structured import parse_structured, schema_instruction
+from app.computer.app_registry import get_top_apps_summary, system_app_registry
 from app.computer.browser_ops import BrowserOperator, browser_operator
 from app.computer.contracts import ActionRiskLevel, ComputerAction, ComputerActionType
 from app.computer.gui_ops import GuiOps
@@ -26,6 +27,7 @@ from app.computer.native_ops import (
     get_cached_uia_node,
     get_compact_uia_tree,
     list_open_windows,
+    wait_for_window,
 )
 from app.computer.screen_perception import ScreenPerception
 from app.computer.security import security_policy
@@ -44,22 +46,29 @@ _START_PROCESS_RE = re.compile(
 )
 
 _SYSTEM_PROMPT = """You are IRIS's human-like autonomous Windows 11 laptop operator.
-Solve ANY arbitrary, multi-turn, or long-horizon workstation task strictly using these 4 universal primitives (never invent task-specific tools):
-1. os_shell: args = {command, reason, working_dir?, mode?: "run"|"interactive_terminal"}
-   - mode="run" (default): PowerShell discovery, finding folders/files, launching apps via WindowsAppDiscovery, checking processes/services.
+Solve ANY arbitrary, multi-turn, or long-horizon workstation task using these universal primitives (never invent task-specific tools):
+1. launch_app: args = {app_name}
+   - Fast-path (<200ms) launcher for any installed Windows app, Store/UWP app, or PWA in `installed_apps` (prefer native apps over browser URLs!).
+2. action_batch: args = {actions: [{action: "launch_app"|"wait_for_window"|"focus_window"|"type_text"|"hotkey"|"press_key"|"click"|"scroll"|"wait", ...}]}
+   - Execute deterministic multi-step sequences in ONE turn (e.g. launch_app -> wait_for_window -> focus_window -> type_text, or focus_window -> hotkey win+left).
+   - `type_text` is self-contained (supports `text` and optional `press_enter: true`; never call a separate clipboard tool).
+3. os_shell: args = {command, reason, working_dir?, mode?: "run"|"interactive_terminal"}
+   - mode="run" (default): PowerShell discovery, finding folders/files, checking processes/services.
    - mode="interactive_terminal": opens a VISIBLE Windows Terminal (or PowerShell) window in working_dir and optionally runs an initial interactive command (e.g. "agy") without closing the window (-NoExit).
    - Use command "__discover_apps__" to list installed Windows apps without spawning a shell.
-2. uia_action: args = {op: "inspect"|"click"|"type"|"focus"|"hotkey", target_id?, hwnd?, value?, keys?}
+4. uia_action: args = {op: "inspect"|"click"|"type"|"focus"|"hotkey", target_id?, hwnd?, value?, keys?}
    - Use op="focus" with hwnd or value (window title substring) to bring any window from open_windows to the foreground (restores minimized windows).
    - Prefer clicking/typing by compact UIA node id (e.g. target_id="u3") when nodes are visible.
    - For hotkey, set keys=["win","left"] or value="win+left" (e.g. win+left, win+right, win+up, alt+tab, ctrl+l, ctrl+s).
-3. browser_cdp: args = {op: "navigate"|"search"|"click"|"type"|"type_submit"|"extract"|"tabs"|"new_tab"|"switch_tab", selector?, value?}
+5. browser_cdp: args = {op: "navigate"|"search"|"click"|"type"|"type_submit"|"extract"|"tabs"|"new_tab"|"switch_tab", selector?, value?}
    - Use for browser navigation, DOM interaction, or reading open tabs.
-4. vision_gui: args = {op: "observe"|"click"|"double_click"|"right_click"|"move"|"drag_and_drop"|"type"|"press"|"hotkey"|"scroll"|"wait", x?, y?, to_x?, to_y?, text?, keys?, seconds?}
+6. vision_gui: args = {op: "observe"|"click"|"double_click"|"right_click"|"move"|"drag_and_drop"|"type"|"press"|"hotkey"|"scroll"|"wait", x?, y?, to_x?, to_y?, text?, keys?, seconds?}
    - Universal human mouse/keyboard/visual control. x, y, to_x, to_y are normalized 0..999 coordinates on the primary monitor.
    - Use op="wait" with seconds (e.g. 0.5-2.0) when an app or window animation needs a moment to appear.
 
 Rules:
+- For single app launches, use `launch_app` directly (prefer native installed apps/PWAs in `installed_apps` over browser URLs).
+- For deterministic open+type or open+snap sequences (e.g. "open Notepad and type hello"), ALWAYS use `action_batch` in ONE turn instead of 1-step-per-turn loops.
 - Think like a real human operator: inspect open_windows and session_context first so follow-up commands ("put both in split screen", "open agy there") resolve prior apps and folders naturally.
 - Maintain plan_state (current_subgoal, completed_steps, remaining_steps) across multi-step workflows.
 - Set request_screenshot=true whenever you need to visually inspect the screen layout or click an element not in UIA.
@@ -189,6 +198,8 @@ class PrimitiveArgs(BaseModel):
     to_y: int | None = None
     text: str | None = None
     seconds: float | None = None
+    app_name: str | None = None
+    actions: list[dict[str, Any]] | None = None
 
     def get(self, key: str, default: Any = None) -> Any:
         return getattr(self, key, default)
@@ -201,7 +212,7 @@ class AutonomousPlanStep(BaseModel):
     """Single-step decision returned by the planner model."""
 
     status: Literal["continue", "done", "failed"]
-    primitive: Literal["os_shell", "uia_action", "browser_cdp", "vision_gui"] | None = None
+    primitive: Literal["os_shell", "uia_action", "browser_cdp", "vision_gui", "launch_app", "action_batch"] | None = None
     args: PrimitiveArgs = Field(default_factory=PrimitiveArgs)
     plan_state: PlanState | None = None
     request_screenshot: bool = False
@@ -705,6 +716,214 @@ class AutonomousLaptopLoop:
 
         return {"success": False, "error": f"Unsupported vision_gui op '{op}'."}
 
+    # --- Fast-Path Native App Launch & Action Micro-Batching -------------------
+
+    async def launch_app(self, app_name: str) -> dict[str, Any]:
+        """Fast-path native app/PWA launch via SystemAppRegistry + DesktopExecutionRegistry."""
+        if self._is_emergency_stopped():
+            return {"success": False, "aborted_by_kill_switch": True, "error": "Emergency stop engaged."}
+        return await asyncio.to_thread(
+            system_app_registry.launch_app,
+            app_name,
+            execution_registry=self.execution_registry,
+        )
+
+    async def execute_action_batch(self, actions: list[dict[str, Any]]) -> dict[str, Any]:
+        """Execute a deterministic sequence of atomic desktop steps in a single tool call.
+
+        Supported actions: launch_app, wait_for_window, focus_window, type_text,
+        hotkey, press_key, click, scroll, wait.
+
+        Checks emergency kill-switch and safety classification before EVERY step.
+        Halts immediately on failure, kill-switch, or Class C/D approval gate.
+        """
+        if not isinstance(actions, list) or not actions:
+            return {
+                "success": False,
+                "completed_steps": 0,
+                "failed_step_index": 0,
+                "results": [],
+                "error": "actions must be a non-empty list of step objects.",
+            }
+
+        step_results: list[dict[str, Any]] = []
+        last_hwnd: int | None = None
+
+        for idx, raw_step in enumerate(actions):
+            # 1. Hard kill-switch check before EVERY step
+            if self._is_emergency_stopped():
+                return {
+                    "success": False,
+                    "completed_steps": len(step_results),
+                    "failed_step_index": idx,
+                    "failed_action": str((raw_step or {}).get("action") or (raw_step or {}).get("type") or ""),
+                    "aborted_by_kill_switch": True,
+                    "results": step_results,
+                    "error": "Emergency stop signal detected; halted action batch immediately.",
+                }
+
+            if not isinstance(raw_step, dict):
+                return {
+                    "success": False,
+                    "completed_steps": len(step_results),
+                    "failed_step_index": idx,
+                    "failed_action": "invalid",
+                    "results": step_results,
+                    "error": f"Batch step {idx} is not a dict.",
+                }
+
+            action_name = str(raw_step.get("action") or raw_step.get("type") or raw_step.get("op") or "").strip().lower()
+            params = dict(raw_step.get("params") or {})
+            for k, v in raw_step.items():
+                if k not in {"action", "type", "op", "params"} and k not in params:
+                    params[k] = v
+
+            # 2. DesktopExecutionRegistry / ComputerSecurityPolicy safety check before EVERY step
+            policy = getattr(self.execution_registry, "policy", None)
+            if policy is not None and action_name in {"os_shell", "shell", "command"}:
+                cmd_str = str(params.get("command") or params.get("cmd") or "")
+                p_class, p_reason = policy.classify_command(cmd_str, capability="shell_command")
+                if p_class == PermissionClass.CLASS_D_DESTRUCTIVE and getattr(policy, "block_class_d", True):
+                    return {
+                        "success": False,
+                        "completed_steps": len(step_results),
+                        "failed_step_index": idx,
+                        "failed_action": action_name,
+                        "denied": True,
+                        "results": step_results,
+                        "error": p_reason or "Class D command denied in action batch.",
+                    }
+                if p_class == PermissionClass.CLASS_C_SENSITIVE and getattr(policy, "require_approval_for_class_c", True):
+                    return {
+                        "success": False,
+                        "completed_steps": len(step_results),
+                        "failed_step_index": idx,
+                        "failed_action": action_name,
+                        "approval_required": True,
+                        "results": step_results,
+                        "error": p_reason or "Class C action requires approval before continuing.",
+                    }
+
+            # 3. Execute atomic step
+            step_res: dict[str, Any]
+            if action_name == "launch_app":
+                target_app = str(params.get("app_name") or params.get("app") or params.get("name") or "").strip()
+                step_res = await self.launch_app(target_app)
+            elif action_name == "wait_for_window":
+                query = str(
+                    params.get("title_or_process")
+                    or params.get("title")
+                    or params.get("window")
+                    or params.get("query")
+                    or ""
+                ).strip()
+                timeout_ms = int(params.get("timeout_ms") or 3000)
+                step_res = await asyncio.to_thread(wait_for_window, query, timeout_ms)
+                if step_res.get("success") and step_res.get("hwnd"):
+                    last_hwnd = int(step_res["hwnd"])
+            elif action_name == "focus_window":
+                hwnd_val = params.get("hwnd")
+                title_val = params.get("title_contains") or params.get("title") or params.get("window")
+                if hwnd_val is None and not title_val and last_hwnd:
+                    hwnd_val = last_hwnd
+                if hwnd_val is not None:
+                    step_res = await asyncio.to_thread(focus_window, hwnd=int(hwnd_val))
+                else:
+                    step_res = await asyncio.to_thread(focus_window, title_contains=str(title_val or ""))
+                if step_res.get("success") and step_res.get("title"):
+                    self.session_store.record_window(self.session_id, step_res)
+            elif action_name == "type_text":
+                text_val = str(params.get("text") if params.get("text") is not None else (params.get("value") or ""))
+                press_enter = bool(params.get("press_enter", False))
+                gate = await self._gate_sensitive_computer_action(
+                    ComputerAction(action_type=ComputerActionType.KEYBOARD_TYPE, params={"text": text_val}),
+                    f"Type text in batch step {idx}",
+                )
+                if gate is not None:
+                    step_res = {**gate, "approval_required": bool(gate.get("approval_denied"))}
+                else:
+                    step_res = await asyncio.to_thread(GuiOps.type_text, text_val, press_enter)
+            elif action_name == "hotkey":
+                raw_keys = params.get("keys")
+                if isinstance(raw_keys, list):
+                    key_list = [str(k).strip().lower() for k in raw_keys if str(k).strip()]
+                else:
+                    raw_str = str(params.get("key") or params.get("value") or params.get("text") or "")
+                    key_list = [k.strip().lower() for k in raw_str.split("+") if k.strip()]
+                gate = await self._gate_sensitive_computer_action(
+                    ComputerAction(action_type=ComputerActionType.HOTKEY, params={"keys": key_list}),
+                    f"Hotkey {'+'.join(key_list)} in batch step {idx}",
+                )
+                if gate is not None:
+                    step_res = {**gate, "approval_required": bool(gate.get("approval_denied"))}
+                elif not key_list:
+                    step_res = {"success": False, "error": "hotkey requires non-empty keys."}
+                else:
+                    step_res = await asyncio.to_thread(GuiOps.hotkey, *key_list)
+            elif action_name == "press_key":
+                key_val = str(params.get("key") or params.get("text") or params.get("value") or "").strip()
+                if not key_val:
+                    step_res = {"success": False, "error": "press_key requires key."}
+                else:
+                    step_res = await asyncio.to_thread(GuiOps.press_key, key_val)
+            elif action_name == "click":
+                x_val = params.get("x")
+                y_val = params.get("y")
+                if params.get("normalized") and x_val is not None and y_val is not None:
+                    x_val, y_val = GuiOps.scale_normalized_point(x_val, y_val)
+                gate = await self._gate_sensitive_computer_action(
+                    ComputerAction(
+                        action_type=ComputerActionType.MOUSE_CLICK,
+                        params={"x": x_val, "y": y_val, "target": str(params.get("target") or "")},
+                    ),
+                    f"Click at ({x_val}, {y_val}) in batch step {idx}",
+                )
+                if gate is not None:
+                    step_res = {**gate, "approval_required": bool(gate.get("approval_denied"))}
+                else:
+                    step_res = await asyncio.to_thread(
+                        GuiOps.click,
+                        int(x_val) if x_val is not None else None,
+                        int(y_val) if y_val is not None else None,
+                        str(params.get("button") or "left"),
+                        int(params.get("clicks") or 1),
+                    )
+            elif action_name == "scroll":
+                clicks_val = int(params.get("clicks") or 3)
+                direction = str(params.get("direction") or "down")
+                step_res = await asyncio.to_thread(GuiOps.scroll, clicks_val, direction)
+            elif action_name == "wait":
+                if params.get("ms") is not None:
+                    secs = float(params["ms"]) / 1000.0
+                else:
+                    secs = float(params.get("seconds") if params.get("seconds") is not None else 0.5)
+                step_res = await asyncio.to_thread(GuiOps.wait, secs)
+            else:
+                step_res = {"success": False, "error": f"Unsupported batch action '{action_name}'."}
+
+            step_entry = {"step_index": idx, "action": action_name, "result": step_res}
+            step_results.append(step_entry)
+
+            if not step_res.get("success"):
+                return {
+                    "success": False,
+                    "completed_steps": idx,
+                    "failed_step_index": idx,
+                    "failed_action": action_name,
+                    "aborted_by_kill_switch": bool(step_res.get("aborted_by_kill_switch")),
+                    "approval_required": bool(step_res.get("approval_required") or step_res.get("approval_denied")),
+                    "denied": bool(step_res.get("denied")),
+                    "results": step_results,
+                    "error": step_res.get("error") or f"Batch step {idx} ({action_name}) failed.",
+                }
+
+        return {
+            "success": True,
+            "completed_steps": len(step_results),
+            "failed_step_index": None,
+            "results": step_results,
+        }
+
     # --- Screenshot Pruning & Planner Call -------------------------------------
 
     def _record_ram_screenshot(self, step: int, summary: str, image_b64: str) -> None:
@@ -758,9 +977,15 @@ class AutonomousLaptopLoop:
             self._record_ram_screenshot(step_num, summary, screenshot_b64)
 
         active_images, pruned_screenshot_summaries = self._active_screenshots()
+        top_apps_summary = ""
+        try:
+            top_apps_summary = get_top_apps_summary(limit=25)
+        except Exception:
+            top_apps_summary = ""
         prompt_payload = {
             "goal": goal,
             "context": context,
+            "installed_apps": top_apps_summary,
             "session_context": session_context or {},
             "plan_state": plan_state.model_dump() if plan_state else None,
             "observation": observation,
@@ -1003,7 +1228,15 @@ class AutonomousLaptopLoop:
                     await self._notify(plan.narration)
 
                 # 7. Dispatch primitive
-                if plan.primitive == "os_shell":
+                if plan.primitive == "launch_app":
+                    exec_res = await self.launch_app(
+                        app_name=str(clean_args.get("app_name") or clean_args.get("value") or clean_args.get("command") or ""),
+                    )
+                elif plan.primitive == "action_batch":
+                    exec_res = await self.execute_action_batch(
+                        actions=list(clean_args.get("actions") or []),
+                    )
+                elif plan.primitive == "os_shell":
                     exec_res = await self.os_shell(
                         command=str(clean_args.get("command") or ""),
                         reason=str(clean_args.get("reason") or plan.human_description or goal),

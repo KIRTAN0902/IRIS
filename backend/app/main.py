@@ -82,6 +82,18 @@ async def lifespan(app: FastAPI):
 
     threading.Thread(target=_prewarm_voice_stack, name="iris-voice-prewarm", daemon=True).start()
 
+    # Non-blocking startup refresh of the local Windows native app registry
+    # (runs ONLY if system_apps is empty or older than 24h; zero polling daemon).
+    app_registry_task = None
+    try:
+        import os as _os
+        if _os.name == "nt" and "PYTEST_CURRENT_TEST" not in _os.environ:
+            from app.computer.app_registry import system_app_registry
+
+            app_registry_task = asyncio.create_task(system_app_registry.ensure_fresh_on_startup(max_age_hours=24.0))
+    except Exception as exc:
+        logging.getLogger(__name__).debug("app_registry_startup_skipped error=%s", exc)
+
     # Durable knowledge jobs run off the request path and survive restarts via
     # leased database rows. Serverless deployments never start this loop and
     # instead drain a bounded batch through POST /api/knowledge/jobs/drain.
@@ -105,6 +117,9 @@ async def lifespan(app: FastAPI):
 
     yield
 
+    if app_registry_task is not None and not app_registry_task.done():
+        app_registry_task.cancel()
+        await asyncio.gather(app_registry_task, return_exceptions=True)
     if knowledge_task is not None:
         knowledge_stop.set()
         knowledge_task.cancel()

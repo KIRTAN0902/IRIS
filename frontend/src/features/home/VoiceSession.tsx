@@ -3,7 +3,13 @@ import type { ReactNode } from "react";
 import { useLocation } from "react-router-dom";
 import { chatApi, voiceApi, type WakeWordStatus } from "@/api/endpoints";
 import { useQueryClient } from "@tanstack/react-query";
-import { getSavedVoiceName, useVoiceConversation } from "@/features/home/voice";
+import {
+  getSavedVoiceName,
+  hideHandsfreeOverlay,
+  setHandsfreeOverlayState,
+  showHandsfreeOverlay,
+  useVoiceConversation,
+} from "@/features/home/voice";
 
 type VoiceSession = ReturnType<typeof useVoiceConversation> & {
   conversationId: number | null;
@@ -126,6 +132,7 @@ function captureHandsfreeUtterance(
   analyser: AnalyserNode,
   isActive: () => boolean,
   isMuted: () => boolean,
+  onSpeakingChange?: (speaking: boolean) => void,
 ): Promise<Blob | null> {
   return new Promise<Blob | null>((resolve) => {
     const mimeType = HANDSFREE_RECORDING_TYPES.find((t) => MediaRecorder.isTypeSupported?.(t));
@@ -137,6 +144,7 @@ function captureHandsfreeUtterance(
     let voiceLevel = 0;
     let loudFrames = 0;
     let spoke = false;
+    let notifiedSpeaking = false;
     let lastVoice = started;
     let settled = false;
 
@@ -144,6 +152,10 @@ function captureHandsfreeUtterance(
       if (settled) return;
       settled = true;
       window.clearInterval(timer);
+      if (notifiedSpeaking) {
+        notifiedSpeaking = false;
+        onSpeakingChange?.(false);
+      }
       resolve(blob);
     };
 
@@ -179,7 +191,13 @@ function captureHandsfreeUtterance(
       if (rms > (spoke ? silenceThreshold : speechThreshold)) {
         lastVoice = now;
         voiceLevel = voiceLevel ? voiceLevel * 0.9 + rms * 0.1 : rms;
-        if (++loudFrames >= 2) spoke = true;
+        if (++loudFrames >= 2) {
+          spoke = true;
+          if (!notifiedSpeaking) {
+            notifiedSpeaking = true;
+            onSpeakingChange?.(true);
+          }
+        }
       } else {
         if (!spoke) loudFrames = 0;
         floor = floor * 0.97 + rms * 0.03;
@@ -242,6 +260,7 @@ export function VoiceSessionProvider({ children }: { children: ReactNode }) {
     }
     handsfreeBusyTaskRef.current = taskId;
     handsfreeAwaitingApprovalRef.current = false;
+    setHandsfreeOverlayState("executing");
     const es = new EventSource(getHandsfreeStreamUrl(taskId));
     handsfreeEsRef.current = es;
     es.onmessage = (ev) => {
@@ -249,6 +268,7 @@ export function VoiceSessionProvider({ children }: { children: ReactNode }) {
         const data = JSON.parse(ev.data) as { stage?: string; speak?: string };
         if (data.stage === "waiting_approval") {
           handsfreeAwaitingApprovalRef.current = true;
+          setHandsfreeOverlayState("approval");
           if (data.speak) {
             // Mandatory Class C/D safety confirmation spoken once while mic is muted
             handsfreeMutedRef.current = true;
@@ -259,6 +279,7 @@ export function VoiceSessionProvider({ children }: { children: ReactNode }) {
         } else if (data.stage === "completed" || data.stage === "aborted" || data.stage === "error") {
           handsfreeBusyTaskRef.current = null;
           handsfreeAwaitingApprovalRef.current = false;
+          if (handsfreeActiveRef.current) setHandsfreeOverlayState("listening");
           es.close();
           if (handsfreeEsRef.current === es) handsfreeEsRef.current = null;
         }
@@ -269,6 +290,7 @@ export function VoiceSessionProvider({ children }: { children: ReactNode }) {
     es.onerror = () => {
       handsfreeBusyTaskRef.current = null;
       handsfreeAwaitingApprovalRef.current = false;
+      if (handsfreeActiveRef.current) setHandsfreeOverlayState("listening");
       es.close();
       if (handsfreeEsRef.current === es) handsfreeEsRef.current = null;
     };
@@ -278,6 +300,8 @@ export function VoiceSessionProvider({ children }: { children: ReactNode }) {
     if (handsfreeLoopRunningRef.current) return;
     handsfreeLoopRunningRef.current = true;
     handsfreeActiveRef.current = true;
+    showHandsfreeOverlay();
+    setHandsfreeOverlayState("listening");
 
     let stream: MediaStream | null = null;
     let ctx: AudioContext | null = null;
@@ -304,16 +328,28 @@ export function VoiceSessionProvider({ children }: { children: ReactNode }) {
           analyser,
           () => handsfreeActiveRef.current,
           () => handsfreeMutedRef.current,
+          (isSpeaking) => {
+            if (!handsfreeActiveRef.current) return;
+            if (handsfreeAwaitingApprovalRef.current) {
+              setHandsfreeOverlayState(isSpeaking ? "speaking" : "approval");
+            } else if (!handsfreeBusyTaskRef.current) {
+              setHandsfreeOverlayState(isSpeaking ? "speaking" : "listening");
+            }
+          },
         );
         if (!handsfreeActiveRef.current) break;
         if (!blob) continue;
 
         try {
+          if (!handsfreeAwaitingApprovalRef.current) {
+            setHandsfreeOverlayState("executing");
+          }
           const res = await voiceApi.handsfreeCommandAudio(blob, handsfreeSessionIdRef.current);
           if (!res.handsfree) {
             handsfreeActiveRef.current = false;
             handsfreeBusyTaskRef.current = null;
             handsfreeAwaitingApprovalRef.current = false;
+            hideHandsfreeOverlay();
             if (handsfreeEsRef.current) {
               handsfreeEsRef.current.close();
               handsfreeEsRef.current = null;
@@ -328,12 +364,18 @@ export function VoiceSessionProvider({ children }: { children: ReactNode }) {
           }
           if (res.approval_resolved) {
             handsfreeAwaitingApprovalRef.current = false;
+            setHandsfreeOverlayState("executing");
           } else if (res.task_id) {
             watchHandsfreeTask(res.task_id);
+          } else if (handsfreeActiveRef.current) {
+            setHandsfreeOverlayState("listening");
           }
           // Zero spoken output for normal tasks (res.speak is null)
         } catch (err) {
           console.warn("[IRIS Handsfree] Command dispatch error:", err);
+          if (handsfreeActiveRef.current && !handsfreeBusyTaskRef.current) {
+            setHandsfreeOverlayState("listening");
+          }
         }
       }
     } catch (err) {
@@ -349,6 +391,7 @@ export function VoiceSessionProvider({ children }: { children: ReactNode }) {
       }
       stream?.getTracks().forEach((t) => t.stop());
       ctx?.close().catch(() => {});
+      hideHandsfreeOverlay();
       void voiceApi.setWakeWordState("standby", "handsfree_ended").catch(() => undefined);
     }
   }, [watchHandsfreeTask]);
@@ -399,6 +442,7 @@ export function VoiceSessionProvider({ children }: { children: ReactNode }) {
       const wasActive = handsfreeActiveRef.current || Boolean(handsfreeBusyTaskRef.current);
       handsfreeActiveRef.current = false;
       handsfreeBusyTaskRef.current = null;
+      hideHandsfreeOverlay();
       if (handsfreeEsRef.current) {
         handsfreeEsRef.current.close();
         handsfreeEsRef.current = null;

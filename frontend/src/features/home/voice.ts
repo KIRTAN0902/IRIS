@@ -13,6 +13,32 @@ import { launchPhoneApp } from "@/lib/appLauncher";
 
 export type VoicePhase = "off" | "starting" | "listening" | "paused" | "transcribing" | "thinking" | "speaking";
 
+export type HandsfreeOverlayState = "listening" | "speaking" | "executing" | "approval";
+
+export function showHandsfreeOverlay(): void {
+  try {
+    window.irisDesktop?.showHandsfreeOverlay?.();
+  } catch {
+    /* no-op outside Electron */
+  }
+}
+
+export function setHandsfreeOverlayState(state: HandsfreeOverlayState): void {
+  try {
+    window.irisDesktop?.setHandsfreeOverlayState?.(state);
+  } catch {
+    /* no-op outside Electron */
+  }
+}
+
+export function hideHandsfreeOverlay(): void {
+  try {
+    window.irisDesktop?.hideHandsfreeOverlay?.();
+  } catch {
+    /* no-op outside Electron */
+  }
+}
+
 export type VoiceEngineMode = "IDLE" | "LIVE" | "STREAM_TTS" | "LOCAL_KOKORO" | "BROWSER";
 
 export const VOICE_ENGINE_LABELS: Record<VoiceEngineMode, string> = {
@@ -909,6 +935,10 @@ export function useVoiceConversation(
                 // Mute mic during the single "Handsfree mode is activated." confirmation so IRIS never hears itself
                 pendingHandsfreeEnter = true;
                 s.paused = true;
+                showHandsfreeOverlay();
+                setHandsfreeOverlayState("listening");
+              } else {
+                hideHandsfreeOverlay();
               }
             } else if (data.type === "input_transcript" && data.text) {
               setHeard((prev) => (prev ? `${prev} ${data.text}`.trim() : String(data.text)));

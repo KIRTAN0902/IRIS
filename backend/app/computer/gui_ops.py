@@ -278,34 +278,70 @@ class GuiOps:
             raise OSError(f"SendInput returned 0 (lastError={ctypes.GetLastError()})")
 
     @staticmethod
-    def type_text(text: str, interval: float = 0.015, use_clipboard_fallback: bool = False) -> dict[str, Any]:
-        """Type text into the currently active / focused application.
+    def type_unicode_string(text: str) -> int:
+        """Send an entire Unicode string in a single batched Win32 SendInput call (~2-20ms, zero clipboard)."""
+        if not text:
+            return 0
+        raw = text.encode("utf-16-le")
+        code_units = [int.from_bytes(raw[i : i + 2], "little") for i in range(0, len(raw), 2)]
+        inputs_list: list[INPUT] = []
+        for unit in code_units:
+            inp_down = INPUT()
+            inp_down.type = INPUT_KEYBOARD
+            inp_down.ki = KEYBDINPUT(wVk=0, wScan=unit, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=0)
+            inp_up = INPUT()
+            inp_up.type = INPUT_KEYBOARD
+            inp_up.ki = KEYBDINPUT(wVk=0, wScan=unit, dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
+            inputs_list.extend([inp_down, inp_up])
 
-        Uses native Win32 64-bit SendInput KEYEVENTF_UNICODE for character-exact fidelity,
-        or clipboard paste for large multiline text blocks with clipboard restoration.
+        arr = (INPUT * len(inputs_list))(*inputs_list)
+        sent = user32.SendInput(len(inputs_list), arr, ctypes.sizeof(INPUT))
+        if sent == 0:
+            raise OSError(f"SendInput returned 0 (lastError={ctypes.GetLastError()})")
+        return int(sent)
+
+    @staticmethod
+    def type_text(
+        text: str,
+        press_enter: bool = False,
+        interval: float = 0.0,
+        use_clipboard_fallback: bool = False,
+    ) -> dict[str, Any]:
+        """Type text into the currently active / focused application without needing any external clipboard tool.
+
+        - Short single-line text (<= 60 chars, no newline): batched Win32 SendInput KEYEVENTF_UNICODE
+          (~20ms, never touches the clipboard).
+        - Long or multiline text (> 60 chars or contains newline): internally snapshots clipboard,
+          pastes via Ctrl+V, waits ~120ms, and restores prior clipboard in try/finally.
+        - If press_enter=True, presses Enter afterward.
         """
         if is_desktop_locked():
             return {"success": False, "error": "Workstation is locked; keyboard input blocked."}
+        if session_manager.is_kill_switch_engaged:
+            raise KillSwitchTriggeredError("Typing aborted: Emergency kill-switch engaged.")
         if not text:
-            return {"success": True, "typed_chars": 0}
+            if press_enter:
+                GuiOps.press_key("enter")
+            return {"success": True, "typed_chars": 0, "length": 0, "press_enter": bool(press_enter)}
 
         # Normalize CRLF
         normalized = text.replace("\r\n", "\n")
 
         # When operating in an isolated/sandboxed desktop where GetForegroundWindow() == 0,
-        # or if SendInput cannot reach an unfocused Edit/RichEdit control, type via child WM_CHAR if available.
-        fg_hwnd = int(user32.GetForegroundWindow() or 0)
-        if fg_hwnd == 0:
+        # type via child WM_CHAR if available.
+        fg_hwnd = int(user32.GetForegroundWindow() or 0) if user32 is not None else 0
+        if fg_hwnd == 0 and user32 is not None:
             try:
                 import win32con
                 import win32gui
 
-                # Locate the top visible editable window or child Edit/RichEdit control
                 target_edit_hwnd = 0
+
                 def _find_top(hwnd: int, _lp: Any) -> bool:
                     nonlocal target_edit_hwnd
                     if target_edit_hwnd or not win32gui.IsWindowVisible(hwnd):
                         return True
+
                     def _find_child(chwnd: int, _clp: Any) -> bool:
                         nonlocal target_edit_hwnd
                         if target_edit_hwnd:
@@ -315,45 +351,78 @@ class GuiOps:
                             target_edit_hwnd = chwnd
                             return False
                         return True
+
                     try:
                         win32gui.EnumChildWindows(hwnd, _find_child, None)
                     except Exception:
                         pass
                     return not target_edit_hwnd
+
                 win32gui.EnumWindows(_find_top, None)
                 if target_edit_hwnd:
                     for ch in normalized:
                         win32gui.SendMessage(target_edit_hwnd, win32con.WM_CHAR, ord("\r" if ch == "\n" else ch), 0)
                         if interval > 0:
                             time.sleep(min(interval, 0.005))
-                    return {"success": True, "method": "wm_char_child_control", "length": len(normalized)}
+                    if press_enter:
+                        win32gui.SendMessage(target_edit_hwnd, win32con.WM_CHAR, ord("\r"), 0)
+                    return {
+                        "success": True,
+                        "method": "wm_char_child_control",
+                        "length": len(normalized),
+                        "press_enter": bool(press_enter),
+                    }
             except Exception:
                 pass
 
-        # If text is > 60 chars or multiline (essays, code, paths), clipboard paste is
-        # dramatically faster and preserves formatting while restoring the user's clipboard.
+        # Long (> 60 chars) or multiline text: self-contained clipboard paste with try/finally restoration
         if len(normalized) > 60 or "\n" in normalized or use_clipboard_fallback:
             prev_clip = None
+            has_prev = False
             try:
-                prev_clip = pyperclip.paste()
+                if pyperclip is not None:
+                    prev_clip = pyperclip.paste()
+                    has_prev = True
             except Exception:
                 pass
 
             try:
+                if pyperclip is None or pyautogui is None:
+                    return {"success": False, "error": "Clipboard paste unavailable on this host."}
                 pyperclip.copy(normalized)
-                time.sleep(0.06)
+                time.sleep(0.04)
                 pyautogui.hotkey("ctrl", "v")
-                time.sleep(0.15)
-                return {"success": True, "method": "clipboard_paste", "length": len(normalized)}
-            finally:
                 time.sleep(0.12)
+                if press_enter:
+                    GuiOps.press_key("enter")
+                return {
+                    "success": True,
+                    "method": "clipboard_paste",
+                    "length": len(normalized),
+                    "press_enter": bool(press_enter),
+                }
+            finally:
                 try:
-                    if prev_clip is not None:
-                        pyperclip.copy(prev_clip)
+                    if has_prev and pyperclip is not None:
+                        pyperclip.copy(prev_clip if prev_clip is not None else "")
                 except Exception:
                     pass
 
-        # Character-by-character typing with delay and active kill-switch check
+        # Short single-line text (<= 60 chars, no '\n'): fast Win32 SendInput KEYEVENTF_UNICODE (zero clipboard touch)
+        if interval <= 0 and "\t" not in normalized and user32 is not None:
+            try:
+                GuiOps.type_unicode_string(normalized)
+                if press_enter:
+                    GuiOps.press_key("enter")
+                return {
+                    "success": True,
+                    "method": "unicode_sendinput_batch",
+                    "length": len(normalized),
+                    "press_enter": bool(press_enter),
+                }
+            except Exception as exc:
+                logger.debug("Batched SendInput fallback to char-by-char: %s", exc)
+
         for ch in normalized:
             if session_manager.is_kill_switch_engaged:
                 raise KillSwitchTriggeredError("Typing aborted: Emergency kill-switch engaged.")
@@ -369,7 +438,15 @@ class GuiOps:
             if interval > 0:
                 time.sleep(interval)
 
-        return {"success": True, "method": "unicode_keystrokes", "length": len(normalized)}
+        if press_enter:
+            GuiOps.press_key("enter")
+
+        return {
+            "success": True,
+            "method": "unicode_keystrokes",
+            "length": len(normalized),
+            "press_enter": bool(press_enter),
+        }
 
     @staticmethod
     def press_key(key: str) -> dict[str, Any]:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import ctypes
 from ctypes import wintypes
+import hashlib
 import io
 import os
 import time
@@ -97,6 +98,70 @@ class ScreenPerception:
             return {"success": False, "error": f"Screen capture error: {exc}"}
 
     capture_desktop = capture_screenshot
+
+    @staticmethod
+    def capture_live_frame_jpeg(
+        max_dim: int = 1024,
+        quality: int = 72,
+    ) -> tuple[bytes, str, dict[str, Any]]:
+        """Capture primary monitor in RAM as a compact JPEG for Gemini Live Smart Vision (<35ms, 0 disk I/O).
+
+        Returns `(jpeg_bytes, frame_hash, metadata)`.
+        """
+        t0 = time.perf_counter()
+        if mss is None or Image is None:
+            return b"", "", {"error": "mss or Pillow unavailable"}
+        if is_desktop_locked():
+            return b"", "", {"error": "Workstation is locked"}
+
+        ensure_interactive_desktop()
+        active_win = NativeOps.get_active_window() if os.name == "nt" else {}
+        win_title = str(active_win.get("title") or "")
+        proc_name = str(active_win.get("process_name") or "")
+
+        try:
+            with mss.MSS() as sct:
+                monitors = sct.monitors
+                mon = monitors[1] if len(monitors) > 1 else monitors[0]
+                sct_img = sct.grab(mon)
+
+            img = Image.frombytes("RGB", sct_img.size, sct_img.bgra, "raw", "BGRX")
+            orig_w, orig_h = img.size
+
+            # Downscale preserving aspect ratio so max(w, h) <= max_dim
+            longest = max(orig_w, orig_h)
+            if max_dim > 0 and longest > max_dim:
+                scale = max_dim / float(longest)
+                new_w = max(1, int(round(orig_w * scale)))
+                new_h = max(1, int(round(orig_h * scale)))
+                img = img.resize((new_w, new_h), Image.Resampling.BILINEAR)
+
+            # Fast lightweight perceptual-ish hash over a 32x18 downsampled thumbnail (sub-ms)
+            thumb = img.resize((32, 18), Image.Resampling.NEAREST)
+            frame_hash = hashlib.blake2b(thumb.tobytes(), digest_size=12).hexdigest()
+
+            buffer = io.BytesIO()
+            img.save(buffer, format="JPEG", quality=quality, optimize=False)
+            jpeg_bytes = buffer.getvalue()
+            capture_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+
+            return (
+                jpeg_bytes,
+                frame_hash,
+                {
+                    "width": img.width,
+                    "height": img.height,
+                    "original_width": orig_w,
+                    "original_height": orig_h,
+                    "bytes": len(jpeg_bytes),
+                    "capture_ms": capture_ms,
+                    "window_title": win_title,
+                    "process_name": proc_name,
+                },
+            )
+        except Exception as exc:
+            logger.debug("Live vision frame capture failed: %s", exc)
+            return b"", "", {"error": str(exc), "capture_ms": round((time.perf_counter() - t0) * 1000.0, 1)}
 
     @staticmethod
     def capture_window_screenshot(
@@ -524,3 +589,6 @@ try {{
                 "bytes_count": shot.get("bytes_count"),
             },
         }
+
+
+capture_live_frame_jpeg = ScreenPerception.capture_live_frame_jpeg

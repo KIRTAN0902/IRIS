@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';" />
+  <title>IRIS Horizon</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: transparent;
+      user-select: none;
+      -webkit-user-select: none;
+      pointer-events: none;
+    }
+
+    .horizon-stage {
+      position: fixed;
+      top: 0;
+      left: 0;
+      width: 100vw;
+      height: 32px;
+      pointer-events: none;
+    }
+
+    /* Core crisp 2.5-3px luminous hairline along the very top edge */
+    .horizon-core {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 2.5px;
+      background: linear-gradient(
+        90deg,
+        rgba(31, 100, 95, 0.12) 0%,
+        rgba(34, 211, 238, 0.68) 32%,
+        rgba(103, 232, 249, 0.82) 50%,
+        rgba(34, 211, 238, 0.68) 68%,
+        rgba(31, 100, 95, 0.12) 100%
+      );
+      opacity: 0.68;
+      transform-origin: center top;
+      transition: background 240ms ease, height 220ms ease, opacity 240ms ease;
+    }
+
+    /* Soft downward ambient feathering (strictly confined inside the 28-32px strip) */
+    .horizon-feather {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 24px;
+      background: radial-gradient(
+        68% 100% at 50% 0%,
+        rgba(34, 211, 238, 0.28) 0%,
+        rgba(31, 100, 95, 0.12) 48%,
+        rgba(31, 100, 95, 0) 100%
+      );
+      opacity: 0.72;
+      transition: background 240ms ease, opacity 240ms ease, transform 220ms ease;
+    }
+
+    /* Executing horizontal luminous sweep beam */
+    .horizon-sweep {
+      position: absolute;
+      top: 0;
+      left: -30%;
+      width: 30%;
+      height: 3px;
+      background: linear-gradient(
+        90deg,
+        rgba(34, 211, 238, 0) 0%,
+        rgba(165, 243, 252, 0.95) 50%,
+        rgba(34, 211, 238, 0) 100%
+      );
+      box-shadow: 0 2px 12px 1px rgba(34, 211, 238, 0.55);
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    /* --- State: listening (subtle OLED-safe breathing cool cyan/teal hairline) --- */
+    body[data-state="listening"] .horizon-core {
+      height: 2.5px;
+      animation: breatheCore 3.6s ease-in-out infinite;
+    }
+    body[data-state="listening"] .horizon-feather {
+      animation: breatheFeather 3.6s ease-in-out infinite;
+    }
+
+    /* --- State: speaking (center widens smoothly like an organic soundwave) --- */
+    body[data-state="speaking"] .horizon-core {
+      height: 3px;
+      background: linear-gradient(
+        90deg,
+        rgba(31, 100, 95, 0.14) 0%,
+        rgba(34, 211, 238, 0.85) 26%,
+        rgba(165, 243, 252, 0.98) 50%,
+        rgba(34, 211, 238, 0.85) 74%,
+        rgba(31, 100, 95, 0.14) 100%
+      );
+      animation: waveCore 0.85s ease-in-out infinite;
+    }
+    body[data-state="speaking"] .horizon-feather {
+      background: radial-gradient(
+        52% 100% at 50% 0%,
+        rgba(56, 189, 248, 0.45) 0%,
+        rgba(34, 211, 238, 0.18) 52%,
+        rgba(31, 100, 95, 0) 100%
+      );
+      animation: waveFeather 0.85s ease-in-out infinite;
+    }
+
+    /* --- State: executing (sleek horizontal luminous sweep gliding along top bezel) --- */
+    body[data-state="executing"] .horizon-core {
+      height: 2.5px;
+      opacity: 0.48;
+    }
+    body[data-state="executing"] .horizon-feather {
+      opacity: 0.45;
+    }
+    body[data-state="executing"] .horizon-sweep {
+      opacity: 1;
+      animation: sweepGlide 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    }
+
+    /* --- State: approval (gentle warm amber pulse #f59e0b) --- */
+    body[data-state="approval"] .horizon-core {
+      height: 3px;
+      background: linear-gradient(
+        90deg,
+        rgba(245, 158, 11, 0.14) 0%,
+        rgba(245, 158, 11, 0.86) 30%,
+        rgba(253, 224, 71, 0.96) 50%,
+        rgba(245, 158, 11, 0.86) 70%,
+        rgba(245, 158, 11, 0.14) 100%
+      );
+      animation: approvalPulse 1.5s ease-in-out infinite;
+    }
+    body[data-state="approval"] .horizon-feather {
+      background: radial-gradient(
+        64% 100% at 50% 0%,
+        rgba(245, 158, 11, 0.36) 0%,
+        rgba(217, 119, 6, 0.14) 50%,
+        rgba(245, 158, 11, 0) 100%
+      );
+      animation: approvalPulse 1.5s ease-in-out infinite;
+    }
+
+    @keyframes breatheCore {
+      0%, 100% { opacity: 0.42; transform: scaleX(0.92); }
+      50%      { opacity: 0.78; transform: scaleX(1.0); }
+    }
+
+    @keyframes breatheFeather {
+      0%, 100% { opacity: 0.36; }
+      50%      { opacity: 0.72; }
+    }
+
+    @keyframes waveCore {
+      0%, 100% { transform: scaleY(1.0) scaleX(0.86); opacity: 0.76; }
+      50%      { transform: scaleY(1.55) scaleX(1.0); opacity: 1.0; }
+    }
+
+    @keyframes waveFeather {
+      0%, 100% { transform: scaleX(0.74) scaleY(0.85); opacity: 0.65; }
+      50%      { transform: scaleX(1.12) scaleY(1.15); opacity: 1.0; }
+    }
+
+    @keyframes sweepGlide {
+      0%   { left: -30%; }
+      100% { left: 100%; }
+    }
+
+    @keyframes approvalPulse {
+      0%, 100% { opacity: 0.48; }
+      50%      { opacity: 0.96; }
+    }
+  </style>
+</head>
+<body data-state="listening">
+  <div class="horizon-stage" aria-hidden="true">
+    <div class="horizon-feather"></div>
+    <div class="horizon-core"></div>
+    <div class="horizon-sweep"></div>
+  </div>
+  <script>
+    (function () {
+      var VALID = { listening: true, speaking: true, executing: true, approval: true };
+      window.__setHorizonState = function (state) {
+        var next = typeof state === 'string' && VALID[state] ? state : 'listening';
+        document.body.setAttribute('data-state', next);
+      };
+    })();
+  </script>
+</body>
+</html>
