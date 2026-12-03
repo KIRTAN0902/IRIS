@@ -140,6 +140,8 @@ function checkUrl(targetUrl, timeoutMs = 4000) {
   });
 }
 
+let backendStopSwept = false;
+
 function stopBackend() {
   const proc = backendProc;
   backendProc = null;
@@ -166,6 +168,30 @@ function stopBackend() {
       }
     } catch (err) {
       log(`Backend stop note (PID=${targetPid}): ${err?.message || err}`);
+    }
+  }
+
+  // Final Windows sweep: guarantee zero orphaned IRIS uvicorn/daemon or SpeechRecognitionEngine listeners survive
+  if (process.platform === 'win32' && !backendStopSwept) {
+    backendStopSwept = true;
+    try {
+      const sweepScript = [
+        "$me = $PID;",
+        "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {",
+        "  $_.ProcessId -ne $me -and (",
+        "    ($_.Name -match '^pythonw?\\.exe$' -and $_.CommandLine -match 'IRIS' -and $_.CommandLine -match 'uvicorn|run_daemon') -or",
+        "    ($_.Name -match '^powershell\\.exe$' -and $_.CommandLine -match 'SpeechRecognitionEngine')",
+        "  )",
+        "} | ForEach-Object { & taskkill /F /T /PID $_.ProcessId 2>$null | Out-Null }",
+      ].join(' ');
+      execFileSync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', sweepScript],
+        { stdio: 'ignore', windowsHide: true, timeout: 5000 },
+      );
+      log('Completed Windows orphan process sweep (backend + wake-word).');
+    } catch (err) {
+      log(`Windows orphan sweep note: ${err?.message || err}`);
     }
   }
 
@@ -215,6 +241,7 @@ async function ensureServices() {
         },
       );
       backendProc = child;
+      backendStopSwept = false;
       if (child.pid) {
         try { fs.writeFileSync(BACKEND_PID_FILE, String(child.pid), 'utf8'); } catch {}
       }
@@ -871,10 +898,14 @@ app.on('will-quit', () => {
 
 app.on('window-all-closed', () => {
   isQuitting = true;
+  if (distWatcher) {
+    try { distWatcher.close(); } catch {}
+    distWatcher = null;
+  }
   if (tray) {
     try { tray.destroy(); } catch {}
     tray = null;
   }
   stopBackend();
-  app.quit();
+  app.exit(0);
 });
