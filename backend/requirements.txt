@@ -10,4 +10,9 @@ python-dotenv>=1.0
 httpx>=0.27
 tzdata>=2024.2
 psycopg[binary]>=3.2
+pyyaml>=6.0
+numpy>=1.26
+sqlite-vec>=0.1.6
+mcp>=2.3.0
+
 

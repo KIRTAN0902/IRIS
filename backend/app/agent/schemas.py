@@ -143,6 +143,7 @@ class ChatMessageOut(BaseModel):
     created_at: datetime
     fast_path: bool = False
     visual_context: dict[str, Any] | None = None
+    memory_action: dict[str, Any] | None = None
 
 
 

@@ -46,6 +46,55 @@ SUPPORTED_LIVE_VOICES = (
 )
 
 
+def schedule_voice_turn_ingest(
+    user_text: str,
+    assistant_text: str,
+    pending_tasks: set[asyncio.Task[Any]],
+    *,
+    db_factory: Any = None,
+) -> asyncio.Task[Any] | None:
+    """Schedule non-blocking post-turn voice ingestion into OntologyIngestionPipeline.
+
+    Runs strictly asynchronously AFTER `turn_complete` so audio streaming and
+    `audio_end_to_first_chunk_ms` incur 0 ms overhead, and drains cleanly on WS close.
+    """
+    u_clean = (user_text or "").strip()
+    a_clean = (assistant_text or "").strip()
+    if not u_clean and not a_clean:
+        return None
+
+    combined = "\n".join(
+        part for part in (f"[USER] {u_clean}" if u_clean else "", f"[ASSISTANT] {a_clean}" if a_clean else "") if part
+    )
+
+    def _persist_sync() -> None:
+        from app.core.database import SessionLocal
+        from app.mcp.hooks import sync_interaction_to_brain
+
+        factory = db_factory or SessionLocal
+        db = factory()
+        try:
+            sync_interaction_to_brain(
+                db,
+                combined,
+                source_type="iris_voice",
+                source_client="iris_voice",
+            )
+        finally:
+            db.close()
+
+    async def _runner() -> None:
+        try:
+            await asyncio.to_thread(_persist_sync)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("voice_brain_ingest_skipped error=%s", type(exc).__name__)
+
+    task = asyncio.create_task(_runner())
+    pending_tasks.add(task)
+    task.add_done_callback(pending_tasks.discard)
+    return task
+
+
 def _normalise_language(raw: str | None) -> str:
     """Keep live speech in a supported English variant; default to English (India)."""
     tag = (raw or "").strip().replace("_", "-")
@@ -695,6 +744,9 @@ async def voice_live_websocket(
                             await websocket.send_json({"type": "pong"})
 
             active_tool_tasks: set[asyncio.Task] = set()
+            active_brain_tasks: set[asyncio.Task[Any]] = set()
+            turn_user_chunks: list[str] = []
+            turn_assistant_chunks: list[str] = []
 
             async def _run_tool_and_respond(fc) -> None:
                 logger.info("Gemini Live tool call received: %s with args: %s", fc.name, fc.args)
@@ -744,6 +796,7 @@ async def voice_live_websocket(
                                 turn_trace["pcm_bytes_out"] = int(turn_trace.get("pcm_bytes_out") or 0) + len(part.inline_data.data)
                                 await websocket.send_bytes(part.inline_data.data)
                             if getattr(part, "text", None):
+                                turn_assistant_chunks.append(part.text)
                                 await websocket.send_json({"type": "text", "text": part.text})
                     if sc:
                         interaction_status = getattr(sc, "interaction_status", None)
@@ -760,9 +813,11 @@ async def voice_live_websocket(
                             })
                         out_tr = getattr(sc, "output_transcription", None)
                         if out_tr and getattr(out_tr, "text", None):
+                            turn_assistant_chunks.append(out_tr.text)
                             await websocket.send_json({"type": "text", "text": out_tr.text})
                         in_tr = getattr(sc, "input_transcription", None)
                         if in_tr and getattr(in_tr, "text", None):
+                            turn_user_chunks.append(in_tr.text)
                             await websocket.send_json({"type": "input_transcript", "text": in_tr.text})
                     if sc and sc.turn_complete:
                         now_ts = _time.perf_counter()
@@ -797,6 +852,13 @@ async def voice_live_websocket(
                         )
                         await websocket.send_json(metrics)
                         await websocket.send_json({"type": "turn_complete"})
+                        # Non-blocking post-turn graph ingestion (0 ms added to audio/turn_complete)
+                        u_turn = " ".join(turn_user_chunks).strip()
+                        a_turn = " ".join(turn_assistant_chunks).strip()
+                        turn_user_chunks.clear()
+                        turn_assistant_chunks.clear()
+                        if u_turn or a_turn:
+                            schedule_voice_turn_ingest(u_turn, a_turn, active_brain_tasks)
                         turn_trace["first_chunk_ts"] = None
                         turn_trace["tool_call_ms"] = 0.0
                         turn_trace["pcm_bytes_out"] = 0
@@ -820,6 +882,8 @@ async def voice_live_websocket(
                     task.cancel()
                 if active_tool_tasks:
                     await asyncio.gather(*active_tool_tasks, return_exceptions=True)
+                if active_brain_tasks:
+                    await asyncio.gather(*list(active_brain_tasks), return_exceptions=True)
                 bridge.detach_live_session()
     except WebSocketDisconnect as exc:
         logger.info(

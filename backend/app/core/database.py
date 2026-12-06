@@ -9,10 +9,11 @@ Supports both Supabase PostgreSQL (production/staging) and SQLite (local testing
 
 import os
 from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
@@ -122,9 +123,42 @@ if _is_sqlite:
         # Apply SQLite PRAGMAs only for sqlite3 connections
         if dbapi_connection.__class__.__module__.startswith("sqlite3"):
             cursor = dbapi_connection.cursor()
-            cursor.execute("PRAGMA foreign_keys=ON")
             cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA synchronous=NORMAL")
+            cursor.execute("PRAGMA busy_timeout=5000")
+            cursor.execute("PRAGMA foreign_keys=ON")
             cursor.close()
+            try:
+                import sqlite_vec
+
+                dbapi_connection.enable_load_extension(True)
+                sqlite_vec.load(dbapi_connection)
+                dbapi_connection.enable_load_extension(False)
+            except Exception:
+                try:
+                    dbapi_connection.enable_load_extension(False)
+                except Exception:
+                    pass
+
+
+@contextmanager
+def begin_immediate_write(db: Session) -> Generator[Session, None, None]:
+    """Acquire a SQLite BEGIN IMMEDIATE write lock for safe concurrent writers.
+
+    Prevents SQLITE_BUSY / deadlocks when IRIS FastAPI and stdio MCP subprocesses
+    write to the same WAL-mode iris.db concurrently. On non-SQLite dialects,
+    yields inside a normal transaction boundary.
+    """
+    bind = db.get_bind()
+    is_sqlite = bind is not None and bind.dialect.name == "sqlite"
+    if is_sqlite and not db.in_transaction():
+        db.execute(text("BEGIN IMMEDIATE"))
+    try:
+        yield db
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
 
 
 SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)

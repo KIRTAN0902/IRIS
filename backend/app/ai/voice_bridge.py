@@ -455,6 +455,46 @@ class UnifiedVoiceBridge:
             "instruction": f"Reply aloud with ONLY this exact sentence: {confirmation}",
         }
 
+    async def approve_secret_share(
+        self,
+        client_id: str,
+        scope_hint: str = "*",
+        ttl_seconds: int = 300,
+    ) -> dict[str, Any]:
+        """Mint a single-use Tier-2 secret approval ticket for an external AI client."""
+        from app.agent.tools.brain import approve_secret_share_action
+
+        db = self.db_factory()
+        try:
+            return approve_secret_share_action(
+                db,
+                client_id=client_id,
+                scope_hint=scope_hint,
+                ttl_seconds=ttl_seconds,
+            )
+        finally:
+            db.close()
+
+    async def ingest_clipboard_handoff(
+        self,
+        project: str,
+        title: str = "Clipboard Handoff",
+        target_client: str = "antigravity",
+    ) -> dict[str, Any]:
+        """Capture current Windows clipboard text verbatim into IRIS Brain as a pending handoff."""
+        from app.agent.tools.brain import ingest_clipboard_handoff_action
+
+        db = self.db_factory()
+        try:
+            return ingest_clipboard_handoff_action(
+                db,
+                project=project,
+                title=title,
+                target_client=target_client,
+            )
+        finally:
+            db.close()
+
     # --- Tool Registration for LiveConnectConfig -----------------------------
 
     NON_BLOCKING_TOOLS: frozenset[str] = frozenset({
@@ -465,6 +505,8 @@ class UnifiedVoiceBridge:
         "execute_iris_command",
         "manage_daily_tasks",
         "inspect_current_screen",
+        "approve_secret_share",
+        "ingest_clipboard_handoff",
     })
 
     def get_callable_tools(self) -> list[Callable[..., Any]]:
@@ -481,6 +523,8 @@ class UnifiedVoiceBridge:
             self.query_screen_followup,
             self.manage_daily_tasks,
             self.execute_iris_command,
+            self.approve_secret_share,
+            self.ingest_clipboard_handoff,
         ]
 
     def get_live_tools(self, client: Any = None) -> list[Any]:
@@ -524,6 +568,8 @@ class UnifiedVoiceBridge:
             "manage_daily_tasks": self.manage_daily_tasks,
             "inspect_current_screen": self.inspect_current_screen,
             "query_screen_followup": self.query_screen_followup,
+            "approve_secret_share": self.approve_secret_share,
+            "ingest_clipboard_handoff": self.ingest_clipboard_handoff,
             # Legacy aliases
             "launch_laptop_app": self.launch_laptop_app,
             "launch_mobile_app": self.launch_mobile_app,

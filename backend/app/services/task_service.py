@@ -100,6 +100,9 @@ def create_task(db: Session, user_id: int, data: TaskCreate) -> Task:
     db.commit()
     db.refresh(task)
     _invalidate_ctx(user_id)
+    from app.mcp.hooks import sync_task_to_brain
+
+    sync_task_to_brain(db, task, event_type="task_created")
     return task
 
 
@@ -124,6 +127,9 @@ def update_task(db: Session, user_id: int, task_id: int, data: TaskUpdate) -> Ta
     db.commit()
     db.refresh(task)
     _invalidate_ctx(user_id)
+    from app.mcp.hooks import sync_task_to_brain
+
+    sync_task_to_brain(db, task, event_type="task_updated")
     return task
 
 
@@ -155,6 +161,9 @@ def complete_task(db: Session, user_id: int, task_id: int, actual_duration: int 
     db.commit()
     db.refresh(task)
     _invalidate_ctx(user_id)
+    from app.mcp.hooks import sync_task_to_brain
+
+    sync_task_to_brain(db, task, event_type="task_completed")
     return task
 
 

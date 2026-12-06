@@ -100,6 +100,7 @@ def get_conversation(
                 created_at=m.created_at,
                 fast_path=bool(meta.get("fast_path", False)),
                 visual_context=meta.get("visual_context"),
+                memory_action=meta.get("memory_action"),
             )
         )
 
@@ -188,6 +189,63 @@ async def send_message(
         finally:
             images_to_process.clear()
         return msg_out
+
+    # Phase 7.3: Intercept explicit `/memory <instruction>` slash commands directly
+    if (payload.content or "").strip().lower().startswith("/memory"):
+        from app.mcp.memory_commands import default_memory_command_engine
+        from app.models.ai_conversation import AIMessage
+        from app.models.enums import AIRole
+        from app.utils.datetime import utcnow
+
+        conv = (
+            db.query(AIConversation)
+            .filter(AIConversation.id == conversation_id, AIConversation.user_id == user.id)
+            .first()
+        )
+        if not conv:
+            raise HTTPException(status_code=404, detail="Conversation not found.")
+
+        mem_res = default_memory_command_engine.execute_command(
+            db,
+            payload.content.strip(),
+            source_client="iris_chat",
+        )
+        u_msg = AIMessage(
+            conversation_id=conv.id,
+            role=AIRole.USER,
+            content=payload.content.strip(),
+            metadata_json={"source": "MEMORY_COMMAND"},
+        )
+        a_msg = AIMessage(
+            conversation_id=conv.id,
+            role=AIRole.ASSISTANT,
+            content=str(mem_res.get("summary") or "Memory command processed."),
+            metadata_json={
+                "source": "MEMORY_COMMAND",
+                "fast_path": True,
+                "memory_action": mem_res,
+            },
+        )
+        conv.updated_at = utcnow()
+        db.add(u_msg)
+        db.add(a_msg)
+        db.commit()
+        db.refresh(a_msg)
+        return ChatMessageOut(
+            id=a_msg.id,
+            conversation_id=conv.id,
+            role=a_msg.role.value if hasattr(a_msg.role, "value") else str(a_msg.role),
+            content=a_msg.content,
+            actions_taken=[],
+            evidence=[],
+            recommended_action=None,
+            source="MEMORY_COMMAND",
+            memories_updated=[],
+            created_at=a_msg.created_at,
+            fast_path=True,
+            visual_context=None,
+            memory_action=mem_res,
+        )
 
     msg_out, _ = await default_agent.run_turn(
         db=db,

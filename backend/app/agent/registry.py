@@ -222,6 +222,12 @@ def create_default_registry() -> ToolRegistry:
     for tool in knowledge_tools():
         registry.register(tool)
 
+    # IRIS Brain Tier-2 approval & clipboard handoff tools
+    from app.agent.tools.brain import brain_tools
+
+    for tool in brain_tools():
+        registry.register(tool)
+
     # Slack workspace integrations (for Workspace coworker)
     for tool in slack_tools():
         registry.register(tool)

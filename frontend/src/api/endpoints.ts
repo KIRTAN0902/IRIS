@@ -48,6 +48,7 @@ import type {
   ChatMessageOut,
   ConversationDetailOut,
   ConversationOut,
+  MemoryActionPayload,
   VisionIngestResponse,
 
   TaskCreate,
@@ -680,4 +681,19 @@ export const knowledgeApi = {
 
   migrateMemory: (body: { dry_run?: boolean; limit?: number }) =>
     api.post<Record<string, unknown>>("/knowledge/migrate-memory", body),
+};
+
+// --- Memory Slash Commands (/api/memory/*) -------------------------------------
+
+export const memoryCommandsApi = {
+  run: (instruction: string, conversation_id?: number) =>
+    api.post<MemoryActionPayload>("/memory/command", { instruction, conversation_id }),
+  confirm: (
+    planId: string,
+    body: { selected_node_ids?: string[]; message_id?: number } = {},
+  ) => api.post<MemoryActionPayload>(`/memory/command/${encodeURIComponent(planId)}/confirm`, body),
+  cancel: (planId: string, body: { message_id?: number } = {}) =>
+    api.post<MemoryActionPayload>(`/memory/command/${encodeURIComponent(planId)}/cancel`, body),
+  undo: (undoToken: string, body: { message_id?: number } = {}) =>
+    api.post<MemoryActionPayload>(`/memory/undo/${encodeURIComponent(undoToken)}`, body),
 };

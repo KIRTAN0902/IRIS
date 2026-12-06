@@ -451,6 +451,17 @@ class IrisAgent:
             except Exception as exc:  # noqa: BLE001 - knowledge is additive
                 logger.debug("knowledge_capture_skipped error_type=%s", type(exc).__name__)
                 db.rollback()
+            try:
+                from app.mcp.hooks import sync_interaction_to_brain
+
+                sync_interaction_to_brain(
+                    db,
+                    user_message,
+                    source_type="iris_chat",
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("brain_capture_skipped error_type=%s", type(exc).__name__)
+                db.rollback()
         return out, conversation
 
     async def remember_turn(self, db: Session, user: User, message_id: int) -> list[dict[str, Any]]:
@@ -553,7 +564,10 @@ HOW YOU OPERATE:
 2. AWARE: Know what is pending, what matters most, what is already done and what is next. Do not ask the user for information that is already in your context.
 3. PERSONAL: Tailor every suggestion to their routine, work style, peak hours, focus length and estimation habits (e.g. pad estimates if they usually run long, put deep work in their peak window). Honour every stated preference, constraint and instruction.
 4. ANTICIPATE: If something important needs attention (overdue work, a deadline today, a clash with the next commitment, working past sleep time, a goal falling behind), say so briefly even if not asked.
-5. ACT & KNOWLEDGE BASE: When the user asks to change something or remember/update a fact, preference, decision, or goal, use your tools (`manage_knowledge`, `search_knowledge`, `vault_note`). For lasting facts or updates, use `manage_knowledge(action="capture"|"supersede"|"archive"|"merge"|"resolve_review")`.
+5. ACT & AUTONOMOUS BRAIN CURATION:
+   - When the user asks to change something or remember/update a fact, preference, decision, or goal, use your tools (`manage_knowledge`, `search_knowledge`, `curate_knowledge`, `vault_note`).
+   - AUTONOMOUS CURATION IN CHAT & VOICE: Whenever the user naturally states a durable project lifecycle change (`stopped`, `paused`, `sleep mode`, `resumed`, `not finalized / tentative`) or updates a tool/model/preference (`switched from X to Y`), proactively call `curate_knowledge` (`action="set_status"` for `active | sleeping | tentative`, or `action="update"` to update in-place with history), then confirm concisely what was updated.
+   - SAFE BOUNDARY FOR REMOVALS: Single-node `update` and `set_status` (`active | sleeping | tentative`) execute immediately. For multi-node or destructive removals (`archive` / `delete` / `terminated program`), ALWAYS call `curate_knowledge(action="preview_archive", node_id_or_key="...")` first, list the matched nodes to the user, and ask for confirmation before archiving.
 6. ONE MEMORY: Every conversation with the user shares the same memory. What was discussed in other conversations (below) is something you already know; connect it naturally (e.g. relate internship plans to startup decisions). Never say you cannot see other conversations; use search_conversations / get_conversation for details.
 7. HONEST: Not connected yet: {unavailable}. Say so instead of guessing.
 9. FULL LAPTOP ACCESS & CONTROL (TERMINAL & FILESYSTEM): You have unrestricted, full access to the user's entire Windows laptop workstation:

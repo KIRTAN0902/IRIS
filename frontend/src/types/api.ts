@@ -783,6 +783,42 @@ export interface AIMemoryUpdated {
   importance: number;
 }
 
+export interface MemoryActionChange {
+  node_id: string;
+  canonical_key?: string;
+  node_type?: string;
+  title: string;
+  action: string;
+  before?: string | null;
+  after?: string | null;
+  restored_status?: string;
+}
+
+export interface MemoryProposedAction {
+  node_id: string;
+  canonical_key: string;
+  node_type: string;
+  layer: "knowledge" | "execution" | string;
+  title: string;
+  summary?: string;
+  current_status: string;
+  action: string;
+  reason: string;
+  selected: boolean;
+}
+
+export interface MemoryActionPayload {
+  ok: boolean;
+  state: "applied" | "confirmation_required" | "reverted" | "cancelled" | "noop";
+  plan_id?: string | null;
+  instruction?: string;
+  summary: string;
+  changes?: MemoryActionChange[];
+  proposed_actions?: MemoryProposedAction[];
+  undo_token?: string | null;
+  reverted_count?: number;
+}
+
 export interface ChatMessageOut {
   id: number;
   conversation_id: number;
@@ -802,6 +838,7 @@ export interface ChatMessageOut {
   created_at: Iso;
   fast_path?: boolean;
   visual_context?: VisualContext | null;
+  memory_action?: MemoryActionPayload | null;
 }
 
 export interface ConversationOut {

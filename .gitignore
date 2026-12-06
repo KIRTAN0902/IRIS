@@ -14,6 +14,7 @@ venv/
 *.db
 *.db-wal
 *.db-shm
+*.db.bak*
 *.sqlite
 *.sqlite3
 
@@ -35,6 +36,7 @@ Thumbs.db
 # Frontend
 node_modules/
 dist/
+*.tsbuildinfo
 
 # Data & Mesh Vault
 data/

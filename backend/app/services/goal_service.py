@@ -54,6 +54,9 @@ def create_goal(db: Session, user_id: int, data: GoalCreate) -> Goal:
     db.commit()
     db.refresh(goal)
     _invalidate_ctx(user_id)
+    from app.mcp.hooks import sync_goal_to_brain
+
+    sync_goal_to_brain(db, goal, event_type="goal_created")
     return goal
 
 
@@ -93,6 +96,9 @@ def update_goal(db: Session, user_id: int, goal_id: int, data: GoalUpdate) -> Go
     db.commit()
     db.refresh(goal)
     _invalidate_ctx(user_id)
+    from app.mcp.hooks import sync_goal_to_brain
+
+    sync_goal_to_brain(db, goal, event_type="goal_updated")
     return goal
 
 

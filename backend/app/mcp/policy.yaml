@@ -1,0 +1,39 @@
+version: 1
+enforcement_point: outbound_only
+
+tiers:
+  operational:
+    auto_allow: true
+    scrub_inline_secrets: true
+    description: >
+      Everyday project context, tasks, priorities, checkpoints, handoffs, and
+      decisions. Auto-allowed immediately on egress with inline accidental
+      secret scrubbing on the outbound copy only.
+  secrets:
+    auto_allow: false
+    require_approval: true
+    interactive_timeout_seconds: 60
+    leak_on_deny_bytes: 0
+    description: >
+      Credential-fishing queries or nodes explicitly tagged sensitivity=secret.
+      Requires an active single-use mcp_secret_approvals ticket or explicit
+      local user confirmation. Leaks 0 bytes on denial or timeout.
+
+credential_query_keywords:
+  - password
+  - passwd
+  - api key
+  - api_key
+  - apikey
+  - ".env"
+  - private key
+  - bearer token
+  - secret
+  - db password
+  - database password
+  - credentials
+  - access token
+  - client secret
+  - auth token
+  - jwt token
+  - connection string

@@ -164,13 +164,20 @@ def create_app() -> FastAPI:
     for app_origin in ["https://localhost", "capacitor://localhost"]:
         if app_origin not in cors_origins:
             cors_origins.append(app_origin)
+    _extension_origin_regex = r"^(chrome|edge)-extension://[a-z0-9-]+$"
     if settings.is_development:
-        for dev_origin in ["http://localhost:5173", "http://127.0.0.1:5173"]:
+        for dev_origin in [
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:5179",
+            "http://127.0.0.1:5179",
+        ]:
             if dev_origin not in cors_origins:
                 cors_origins.append(dev_origin)
         app.add_middleware(
             CORSMiddleware,
             allow_origins=cors_origins,
+            allow_origin_regex=_extension_origin_regex,
             allow_credentials=True,
             allow_methods=["*"],
             allow_headers=["*"],
@@ -179,6 +186,7 @@ def create_app() -> FastAPI:
         app.add_middleware(
             CORSMiddleware,
             allow_origins=cors_origins,
+            allow_origin_regex=_extension_origin_regex,
             allow_credentials=True,
             allow_methods=["*"],
             allow_headers=["*"],
@@ -212,6 +220,7 @@ def create_app() -> FastAPI:
         ai,
         analytics,
         assistant,
+        brain,
         chat,
         coding,
         coding_execution,
@@ -226,6 +235,7 @@ def create_app() -> FastAPI:
         habits,
         health,
         intelligence,
+        memory_commands,
         mesh,
         projects,
         remote_workspaces,
@@ -257,6 +267,8 @@ def create_app() -> FastAPI:
     app.include_router(analytics.router, prefix=api)
     app.include_router(ai.router, prefix=api)
     app.include_router(knowledge.router, prefix=api)
+    app.include_router(brain.router, prefix=api)
+    app.include_router(memory_commands.router, prefix=api)
     app.include_router(intelligence.router, prefix=api)
     app.include_router(chat.router, prefix=api)
     app.include_router(assistant.router, prefix=api)

@@ -25,6 +25,14 @@ from app.models.knowledge import (
     KnowledgeSource,
     KnowledgeVersion,
 )
+from app.models.knowledge_brain import (
+    KBEdge,
+    KBEpisode,
+    KBNode,
+    MCPPolicyAudit,
+    MCPSecretApproval,
+    MCPSyncCursor,
+)
 from app.models.lead import Lead
 from app.models.mesh_pairing import MeshPairing, MeshRelayMessage
 from app.models.metric import Metric
@@ -60,6 +68,9 @@ __all__ = [
     "Goal",
     "Habit",
     "HabitLog",
+    "KBEdge",
+    "KBEpisode",
+    "KBNode",
     "KnowledgeClaim",
     "KnowledgeEmbedding",
     "KnowledgeEvidence",
@@ -72,6 +83,9 @@ __all__ = [
     "KnowledgeSource",
     "KnowledgeVersion",
     "Lead",
+    "MCPPolicyAudit",
+    "MCPSecretApproval",
+    "MCPSyncCursor",
     "MeshPairing",
     "MeshRelayMessage",
     "Metric",

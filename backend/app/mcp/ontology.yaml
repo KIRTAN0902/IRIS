@@ -1,0 +1,205 @@
+version: 2
+name: iris-unified-ontology
+
+classes:
+  # Layer 1 — Core Knowledge & Identity Graph (layer: "knowledge")
+  self:
+    parent: actor
+    layer: knowledge
+    key_prefix: "self:"
+    functional_by_parent_topic: false
+    aliases: ["root", "owner", "me", "kirtan"]
+  identity:
+    parent: actor
+    layer: knowledge
+    key_prefix: "identity:"
+    functional_by_parent_topic: false
+    aliases: ["role", "trait", "philosophy", "interest", "principle"]
+  project:
+    parent: work_unit
+    layer: knowledge
+    key_prefix: "project:"
+    functional_by_parent_topic: false
+    aliases: ["repo", "repository", "app", "workspace", "codebase", "domain"]
+  concept:
+    parent: knowledge_item
+    layer: knowledge
+    key_prefix: "concept:"
+    functional_by_parent_topic: false
+    aliases: ["architecture", "pattern", "theme", "topic", "methodology"]
+  tech:
+    parent: knowledge_item
+    layer: knowledge
+    key_prefix: "tech:"
+    functional_by_parent_topic: false
+    aliases: ["technology", "library", "framework", "tool", "model", "protocol", "hardware"]
+  knowledge:
+    parent: knowledge_item
+    layer: knowledge
+    key_prefix: "knowledge:"
+    functional_by_parent_topic: false
+    aliases: ["spec", "insight", "documentation", "architecture_note"]
+  decision:
+    parent: knowledge_item
+    layer: knowledge
+    key_prefix: "decision:"
+    functional_by_parent_topic: true
+    aliases: ["arch_decision", "adr", "choice"]
+  fact:
+    parent: knowledge_item
+    layer: knowledge
+    key_prefix: "fact:"
+    functional_by_parent_topic: false
+    aliases: ["note", "memory", "observation", "context"]
+  preference:
+    parent: knowledge_item
+    layer: knowledge
+    key_prefix: "preference:"
+    functional_by_parent_topic: true
+    aliases: ["pref", "style", "user_preference"]
+  habit_pattern:
+    parent: knowledge_item
+    layer: knowledge
+    key_prefix: "habit_pattern:"
+    functional_by_parent_topic: false
+    aliases: ["habit", "routine"]
+  person:
+    parent: actor
+    layer: knowledge
+    key_prefix: "person:"
+    functional_by_parent_topic: false
+    aliases: ["user", "contact", "teammate", "collaborator", "mentor"]
+
+  # Layer 2 — Execution & Workflow Layer (layer: "execution")
+  goal:
+    parent: intent
+    layer: execution
+    key_prefix: "goal:"
+    functional_by_parent_topic: false
+    aliases: ["objective", "milestone_goal", "okr"]
+  priority:
+    parent: intent
+    layer: execution
+    key_prefix: "priority:"
+    functional_by_parent_topic: true
+    aliases: ["constraint", "focus", "guardrail"]
+  task:
+    parent: work_unit
+    layer: execution
+    key_prefix: "task:"
+    functional_by_parent_topic: false
+    aliases: ["todo", "action_item", "ticket", "issue"]
+  checkpoint:
+    parent: work_unit
+    layer: execution
+    key_prefix: "checkpoint:"
+    functional_by_parent_topic: false
+    aliases: ["progress", "milestone", "status_update"]
+  handoff:
+    parent: work_unit
+    layer: execution
+    key_prefix: "handoff:"
+    functional_by_parent_topic: false
+    aliases: ["handoff_capsule", "brief"]
+  blocker:
+    parent: knowledge_item
+    layer: execution
+    key_prefix: "blocker:"
+    functional_by_parent_topic: false
+    aliases: ["risk", "obstacle", "impediment"]
+
+relations:
+  # Layer 1 identity & bridge relations
+  WORKS_ON:
+    domain: ["self", "person"]
+    range: ["project"]
+    acyclic: false
+    inverse_hint: "WORKED_ON_BY"
+  DEFINES:
+    domain: ["identity", "preference", "habit_pattern"]
+    range: ["self"]
+    acyclic: false
+    inverse_hint: "DEFINED_BY"
+  APPLIES_CONCEPT:
+    domain: ["project", "knowledge", "decision", "checkpoint", "task", "fact", "goal"]
+    range: ["concept"]
+    acyclic: false
+    inverse_hint: "APPLIED_IN"
+  USES_TECH:
+    domain: ["project", "knowledge", "decision", "checkpoint", "task", "fact", "concept"]
+    range: ["tech"]
+    acyclic: false
+    inverse_hint: "USED_BY"
+  RELATES_TO:
+    domain: ["concept", "tech", "knowledge", "identity"]
+    range: ["concept", "tech", "knowledge", "identity"]
+    acyclic: false
+    inverse_hint: "RELATED_TO"
+  KNOWS_ABOUT:
+    domain: ["project", "self", "person"]
+    range: ["knowledge", "fact", "decision", "concept", "tech"]
+    acyclic: false
+    inverse_hint: "KNOWN_BY"
+  TARGETS:
+    domain: ["goal", "priority", "task"]
+    range: ["project", "self"]
+    acyclic: false
+    inverse_hint: "TARGETED_BY"
+
+  # Existing Phase 1-5 relations (100% backward-compatible)
+  PART_OF:
+    domain: ["task", "project", "goal", "priority", "blocker", "knowledge"]
+    range: ["project", "goal", "self"]
+    acyclic: true
+    inverse_hint: "CONTAINS"
+  BELONGS_TO:
+    domain: ["priority", "fact", "decision", "preference", "blocker", "task", "habit_pattern", "tech", "person", "goal", "knowledge", "concept", "identity"]
+    range: ["project", "goal", "person", "self"]
+    acyclic: false
+    inverse_hint: "HAS_ITEM"
+  HAS_CHECKPOINT:
+    domain: ["checkpoint"]
+    range: ["project", "goal", "self"]
+    acyclic: false
+    inverse_hint: "CHECKPOINT_OF"
+  HAS_HANDOFF:
+    domain: ["handoff"]
+    range: ["project", "goal", "self"]
+    acyclic: false
+    inverse_hint: "HANDOFF_OF"
+  DECIDED_FOR:
+    domain: ["decision", "knowledge"]
+    range: ["project", "goal", "task", "self"]
+    acyclic: false
+    inverse_hint: "HAS_DECISION"
+  ADVANCES:
+    domain: ["task", "project", "checkpoint", "decision", "priority", "goal", "fact", "knowledge"]
+    range: ["goal", "project"]
+    acyclic: true
+    inverse_hint: "ADVANCED_BY"
+  BLOCKS:
+    domain: ["blocker", "task", "fact", "decision"]
+    range: ["project", "task", "goal", "self"]
+    acyclic: false
+    inverse_hint: "BLOCKED_BY"
+  SUPERSEDES:
+    domain: ["*"]
+    range: ["*"]
+    same_class: true
+    acyclic: true
+    inverse_hint: "SUPERSEDED_BY"
+  DERIVED_FROM:
+    domain: ["decision", "fact", "task", "priority", "preference", "blocker", "knowledge", "concept"]
+    range: ["handoff", "checkpoint", "decision", "fact", "knowledge"]
+    acyclic: true
+    inverse_hint: "PRODUCED"
+  OBSERVED_IN:
+    domain: ["habit_pattern", "preference", "fact", "identity"]
+    range: ["project", "goal", "task", "self"]
+    acyclic: false
+    inverse_hint: "EXHIBITS"
+  ASSOCIATED_WITH:
+    domain: ["self", "identity", "project", "concept", "tech", "knowledge", "decision", "fact", "preference", "priority", "task", "goal", "person", "blocker", "habit_pattern"]
+    range: ["self", "identity", "project", "concept", "tech", "knowledge", "decision", "fact", "preference", "priority", "task", "goal", "person", "blocker", "habit_pattern"]
+    acyclic: false
+    inverse_hint: "ASSOCIATED_WITH"

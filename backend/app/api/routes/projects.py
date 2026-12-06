@@ -50,6 +50,9 @@ def create_project(
     db.add(project)
     db.commit()
     db.refresh(project)
+    from app.mcp.hooks import sync_project_to_brain
+
+    sync_project_to_brain(db, project)
     project.task_count = 0
     return ProjectOut.model_validate(project)
 
@@ -81,6 +84,9 @@ def update_project(
         setattr(project, key, value)
     db.commit()
     db.refresh(project)
+    from app.mcp.hooks import sync_project_to_brain
+
+    sync_project_to_brain(db, project)
     project.task_count = len(project.tasks)
     return ProjectOut.model_validate(project)
 

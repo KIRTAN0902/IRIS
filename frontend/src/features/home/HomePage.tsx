@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { ArrowUp, Mic, Monitor, Play, Plus, X } from "lucide-react";
+import { ArrowUp, Brain, Mic, Monitor, Play, Plus, X } from "lucide-react";
 import {
   useCompleteTask,
   useConversation,
@@ -16,6 +16,7 @@ import type { ChatMessageOut, TaskOut } from "@/types/api";
 import { useVoiceSession } from "@/features/home/VoiceSession";
 import { VOICE_ENGINE_LABELS } from "@/features/home/voice";
 import { IrisSphere } from "@/features/home/IrisSphere";
+import { MemoryActionCard } from "@/features/home/MemoryActionCard";
 import { OrchestratedDashboard } from "@/features/home/OrchestratedDashboard";
 import { launchPhoneApp } from "@/lib/appLauncher";
 
@@ -356,6 +357,33 @@ function Conversation({
   );
 }
 
+const SLASH_COMMANDS = [
+  {
+    cmd: "/memory ",
+    label: "/memory",
+    description: "Curate, update, sleep, or remove facts in IRIS's brain",
+    example: "/memory put nexus on sleep",
+  },
+  {
+    cmd: "/memory sleep ",
+    label: "/memory sleep",
+    description: "Pause a project into cold reference (outer orbit)",
+    example: "/memory sleep nexus",
+  },
+  {
+    cmd: "/memory update ",
+    label: "/memory update",
+    description: "Update a model, decision, or fact in-place with history",
+    example: "/memory switched from gemini 3.8 flash to gemini 4",
+  },
+  {
+    cmd: "/memory remove ",
+    label: "/memory remove",
+    description: "Preview and soft-archive obsolete topic or project data",
+    example: "/memory remove outreach program data",
+  },
+];
+
 function Composer({
   value,
   onChange,
@@ -384,6 +412,40 @@ function Composer({
   const ref = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [capturingScreen, setCapturingScreen] = useState(false);
+  const [slashDismissed, setSlashDismissed] = useState(false);
+  const [slashIndex, setSlashIndex] = useState(0);
+
+  const trimmedStart = value.trimStart();
+  const isMemoryMode = /^\/memory(?:\s|$)/i.test(trimmedStart);
+  const slashToken = trimmedStart.startsWith("/") && !trimmedStart.includes("\n") ? trimmedStart : "";
+  const filteredCommands =
+    slashToken && !slashDismissed
+      ? SLASH_COMMANDS.filter((item) => {
+          const low = slashToken.toLowerCase();
+          // Keep popover visible while typing "/", "/m...", "/memory", or "/memory <subprefix>"
+          if (low === "/") return true;
+          if (item.cmd.toLowerCase().startsWith(low)) return true;
+          if (item.label.toLowerCase().startsWith(low)) return true;
+          return false;
+        })
+      : [];
+  const showSlashMenu = filteredCommands.length > 0;
+
+  useEffect(() => {
+    if (!trimmedStart.startsWith("/")) {
+      setSlashDismissed(false);
+      setSlashIndex(0);
+    } else if (slashIndex >= filteredCommands.length) {
+      setSlashIndex(0);
+    }
+  }, [trimmedStart, filteredCommands.length, slashIndex]);
+
+  const applySlashCommand = (cmd: string) => {
+    onChange(cmd);
+    setSlashDismissed(true);
+    setSlashIndex(0);
+    setTimeout(() => ref.current?.focus(), 0);
+  };
 
   const handleCaptureScreen = async (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -438,6 +500,57 @@ function Composer({
       }}
       className="flex flex-col rounded-3xl border border-ops-line-bright bg-ops-void p-2.5 focus-within:border-ink-faint cursor-text relative z-10 transition-colors shadow-sm"
     >
+      {showSlashMenu && (
+        <div
+          role="listbox"
+          aria-label="Slash commands"
+          onClick={(e) => e.stopPropagation()}
+          className="absolute bottom-full left-0 right-0 mb-2 overflow-hidden rounded-2xl border border-ops-line-bright bg-ops-panel shadow-lg"
+        >
+          <div className="flex items-center justify-between border-b border-ops-line px-3.5 py-2 text-[11px] font-medium text-ink-faint">
+            <span className="inline-flex items-center gap-1.5">
+              <Brain size={12} className="text-ai" />
+              IRIS Commands
+            </span>
+            <span>↑↓ navigate · Enter/Tab fill · Esc close</span>
+          </div>
+          <ul className="py-1">
+            {filteredCommands.map((item, idx) => (
+              <li key={item.cmd}>
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={idx === slashIndex}
+                  onMouseEnter={() => setSlashIndex(idx)}
+                  onClick={() => applySlashCommand(item.cmd)}
+                  className={cn(
+                    "flex w-full items-center justify-between gap-3 px-3.5 py-2 text-left transition-colors cursor-pointer",
+                    idx === slashIndex ? "bg-ops-raised text-ink" : "text-ink-dim hover:bg-ops-raised/60",
+                  )}
+                >
+                  <div className="min-w-0">
+                    <span className="font-mono text-[12.5px] font-semibold text-ai">{item.label}</span>
+                    <p className="text-[12px] text-ink-dim">{item.description}</p>
+                  </div>
+                  <span className="hidden sm:inline shrink-0 font-mono text-[11px] text-ink-faint">
+                    {item.example}
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {isMemoryMode && (
+        <div className="mb-1.5 ml-2 flex items-center gap-1.5 text-[11px] text-ai">
+          <span className="inline-flex items-center gap-1 rounded-md border border-ai/30 bg-ai-dim px-1.5 py-0.5 font-mono font-medium">
+            <Brain size={11} />
+            /memory
+          </span>
+          <span className="text-ink-faint">Curate IRIS Brain directly (updates &amp; sleep apply with Undo; removals ask confirmation)</span>
+        </div>
+      )}
       <input
         ref={fileInputRef}
         type="file"
@@ -542,14 +655,43 @@ function Composer({
           value={value}
           disabled={disabled}
           autoFocus={autoFocus}
-          onChange={(e) => onChange(e.target.value)}
+          onChange={(e) => {
+            setSlashDismissed(false);
+            onChange(e.target.value);
+          }}
           onKeyDown={(e) => {
+            if (showSlashMenu) {
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                setSlashIndex((i) => (i + 1) % filteredCommands.length);
+                return;
+              }
+              if (e.key === "ArrowUp") {
+                e.preventDefault();
+                setSlashIndex((i) => (i - 1 + filteredCommands.length) % filteredCommands.length);
+                return;
+              }
+              if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey && trimmedStart === filteredCommands[slashIndex]?.label)) {
+                e.preventDefault();
+                applySlashCommand(filteredCommands[slashIndex].cmd);
+                return;
+              }
+              if (e.key === "Escape") {
+                e.preventDefault();
+                setSlashDismissed(true);
+                return;
+              }
+            }
             if (e.key === "Enter" && !e.shiftKey) {
               e.preventDefault();
               if (ready) onSend();
             }
           }}
-          placeholder={images.length > 0 ? "Ask a question about these images (or press send)…" : "Ask IRIS anything"}
+          placeholder={
+            images.length > 0
+              ? "Ask a question about these images (or press send)…"
+              : "Ask IRIS anything, or type /memory to curate brain"
+          }
           rows={1}
           className="min-h-[28px] max-h-52 flex-1 resize-none bg-transparent py-1 px-1 text-[15px] leading-relaxed text-ink placeholder:text-ink-faint focus:outline-none"
         />
@@ -658,7 +800,16 @@ function UserNote({
             <span>📷 Visual context attached</span>
           </div>
         )}
-        <p className="whitespace-pre-wrap">{displayContent}</p>
+        {displayContent.trimStart().toLowerCase().startsWith("/memory") ? (
+          <p className="whitespace-pre-wrap">
+            <span className="mr-1.5 inline-flex items-center gap-1 rounded-md border border-ai/30 bg-ai-dim px-1.5 py-0.5 font-mono text-[12px] font-semibold text-ai align-middle">
+              /memory
+            </span>
+            {displayContent.trimStart().slice(7).trim()}
+          </p>
+        ) : (
+          <p className="whitespace-pre-wrap">{displayContent}</p>
+        )}
         {visionSummary && (
           <p className="text-[11px] text-ink-faint border-t border-ops-line/50 pt-1">
             Context: {visionSummary}
@@ -687,6 +838,10 @@ function Message({ m }: { m: ChatMessageOut }) {
         {m.source === "DETERMINISTIC" && " · offline engine"}
       </p>
       <Markdown text={m.content} className="text-[15px] leading-relaxed text-ink" />
+
+      {m.memory_action && (
+        <MemoryActionCard messageId={m.id} initialAction={m.memory_action} />
+      )}
 
       {m.visual_context && (
         <details className="mt-3 border border-ops-line bg-ops-raised/30 px-3 py-2 rounded-xl text-[12px]">
