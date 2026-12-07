@@ -491,6 +491,7 @@ def reconcile_candidate(
                 _record_source_provenance(existing)
                 existing.updated_at = now
                 db.flush()
+                _sync_node_fts(db, existing)
                 return ReconciliationOutcome(action="NOOP", node=existing, similarity=sim, reason="lower_authority_noop")
             merged_summary = _merge_summaries_offline(
                 existing.summary or "",
@@ -502,6 +503,7 @@ def reconcile_candidate(
                 _record_source_provenance(existing)
                 existing.updated_at = now
                 db.flush()
+                _sync_node_fts(db, existing)
                 return ReconciliationOutcome(action="NOOP", node=existing, similarity=sim, reason="lower_authority_subsumed")
             _record_source_provenance(existing)
             # Keep existing.title and existing.source_client intact (authoritative)
@@ -556,6 +558,7 @@ def reconcile_candidate(
             _record_source_provenance(existing)
             existing.updated_at = now
             db.flush()
+            _sync_node_fts(db, existing)
             return ReconciliationOutcome(action="NOOP", node=existing, similarity=sim, reason="merge_no_new_info")
 
         _record_source_provenance(existing)

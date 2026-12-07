@@ -14,6 +14,8 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.core.database import begin_immediate_write
+from app.mcp.codebase_scanner import CodebaseScanner
+from app.mcp.gateway import BrainGateway
 from app.mcp.ingestion import IngestEnvelope, OntologyIngestionPipeline
 from app.mcp.organizer import EmbeddingService, KnowledgeOrganizer, normalize_canonical_key
 from app.mcp.policy import ContextPolicyEngine
@@ -38,6 +40,7 @@ class IrisBrainService:
         organizer: KnowledgeOrganizer | None = None,
         policy: ContextPolicyEngine | None = None,
         pipeline: OntologyIngestionPipeline | None = None,
+        gateway: BrainGateway | None = None,
     ) -> None:
         self.organizer = organizer or KnowledgeOrganizer(
             embedding_service=EmbeddingService()
@@ -46,6 +49,11 @@ class IrisBrainService:
         self.pipeline = pipeline or OntologyIngestionPipeline(
             organizer=self.organizer,
             policy=self.policy,
+        )
+        self.gateway = gateway or BrainGateway(
+            organizer=self.organizer,
+            policy=self.policy,
+            pipeline=self.pipeline,
         )
 
     # ------------------------------------------------------------------
@@ -81,7 +89,7 @@ class IrisBrainService:
             "next_steps": list(next_steps or []),
         }
         with begin_immediate_write(db):
-            res = self.pipeline.ingest(
+            res = self.gateway.ingest(
                 db,
                 IngestEnvelope(
                     source_type="mcp_checkpoint",
@@ -190,7 +198,7 @@ class IrisBrainService:
             edges_spec.append({"source_key": tid, "target_key": proj_key, "relation_type": "DECIDED_FOR"})
 
         with begin_immediate_write(db):
-            res = self.pipeline.ingest(
+            res = self.gateway.ingest(
                 db,
                 IngestEnvelope(
                     source_type="mcp_handoff",
@@ -240,7 +248,7 @@ class IrisBrainService:
             )
 
         with begin_immediate_write(db):
-            res = self.pipeline.ingest(
+            res = self.gateway.ingest(
                 db,
                 IngestEnvelope(
                     source_type="mcp_memory",
@@ -325,7 +333,7 @@ class IrisBrainService:
     ) -> dict[str, Any]:
         """Directly curate a knowledge node (update | set_status | merge) with provenance history."""
         with begin_immediate_write(db):
-            return self.organizer.curate_node(
+            return self.gateway.curate(
                 db,
                 node_id_or_key=node_id_or_key,
                 action=action,
@@ -451,16 +459,16 @@ class IrisBrainService:
                 elif n.node_type == "habit_pattern":
                     habit_patterns.append(ser)
 
-            hybrid = self.organizer.hybrid_graph_retrieve(
+            hybrid = self.gateway.query(
                 db,
-                query=task_hint or "active priorities goals decisions",
+                query=task_hint or "active workspace context",
                 project_key=None,
                 limit=8,
                 hops=1,
                 include_secrets=False,
                 include_archived=False,
                 include_sleeping=False,
-            )
+            ).to_dict()
             withheld_secrets = max(withheld_secrets, int(hybrid.get("withheld_secrets_count", 0)))
 
             raw_pack = {
@@ -568,7 +576,7 @@ class IrisBrainService:
                     if g.sensitivity != "secret":
                         goals.append(self.organizer.serialize_node(g))
 
-        hybrid = self.organizer.hybrid_graph_retrieve(
+        hybrid = self.gateway.query(
             db,
             query=task_hint or project,
             project_key=project,
@@ -577,7 +585,7 @@ class IrisBrainService:
             include_secrets=False,
             include_archived=False,
             include_sleeping=True,
-        )
+        ).to_dict()
         withheld_secrets = max(withheld_secrets, int(hybrid.get("withheld_secrets_count", 0)))
 
         proj_serialized = (
@@ -745,14 +753,15 @@ class IrisBrainService:
 
         if wants_secrets:
             # Retrieve including secrets so we can gate the entire response via Tier 2
-            res = self.organizer.hybrid_graph_retrieve(
+            res = self.gateway.query(
                 db,
                 query=query,
                 project_key=project,
                 limit=limit,
                 hops=1,
                 include_secrets=True,
-            )
+                screen_safe=False,
+            ).to_dict()
             decision = self.policy.enforce_outbound(
                 db,
                 client_id=client_id,
@@ -766,14 +775,15 @@ class IrisBrainService:
             db.commit()
             return self._wrap_decision(decision)
 
-        res = self.organizer.hybrid_graph_retrieve(
+        res = self.gateway.query(
             db,
             query=query,
             project_key=project,
             limit=limit,
             hops=1,
             include_secrets=False,
-        )
+            screen_safe=True,
+        ).to_dict()
         decision = self.policy.enforce_outbound(
             db,
             client_id=client_id,
@@ -868,6 +878,39 @@ class IrisBrainService:
             payload={"handoff": ser},
             nodes=[ser],
             scope_hint=handoff_id,
+            interactive=interactive,
+        )
+        db.commit()
+        return self._wrap_decision(decision)
+
+    def scan_codebase(
+        self,
+        db: Session,
+        *,
+        client_id: str,
+        repo_path: str,
+        project: str | None = None,
+        store_manifest: bool = True,
+        preserve_status: bool = True,
+        interactive: bool = False,
+    ) -> dict[str, Any]:
+        """Run deterministic full-codebase scan, persist searchable manifest, and egress-scrub output."""
+        scanner = CodebaseScanner(organizer=self.organizer)
+        blueprint = scanner.scan(
+            repo_path,
+            project=project,
+            db=db,
+            store_manifest=store_manifest,
+            preserve_status=preserve_status,
+            source_client=client_id,
+        )
+        scope_hint = str(blueprint.get("project_meta", {}).get("canonical_key") or "*")
+        decision = self.policy.enforce_outbound(
+            db,
+            client_id=client_id,
+            operation="scan_codebase",
+            payload=blueprint,
+            scope_hint=scope_hint,
             interactive=interactive,
         )
         db.commit()

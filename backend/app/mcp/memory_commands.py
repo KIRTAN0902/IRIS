@@ -19,6 +19,7 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.core.database import begin_immediate_write
+from app.mcp.gateway import BrainGateway, INTENT_SEMANTIC_RECALL
 from app.mcp.ingestion import IngestEnvelope, OntologyIngestionPipeline
 from app.mcp.ontology import get_default_ontology
 from app.mcp.organizer import (
@@ -177,6 +178,7 @@ class MemoryCommandEngine:
         organizer: KnowledgeOrganizer | None = None,
         policy: ContextPolicyEngine | None = None,
         pipeline: OntologyIngestionPipeline | None = None,
+        gateway: BrainGateway | None = None,
     ) -> None:
         self.organizer = organizer or KnowledgeOrganizer(
             embedding_service=EmbeddingService(allow_remote=False)
@@ -187,6 +189,12 @@ class MemoryCommandEngine:
             policy=self.policy,
         )
         self.ontology = get_default_ontology()
+        self.gateway = gateway or BrainGateway(
+            organizer=self.organizer,
+            policy=self.policy,
+            pipeline=self.pipeline,
+            ontology=self.ontology,
+        )
 
     def execute_command(
         self,
@@ -302,9 +310,9 @@ class MemoryCommandEngine:
             if hits:
                 matched[n.id] = (n, f"Matched topic keyword(s): {', '.join(sorted(hits))}")
 
-        # B. Hybrid search (including Layer 2 execution nodes) filtered by topic relevance
+        # B. BrainGateway semantic search (including Layer 2 execution nodes) filtered by topic relevance
         if topic_query.strip():
-            res = self.organizer.hybrid_graph_retrieve(
+            res = self.gateway.query(
                 db,
                 query=topic_query,
                 limit=8,
@@ -312,7 +320,9 @@ class MemoryCommandEngine:
                 include_secrets=False,
                 include_archived=False,
                 include_sleeping=True,
-            )
+                layer_scope="all",
+                explicit_intent=INTENT_SEMANTIC_RECALL,
+            ).to_dict()
             for item in res.get("nodes") or []:
                 nid = item["id"]
                 node = nodes_by_id.get(nid)
@@ -661,7 +671,7 @@ class MemoryCommandEngine:
         """Route freeform memory statements through Phase 7.2 3-stage reconciliation gate."""
         existing_ids_before = {nid for (nid,) in db.query(KBNode.id).all()}
         with begin_immediate_write(db):
-            res = self.pipeline.ingest(
+            res = self.gateway.ingest(
                 db,
                 IngestEnvelope(
                     source_type="iris_chat",

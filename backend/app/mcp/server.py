@@ -312,6 +312,24 @@ def create_mcp_server(
                 source_client=resolved_client,
             )
 
+    @mcp.tool()
+    def iris_scan_codebase(
+        repo_path: str,
+        project: str | None = None,
+        store_manifest: bool = True,
+        preserve_status: bool = True,
+    ) -> dict[str, Any]:
+        """Deterministically scan a local repository into a compact structural blueprint and searchable file-to-symbol manifest."""
+        with _session_scope() as db:
+            return service.scan_codebase(
+                db,
+                client_id=resolved_client,
+                repo_path=repo_path,
+                project=project,
+                store_manifest=store_manifest,
+                preserve_status=preserve_status,
+            )
+
     # ------------------------------------------------------------------
     # READ-ONLY RESOURCE TEMPLATE (Egress Policy-Gated)
     # ------------------------------------------------------------------

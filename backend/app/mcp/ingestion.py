@@ -80,7 +80,7 @@ class IngestResult:
     rejected_edges: list[dict[str, Any]] = field(default_factory=list)
     superseded_node_ids: list[str] = field(default_factory=list)
     reconciliation_stats: dict[str, int] = field(
-        default_factory=lambda: {"added": 0, "merged": 0, "updated": 0, "noop": 0}
+        default_factory=lambda: {"added": 0, "merged": 0, "updated": 0, "noop": 0, "filtered_noise": 0}
     )
 
 
@@ -284,6 +284,26 @@ class OntologyIngestionPipeline:
             title = str(spec.get("title") or envelope.raw_content[:140] or canonical_type).strip()
             summary = str(spec.get("summary") or title).strip()
             explicit_key = spec.get("canonical_key")
+
+            # Pre-Dedup Layer 1 Noise Gate: reject conversational questions/filler & ephemeral schedule blocks
+            # before embedding or semantic reconciliation (raw provenance stays in kb_episodes).
+            from app.mcp.gateway import BRIDGE_TYPES, BrainGateway, filter_layer1_noise
+
+            is_noise, noise_reason = filter_layer1_noise(
+                canonical_type,
+                title,
+                summary,
+                source_type=envelope.source_type,
+            )
+            if is_noise:
+                result.reconciliation_stats["filtered_noise"] = (
+                    result.reconciliation_stats.get("filtered_noise", 0) + 1
+                )
+                result.rejected_nodes.append(
+                    {"spec": spec, "reason": f"layer1_noise:{noise_reason}"}
+                )
+                continue
+
             attrs = dict(spec.get("attributes") or {})
             if episode is not None and "episode_id" not in attrs:
                 attrs["episode_id"] = episode.id
@@ -294,9 +314,32 @@ class OntologyIngestionPipeline:
             if topic_key:
                 attrs["topic_key"] = topic_key
 
+            # Cross-Project Bridge Dedup Guard: shared `tech` & `concept` nodes deduplicate GLOBALLY
+            reconciled_node: KBNode | None = None
+            if canonical_type in BRIDGE_TYPES:
+                gw_helper = BrainGateway(organizer=self.organizer, policy=self.policy, ontology=self.ontology)
+                bridge_hit = gw_helper.find_global_bridge_match(db, canonical_type, title, summary)
+                if bridge_hit is not None:
+                    # Merge variant title into aliases and preserve existing canonical bridge node
+                    existing_aliases = []
+                    try:
+                        existing_aliases = json.loads(bridge_hit.aliases_json or "[]")
+                    except Exception:
+                        existing_aliases = []
+                    incoming_aliases = [*(spec.get("aliases") or []), title]
+                    merged_aliases = list(dict.fromkeys([*existing_aliases, *(a for a in incoming_aliases if a)]))
+                    bridge_hit.aliases_json = json.dumps(merged_aliases)
+                    bridge_hit.updated_at = ts
+                    bridge_hit.last_accessed_at = ts
+                    db.flush()
+                    from app.mcp.organizer import _sync_node_fts
+
+                    _sync_node_fts(db, bridge_hit)
+                    reconciled_node = bridge_hit
+                    result.reconciliation_stats["noop"] += 1
+
             # Phase 7.2: 3-Stage Multi-Source Semantic Deduplication & Reconciliation Gate
             # BEFORE creating any new Tier 2 knowledge/decision/fact/preference/identity node.
-            reconciled_node: KBNode | None = None
             req_parent = str(spec.get("parent_key") or "").strip().lower()
             parent_candidates = (
                 [alias_key_map[req_parent]]
@@ -304,7 +347,7 @@ class OntologyIngestionPipeline:
                 else list(matched_hubs.values())
             )
 
-            if not has_explicit_supersedes and parent_candidates:
+            if reconciled_node is None and not has_explicit_supersedes and parent_candidates:
                 if canonical_type in RECONCILABLE_TYPES:
                     for pnode in parent_candidates:
                         outcome = reconcile_candidate(

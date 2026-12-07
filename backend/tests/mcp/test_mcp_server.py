@@ -59,6 +59,7 @@ async def test_stdio_handshake_purity_tools_prompts_and_resource_template(tmp_pa
             "iris_log_checkpoint",
             "iris_save_memory",
             "iris_curate_knowledge",
+            "iris_scan_codebase",
         }
         assert expected_tools == tool_names
 

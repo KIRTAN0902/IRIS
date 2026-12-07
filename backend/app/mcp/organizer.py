@@ -90,8 +90,11 @@ class EmbeddingService:
         self.allow_remote = allow_remote
 
     def embed_text(self, content: str) -> bytes:
-        vec = self._embed_array(content)
-        return vec.astype(np.float32).tobytes()
+        vec = np.asarray(self._embed_array(content), dtype=np.float32)
+        norm = float(np.linalg.norm(vec))
+        if norm > 0.0:
+            vec = (vec / norm).astype(np.float32)
+        return vec.tobytes()
 
     def _embed_array(self, content: str) -> np.ndarray:
         text_val = (content or "").strip()
@@ -259,7 +262,10 @@ class KnowledgeOrganizer:
             node = db.query(KBNode).filter(KBNode.canonical_key == ckey).first()
 
         # 3. Match by normalized alias or title within the same node_type
-        if node is None:
+        # Skip global title-collision for project-scoped episodic items when an explicit unique
+        # canonical_key was supplied (their dedup is strictly parent-scoped via reconciler.py).
+        _scoped_item_types = {"decision", "fact", "knowledge", "preference", "checkpoint", "handoff", "blocker"}
+        if node is None and not (canonical_key and nt in _scoped_item_types):
             candidate_keys = {normalize_canonical_key(nt, a) for a in incoming_aliases}
             candidate_keys.add(ckey)
             same_type = db.query(KBNode).filter(KBNode.node_type == nt).all()

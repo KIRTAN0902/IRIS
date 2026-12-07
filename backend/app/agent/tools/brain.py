@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from app.agent.schemas import ToolResult
 from app.agent.tools.base import RiskLevel, Tool
 from app.core.database import begin_immediate_write
+from app.mcp.gateway import BrainGateway
 from app.mcp.organizer import EmbeddingService, KnowledgeOrganizer, normalize_canonical_key
 from app.mcp.policy import ContextPolicyEngine
 from app.mcp.service import IrisBrainService
@@ -229,79 +230,9 @@ def _resolve_curate_target(
     organizer: KnowledgeOrganizer,
     ref: str,
 ) -> tuple[KBNode | None, list[dict[str, Any]]]:
-    """Resolve node by UUID, canonical_key, project alias, exact title, or fuzzy hybrid search."""
-    clean = (ref or "").strip()
-    if not clean:
-        return None, []
-
-    # 1. Exact ID or canonical_key
-    exact = db.query(KBNode).filter(or_(KBNode.id == clean, KBNode.canonical_key == clean)).first()
-    if exact is None:
-        exact = db.query(KBNode).filter(KBNode.canonical_key == clean.lower()).first()
-    if exact is not None:
-        return exact, []
-
-    # 2. Normalized project canonical key (e.g., "NEXUS" -> "project:nexus")
-    proj_key = normalize_canonical_key("project", clean)
-    proj_exact = (
-        db.query(KBNode)
-        .filter(KBNode.canonical_key == proj_key, KBNode.status != "archived")
-        .first()
-    )
-    if proj_exact is not None:
-        return proj_exact, []
-
-    # 3. Exact case-insensitive title match among non-archived nodes
-    low = clean.lower()
-    active_nodes = db.query(KBNode).filter(KBNode.status.notin_(("archived", "superseded"))).all()
-    title_exact = [n for n in active_nodes if (n.title or "").strip().lower() == low]
-    if len(title_exact) == 1:
-        return title_exact[0], []
-
-    # 4. Substring title match (prefer project hubs if uniquely matched)
-    sub_matches = [
-        n
-        for n in active_nodes
-        if low in (n.title or "").lower() or low in (n.canonical_key or "").lower()
-    ]
-    if len(sub_matches) == 1:
-        return sub_matches[0], []
-    if len(sub_matches) > 1:
-        proj_subs = [n for n in sub_matches if n.node_type == "project"]
-        if len(proj_subs) == 1:
-            return proj_subs[0], []
-
-    # 5. Hybrid FTS5 + vector search fallback
-    res = organizer.hybrid_graph_retrieve(
-        db,
-        query=clean,
-        limit=5,
-        hops=0,
-        include_secrets=False,
-        include_archived=False,
-        include_sleeping=True,
-    )
-    hits = [n for n in (res.get("nodes") or []) if n.get("node_type") != "self"]
-    if not hits:
-        return None, []
-    if len(hits) == 1 or (
-        len(hits) >= 2 and float(hits[0].get("score", 0)) - float(hits[1].get("score", 0)) >= 0.08
-    ):
-        resolved = db.query(KBNode).filter(KBNode.id == hits[0]["id"]).first()
-        if resolved is not None:
-            return resolved, []
-
-    ambiguous = [
-        {
-            "id": h["id"],
-            "canonical_key": h["canonical_key"],
-            "node_type": h["node_type"],
-            "title": h["title"],
-            "status": h["status"],
-        }
-        for h in hits[:5]
-    ]
-    return None, ambiguous
+    """Resolve node by UUID, canonical_key, project alias, exact title, or BrainGateway query."""
+    gateway = BrainGateway(organizer=organizer)
+    return gateway.resolve_target(db, ref, include_archived=False, include_sleeping=True)
 
 
 class CurateKnowledgeTool(Tool):
@@ -323,8 +254,8 @@ class CurateKnowledgeTool(Tool):
         act = (params.action or "").strip().lower()
 
         if act == "preview_archive":
-            # Non-mutating preview of all nodes that would be archived for a topic/hub
-            res = svc.organizer.hybrid_graph_retrieve(
+            # Non-mutating preview of all nodes that would be archived for a topic/hub via BrainGateway
+            res = svc.gateway.query(
                 db,
                 query=params.node_id_or_key,
                 limit=8,
@@ -332,7 +263,8 @@ class CurateKnowledgeTool(Tool):
                 include_secrets=False,
                 include_archived=False,
                 include_sleeping=True,
-            )
+                layer_scope="all",
+            ).to_dict()
             matched = [
                 {
                     "id": n["id"],
