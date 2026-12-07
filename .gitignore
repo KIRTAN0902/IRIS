@@ -57,3 +57,4 @@ shield_*.json
 downloads/
 .iris_worktrees/
 .iris/
+desktop/backend.pid

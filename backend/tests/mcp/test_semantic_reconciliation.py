@@ -399,7 +399,7 @@ def test_sleeping_and_tentative_lifecycle_and_curation_endpoints(db_and_client) 
     active_keys = {p["canonical_key"] for p in global_pack.get("active_projects", [])}
     assert "project:iris" in active_keys
     assert "project:nexus" not in active_keys
-    assert "project:nexus" in global_pack.get("sleeping_projects_omitted", [])
+    assert global_pack.get("sleeping_projects_omitted") == 1
 
     # 2. Explicit get_context_pack(project="nexus") recalls sleeping NEXUS with [SLEEPING PROJECT — REFERENCE]
     nexus_pack = svc.get_context_pack(db, client_id="antigravity", project="nexus")

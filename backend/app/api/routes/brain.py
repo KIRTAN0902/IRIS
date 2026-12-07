@@ -338,10 +338,18 @@ def capture_browser_chat(
         transcript_lines.append(f"[{msg.role.upper()}]\n{msg.content}")
     full_transcript = "\n\n".join(transcript_lines)
 
-    # 1. Lossless verbatim episode + canonical project hub node via OntologyIngestionPipeline
-    pipeline = OntologyIngestionPipeline(organizer=service.organizer, policy=service.policy)
+    # 1. Deterministic SHA-256 fingerprint for idempotent offline-queue replays
+    import hashlib
+
+    norm_url = (payload.url or "").strip().rstrip("/").lower()
+    last_msg_text = payload.messages[-1].content.strip() if payload.messages else ""
+    last_msg_hash = hashlib.sha256(last_msg_text.encode("utf-8")).hexdigest()[:24]
+    fp_raw = f"capture_chat|{payload.source_site.lower()}|{norm_url}|{len(payload.messages)}|{last_msg_hash}"
+    capture_fingerprint = hashlib.sha256(fp_raw.encode("utf-8")).hexdigest()[:32]
+
+    # Route strictly through BrainGateway.ingest (never bypass via OntologyIngestionPipeline directly)
     with begin_immediate_write(db):
-        ingest_res = pipeline.ingest(
+        ingest_res = service.gateway.ingest(
             db,
             IngestEnvelope(
                 source_type="browser_capture",
@@ -349,6 +357,7 @@ def capture_browser_chat(
                 raw_content=full_transcript,
                 project_hint=payload.project,
                 structured_nodes=[],
+                fingerprint=capture_fingerprint,
                 structured_meta={
                     "source_site": payload.source_site,
                     "url": payload.url,
@@ -359,6 +368,19 @@ def capture_browser_chat(
         )
         episode_id = ingest_res.episode_id
         project_key = ingest_res.project_key
+
+    if ingest_res.skipped_duplicate:
+        return {
+            "ok": True,
+            "skipped_duplicate": True,
+            "episode_id": None,
+            "handoff_id": None,
+            "project_key": normalize_canonical_key("project", payload.project),
+            "source_site": payload.source_site,
+            "messages_captured": len(payload.messages),
+            "chars_captured": len(full_transcript),
+            "decisions_extracted": 0,
+        }
 
     # 2. Extract decisions/constraints deterministically (or opt-in cloud distill on scrubbed copy)
     goal, decisions, constraints, file_hints = _extract_deterministic_summary(
@@ -962,11 +984,18 @@ def get_brain_graph_node(node_id: str, db: Session = Depends(get_db)) -> dict[st
     def _serialize_neighbor(n: KBNode | None) -> dict[str, Any] | None:
         if n is None:
             return None
+        if n.sensitivity == "secret":
+            safe_title = "[PROTECTED SECRET NODE]"
+            safe_key = f"{n.node_type}:[protected]"
+        else:
+            scrubbed, _ = policy.scrub_outbound_payload(n.title or "")
+            safe_title = str(scrubbed)
+            safe_key = n.canonical_key
         return {
             "id": n.id,
-            "title": n.title,
+            "title": safe_title,
             "node_type": n.node_type,
-            "canonical_key": n.canonical_key,
+            "canonical_key": safe_key,
             "status": n.status,
             "sensitivity": n.sensitivity,
         }

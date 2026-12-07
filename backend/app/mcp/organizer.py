@@ -62,6 +62,17 @@ def _json_loads_safe(raw: str | None, default: Any) -> Any:
         return default
 
 
+def _build_embed_input(node_type: str, title: str, summary: str, aliases: list[str]) -> str:
+    """Build embedding text without boilerplate type prefixes for bridge nodes."""
+    nt = (node_type or "").strip().lower()
+    if nt in ("tech", "concept"):
+        # Strip generic "tech "/"concept " and boilerplate bridge summaries so distinct
+        # technologies (e.g. React vs TypeScript) don't collide via shared prefixes.
+        parts = [title or "", *(a for a in aliases if a and a.lower() != (title or "").lower())]
+        return " ".join(p.strip() for p in parts if p and p.strip()).strip()
+    return f"{nt} {title} {summary} {' '.join(aliases)}".strip()
+
+
 def _to_naive_utc(dt: datetime | None) -> datetime:
     if dt is None:
         return utcnow()
@@ -306,7 +317,7 @@ class KnowledgeOrganizer:
             node.last_accessed_at = now
 
             if embed and (text_changed or node.embedding_blob is None):
-                embed_input = f"{node.node_type} {node.title} {node.summary} {' '.join(merged_aliases)}"
+                embed_input = _build_embed_input(node.node_type, node.title, node.summary or "", merged_aliases)
                 node.embedding_blob = self.embeddings.embed_text(embed_input)
                 node.embedding_dim = self.embeddings.dim
 
@@ -319,7 +330,7 @@ class KnowledgeOrganizer:
         embed_blob = None
         embed_dim = None
         if embed:
-            embed_input = f"{nt} {clean_title} {summary} {' '.join(merged_aliases)}"
+            embed_input = _build_embed_input(nt, clean_title, summary or "", merged_aliases)
             embed_blob = self.embeddings.embed_text(embed_input)
             embed_dim = self.embeddings.dim
 

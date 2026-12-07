@@ -95,22 +95,21 @@ def ingest_clipboard_handoff_action(
         organizer=KnowledgeOrganizer(embedding_service=EmbeddingService(allow_remote=False)),
         policy=ContextPolicyEngine(),
     )
+    from app.mcp.ingestion import IngestEnvelope
+
     with begin_immediate_write(db):
-        proj_node = svc.organizer.resolve_or_create_node(
-            db, "project", project, source_client="clipboard", importance=0.85
+        ingest_res = svc.gateway.ingest(
+            db,
+            IngestEnvelope(
+                source_type="browser_capture",
+                source_client="clipboard",
+                raw_content=raw_text,
+                project_hint=project,
+                structured_nodes=[],
+                structured_meta={"source": "clipboard", "title": title},
+            ),
         )
-        ep = KBEpisode(
-            source_type="browser_capture",
-            source_client="clipboard",
-            project_key=proj_node.canonical_key,
-            raw_content=raw_text,
-            structured_json=json.dumps({"source": "clipboard", "title": title}),
-            linked_node_ids_json=json.dumps([proj_node.id]),
-            created_at=utcnow(),
-        )
-        db.add(ep)
-        db.flush()
-        episode_id = ep.id
+        episode_id = ingest_res.episode_id
 
     ho = svc.create_handoff(
         db,

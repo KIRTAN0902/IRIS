@@ -268,9 +268,9 @@ class AgentHarness:
         from app.ai.response_sanitizer import sanitize_model_response
 
         caps = provider.capabilities
-        # Expose only real data/action tools on normal chat so models reply directly
-        # in natural Markdown prose instead of wrapping replies in final_answer JSON.
-        tools = list(self.registry.list_tool_definitions())
+        # Expose intent-scoped data/action tools (capped <= 25) on normal chat so
+        # tool schemas stay lean (<6.5k tokens) and models reply in natural Markdown prose.
+        tools = list(self.registry.get_tool_definitions_for_intent(user_message, max_tools=25))
         messages = [
             ChatMessage(role="system", content=system_prompt + NATIVE_GUIDE),
             *history,
@@ -405,7 +405,7 @@ class AgentHarness:
     ) -> HarnessResult:
         caps = provider.capabilities
         system = system_prompt + STRUCTURED_GUIDE.format(
-            tools=json.dumps(self._compact_tool_specs(), separators=(",", ":")),
+            tools=json.dumps(self._compact_tool_specs(user_message), separators=(",", ":")),
             rules=_SHARED_RULES,
         )
         transcript = [f"{m.role}: {m.content}" for m in history if m.content]
@@ -483,9 +483,9 @@ class AgentHarness:
 
     # --- Shared helpers ---------------------------------------------------------
 
-    def _compact_tool_specs(self) -> list[dict[str, Any]]:
+    def _compact_tool_specs(self, user_message: str = "") -> list[dict[str, Any]]:
         specs = []
-        for d in self.registry.list_tool_definitions():
+        for d in self.registry.get_tool_definitions_for_intent(user_message, max_tools=25):
             specs.append(
                 {
                     "name": d.name,

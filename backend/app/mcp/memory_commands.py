@@ -15,7 +15,7 @@ import time
 from typing import Any, Callable
 from uuid import uuid4
 
-from sqlalchemy import or_
+from sqlalchemy import or_, text
 from sqlalchemy.orm import Session
 
 from app.core.database import begin_immediate_write
@@ -35,9 +35,82 @@ from app.utils.datetime import utcnow
 _PLAN_TTL_SECONDS = 1800.0
 _LOCKED_SECRET_MASK = "[PROTECTED SECRET NODE — LOCKED BY POLICY]"
 
-# Short-lived in-memory stores for pending archive confirmations & undo tokens
+# Legacy module-level dicts kept empty for backward-compatible imports;
+# all pending plans & undo snapshots are persisted in SQLite (`kb_memory_plans`).
 _PENDING_PLANS: dict[str, dict[str, Any]] = {}
 _UNDO_TOKENS: dict[str, dict[str, Any]] = {}
+
+_CREATE_PLANS_TABLE_SQL = text(
+    """
+    CREATE TABLE IF NOT EXISTS kb_memory_plans (
+        token_id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        expires_at REAL NOT NULL
+    )
+    """
+)
+
+
+def _ensure_plans_table(db: Session) -> None:
+    db.execute(_CREATE_PLANS_TABLE_SQL)
+
+
+def _save_plan_token(db: Session, kind: str, token_id: str, payload: dict[str, Any]) -> None:
+    now = time.time()
+    expires = now + _PLAN_TTL_SECONDS
+    with begin_immediate_write(db):
+        _ensure_plans_table(db)
+        db.execute(text("DELETE FROM kb_memory_plans WHERE expires_at < :now"), {"now": now})
+        db.execute(
+            text(
+                """
+                INSERT OR REPLACE INTO kb_memory_plans
+                    (token_id, kind, payload_json, created_at, expires_at)
+                VALUES (:tid, :kind, :payload, :created_at, :expires_at)
+                """
+            ),
+            {
+                "tid": token_id,
+                "kind": kind,
+                "payload": json.dumps(payload, default=str),
+                "created_at": now,
+                "expires_at": expires,
+            },
+        )
+
+
+def _pop_plan_token(db: Session, kind: str, token_id: str) -> dict[str, Any] | None:
+    now = time.time()
+    with begin_immediate_write(db):
+        _ensure_plans_table(db)
+        db.execute(text("DELETE FROM kb_memory_plans WHERE expires_at < :now"), {"now": now})
+        row = db.execute(
+            text(
+                "SELECT payload_json FROM kb_memory_plans WHERE token_id = :tid AND kind = :kind"
+            ),
+            {"tid": token_id, "kind": kind},
+        ).fetchone()
+        if row is None:
+            return None
+        db.execute(
+            text("DELETE FROM kb_memory_plans WHERE token_id = :tid AND kind = :kind"),
+            {"tid": token_id, "kind": kind},
+        )
+        try:
+            return json.loads(row[0])
+        except Exception:
+            return None
+
+
+def _delete_plan_token(db: Session, kind: str, token_id: str) -> None:
+    with begin_immediate_write(db):
+        _ensure_plans_table(db)
+        db.execute(
+            text("DELETE FROM kb_memory_plans WHERE token_id = :tid AND kind = :kind"),
+            {"tid": token_id, "kind": kind},
+        )
 
 _REMOVAL_KEYWORDS = (
     "remove",
@@ -396,13 +469,17 @@ class MemoryCommandEngine:
             )
 
         plan_id = uuid4().hex[:16]
-        _PENDING_PLANS[plan_id] = {
-            "plan_id": plan_id,
-            "instruction": raw_instruction,
-            "topic": topic_query,
-            "proposed_actions": proposed_actions,
-            "created_mono": time.monotonic(),
-        }
+        _save_plan_token(
+            db,
+            "plan",
+            plan_id,
+            {
+                "plan_id": plan_id,
+                "instruction": raw_instruction,
+                "topic": topic_query,
+                "proposed_actions": proposed_actions,
+            },
+        )
 
         return {
             "ok": True,
@@ -510,11 +587,15 @@ class MemoryCommandEngine:
                 )
 
         undo_token = uuid4().hex[:16]
-        _UNDO_TOKENS[undo_token] = {
-            "undo_token": undo_token,
-            "snapshots": snapshots,
-            "created_mono": time.monotonic(),
-        }
+        _save_plan_token(
+            db,
+            "undo",
+            undo_token,
+            {
+                "undo_token": undo_token,
+                "snapshots": snapshots,
+            },
+        )
 
         return {
             "ok": True,
@@ -633,11 +714,15 @@ class MemoryCommandEngine:
             )
 
         undo_token = uuid4().hex[:16]
-        _UNDO_TOKENS[undo_token] = {
-            "undo_token": undo_token,
-            "snapshots": snapshots,
-            "created_mono": time.monotonic(),
-        }
+        _save_plan_token(
+            db,
+            "undo",
+            undo_token,
+            {
+                "undo_token": undo_token,
+                "snapshots": snapshots,
+            },
+        )
 
         action_badge = target_status.upper()
         change = {
@@ -704,11 +789,15 @@ class MemoryCommandEngine:
 
         undo_token = uuid4().hex[:16] if snapshots else None
         if undo_token:
-            _UNDO_TOKENS[undo_token] = {
-                "undo_token": undo_token,
-                "snapshots": snapshots,
-                "created_mono": time.monotonic(),
-            }
+            _save_plan_token(
+                db,
+                "undo",
+                undo_token,
+                {
+                    "undo_token": undo_token,
+                    "snapshots": snapshots,
+                },
+            )
 
         return {
             "ok": True,
@@ -735,8 +824,7 @@ class MemoryCommandEngine:
         source_client: str = "iris_chat",
     ) -> dict[str, Any]:
         """Commit confirmed soft-archive removals and return applied receipt + undo token."""
-        _prune_expired()
-        plan = _PENDING_PLANS.pop(plan_id, None)
+        plan = _pop_plan_token(db, "plan", plan_id)
         if plan is None:
             raise ValueError(f"Memory plan '{plan_id}' not found or expired.")
 
@@ -790,11 +878,15 @@ class MemoryCommandEngine:
                 )
 
         undo_token = uuid4().hex[:16]
-        _UNDO_TOKENS[undo_token] = {
-            "undo_token": undo_token,
-            "snapshots": snapshots,
-            "created_mono": time.monotonic(),
-        }
+        _save_plan_token(
+            db,
+            "undo",
+            undo_token,
+            {
+                "undo_token": undo_token,
+                "snapshots": snapshots,
+            },
+        )
 
         return {
             "ok": True,
@@ -807,9 +899,11 @@ class MemoryCommandEngine:
             "undo_token": undo_token,
         }
 
-    def cancel_memory_plan(self, plan_id: str) -> dict[str, Any]:
+    def cancel_memory_plan(self, plan_id: str, db: Session | None = None) -> dict[str, Any]:
         _prune_expired()
         _PENDING_PLANS.pop(plan_id, None)
+        if db is not None:
+            _delete_plan_token(db, "plan", plan_id)
         return {
             "ok": True,
             "state": "cancelled",
@@ -822,8 +916,7 @@ class MemoryCommandEngine:
 
     def undo_memory_action(self, db: Session, undo_token: str) -> dict[str, Any]:
         """Revert an applied /memory action cleanly, restoring exact prior fields and history."""
-        _prune_expired()
-        record = _UNDO_TOKENS.pop(undo_token, None)
+        record = _pop_plan_token(db, "undo", undo_token)
         if record is None:
             raise ValueError(f"Undo token '{undo_token}' not found or already reverted.")
 

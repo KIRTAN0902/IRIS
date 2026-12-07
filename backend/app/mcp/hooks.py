@@ -10,15 +10,17 @@ import json
 
 from sqlalchemy.orm import Session
 
+from app.core.database import begin_immediate_write
 from app.core.logging import get_logger
-from app.mcp.ingestion import IngestEnvelope, OntologyIngestionPipeline
+from app.mcp.gateway import BrainGateway
+from app.mcp.ingestion import IngestEnvelope
 from app.mcp.organizer import EmbeddingService, KnowledgeOrganizer, _slugify
 from app.models.knowledge_brain import KBNode
 from app.utils.datetime import utcnow
 
 logger = get_logger("iris.mcp.hooks")
 
-_hook_pipeline = OntologyIngestionPipeline(
+_hook_gateway = BrainGateway(
     organizer=KnowledgeOrganizer(embedding_service=EmbeddingService(allow_remote=False))
 )
 
@@ -134,21 +136,21 @@ def sync_task_to_brain(db: Session, task, *, event_type: str = "task_updated") -
             if project_name:
                 structured_edges.append({"source_key": "habit", "target_key": "proj", "relation_type": "OBSERVED_IN"})
 
-        _hook_pipeline.ingest(
-            db,
-            IngestEnvelope(
-                source_type="task_event",
-                source_client="iris",
-                raw_content=f"[{event_type}] {task.title}",
-                project_hint=project_name,
-                structured_nodes=structured_nodes,
-                structured_edges=structured_edges,
-                structured_meta={"event_type": event_type, "task_id": task.id},
-            ),
-        )
-        db.commit()
+        with begin_immediate_write(db):
+            _hook_gateway.ingest(
+                db,
+                IngestEnvelope(
+                    source_type="task_event",
+                    source_client="iris",
+                    raw_content=f"[{event_type}] {task.title}",
+                    project_hint=project_name,
+                    structured_nodes=structured_nodes,
+                    structured_edges=structured_edges,
+                    structured_meta={"event_type": event_type, "task_id": task.id},
+                ),
+            )
     except Exception as exc:  # noqa: BLE001
-        logger.debug("brain_hook_task_skipped error=%s", type(exc).__name__)
+        logger.warning("brain_hook_task_skipped error=%s", type(exc).__name__)
         try:
             db.rollback()
         except Exception:
@@ -156,38 +158,38 @@ def sync_task_to_brain(db: Session, task, *, event_type: str = "task_updated") -
 
 
 def sync_goal_to_brain(db: Session, goal, *, event_type: str = "goal_updated") -> None:  # noqa: ANN001
-    """Link/update an IRIS ``goals`` row via OntologyIngestionPipeline."""
+    """Link/update an IRIS ``goals`` row via BrainGateway."""
     try:
-        _hook_pipeline.ingest(
-            db,
-            IngestEnvelope(
-                source_type="goal_event",
-                source_client="iris",
-                raw_content=f"[{event_type}] {goal.name}",
-                structured_nodes=[
-                    {
-                        "node_type": "goal",
-                        "title": goal.name,
-                        "summary": goal.description or goal.name,
-                        "ref_table": "goals",
-                        "ref_id": str(goal.id),
-                        "status": (goal.status or "active").lower(),
-                        "importance": 0.85,
-                        "attributes": {
-                            "area": goal.area,
-                            "target_value": goal.target_value,
-                            "current_value": goal.current_value,
-                            "unit": goal.unit,
-                            "deadline": goal.deadline.isoformat() if goal.deadline else None,
-                        },
-                    }
-                ],
-                structured_meta={"event_type": event_type, "goal_id": goal.id},
-            ),
-        )
-        db.commit()
+        with begin_immediate_write(db):
+            _hook_gateway.ingest(
+                db,
+                IngestEnvelope(
+                    source_type="goal_event",
+                    source_client="iris",
+                    raw_content=f"[{event_type}] {goal.name}",
+                    structured_nodes=[
+                        {
+                            "node_type": "goal",
+                            "title": goal.name,
+                            "summary": goal.description or goal.name,
+                            "ref_table": "goals",
+                            "ref_id": str(goal.id),
+                            "status": (goal.status or "active").lower(),
+                            "importance": 0.85,
+                            "attributes": {
+                                "area": goal.area,
+                                "target_value": goal.target_value,
+                                "current_value": goal.current_value,
+                                "unit": goal.unit,
+                                "deadline": goal.deadline.isoformat() if goal.deadline else None,
+                            },
+                        }
+                    ],
+                    structured_meta={"event_type": event_type, "goal_id": goal.id},
+                ),
+            )
     except Exception as exc:  # noqa: BLE001
-        logger.debug("brain_hook_goal_skipped error=%s", type(exc).__name__)
+        logger.warning("brain_hook_goal_skipped error=%s", type(exc).__name__)
         try:
             db.rollback()
         except Exception:
@@ -195,36 +197,36 @@ def sync_goal_to_brain(db: Session, goal, *, event_type: str = "goal_updated") -
 
 
 def sync_project_to_brain(db: Session, project) -> None:  # noqa: ANN001
-    """Link/update an IRIS ``projects`` row via OntologyIngestionPipeline."""
+    """Link/update an IRIS ``projects`` row via BrainGateway."""
     try:
-        _hook_pipeline.ingest(
-            db,
-            IngestEnvelope(
-                source_type="project_event",
-                source_client="iris",
-                raw_content=f"[project_sync] {project.name}",
-                structured_nodes=[
-                    {
-                        "node_type": "project",
-                        "title": project.name,
-                        "summary": project.description or "",
-                        "ref_table": "projects",
-                        "ref_id": str(project.id),
-                        "status": (project.status or "active").lower(),
-                        "importance": 0.85,
-                        "attributes": {
-                            "area": project.area,
-                            "deadline": project.deadline.isoformat() if project.deadline else None,
-                        },
-                    }
-                ],
-                structured_meta={"project_id": project.id},
-                record_episode=False,
-            ),
-        )
-        db.commit()
+        with begin_immediate_write(db):
+            _hook_gateway.ingest(
+                db,
+                IngestEnvelope(
+                    source_type="project_event",
+                    source_client="iris",
+                    raw_content=f"[project_sync] {project.name}",
+                    structured_nodes=[
+                        {
+                            "node_type": "project",
+                            "title": project.name,
+                            "summary": project.description or "",
+                            "ref_table": "projects",
+                            "ref_id": str(project.id),
+                            "status": (project.status or "active").lower(),
+                            "importance": 0.85,
+                            "attributes": {
+                                "area": project.area,
+                                "deadline": project.deadline.isoformat() if project.deadline else None,
+                            },
+                        }
+                    ],
+                    structured_meta={"project_id": project.id},
+                    record_episode=False,
+                ),
+            )
     except Exception as exc:  # noqa: BLE001
-        logger.debug("brain_hook_project_skipped error=%s", type(exc).__name__)
+        logger.warning("brain_hook_project_skipped error=%s", type(exc).__name__)
         try:
             db.rollback()
         except Exception:
@@ -239,22 +241,22 @@ def sync_interaction_to_brain(
     source_client: str | None = None,
     project_hint: str | None = None,
 ) -> None:
-    """Capture an IRIS chat or voice turn verbatim via OntologyIngestionPipeline."""
+    """Capture an IRIS chat or voice turn verbatim via BrainGateway."""
     if not (text_content or "").strip():
         return
     try:
-        _hook_pipeline.ingest(
-            db,
-            IngestEnvelope(
-                source_type=source_type,
-                source_client=source_client or source_type,
-                raw_content=text_content,
-                project_hint=project_hint,
-            ),
-        )
-        db.commit()
+        with begin_immediate_write(db):
+            _hook_gateway.ingest(
+                db,
+                IngestEnvelope(
+                    source_type=source_type,
+                    source_client=source_client or source_type,
+                    raw_content=text_content,
+                    project_hint=project_hint,
+                ),
+            )
     except Exception as exc:  # noqa: BLE001
-        logger.debug("brain_hook_interaction_skipped error=%s", type(exc).__name__)
+        logger.warning("brain_hook_interaction_skipped error=%s", type(exc).__name__)
         try:
             db.rollback()
         except Exception:

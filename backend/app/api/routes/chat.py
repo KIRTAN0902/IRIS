@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
@@ -205,7 +207,8 @@ async def send_message(
         if not conv:
             raise HTTPException(status_code=404, detail="Conversation not found.")
 
-        mem_res = default_memory_command_engine.execute_command(
+        mem_res = await asyncio.to_thread(
+            default_memory_command_engine.execute_command,
             db,
             payload.content.strip(),
             source_client="iris_chat",

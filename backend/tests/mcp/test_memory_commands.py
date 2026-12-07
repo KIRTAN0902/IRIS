@@ -190,9 +190,9 @@ def test_memory_command_sleep_project_and_search_recall(env) -> None:
     nexus_proj = db.query(KBNode).filter(KBNode.canonical_key == "project:nexus").first()
     assert nexus_proj is not None and nexus_proj.status == "sleeping"
 
-    # Global get_context_pack(project=None) omits sleeping NEXUS
+    # Global get_context_pack(project=None) omits sleeping NEXUS (integer count only)
     pack = svc.get_context_pack(db, client_id="antigravity", project=None)
-    assert "project:nexus" in pack.get("sleeping_projects_omitted", [])
+    assert pack.get("sleeping_projects_omitted") == 1
     assert all(p["canonical_key"] != "project:nexus" for p in pack.get("active_projects", []))
 
     # search_knowledge("nexus") still recalls its codebase knowledge with [SLEEPING] flag

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -70,6 +71,98 @@ from app.ai.provider import ToolDefinition
 from app.models.user import User
 
 
+# Legacy KG v1 / ai_memories tools retired from default LLM schema exposure
+# (kept registered in ToolRegistry for backward-compatible direct execute/get).
+_LEGACY_HIDDEN_LLM_TOOLS: frozenset[str] = frozenset({
+    "save_memory",
+    "search_memory",
+    "forget_memory",
+    "list_memories",
+    "manage_knowledge",
+    "search_knowledge",
+})
+
+_CORE_LLM_TOOL_NAMES: tuple[str, ...] = (
+    "query_brain",
+    "curate_knowledge",
+    "get_today_tasks",
+    "get_tasks",
+    "create_task",
+    "update_task",
+    "complete_task",
+    "get_goals",
+    "get_schedule",
+    "get_situation",
+    "search_conversations",
+    "get_startup_status",
+    "get_attention_items",
+)
+
+_DOMAIN_TOOLPACKS: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
+    (
+        re.compile(r"\b(?:email|emails|gmail|inbox|mail|unread|draft|send\s+mail)\b", re.I),
+        ("list_unread_emails", "search_emails", "get_email_details", "create_email_draft", "send_email"),
+    ),
+    (
+        re.compile(r"\b(?:drive|google\s+drive|gdoc|google\s+doc|notebooklm|upload)\b", re.I),
+        ("list_google_drive_files", "search_google_drive", "read_google_drive_file", "upload_to_google_drive"),
+    ),
+    (
+        re.compile(r"\b(?:laptop|terminal|powershell|cmd|command|desktop|folder|directory|open|launch|vscode|antigravity|agy|screen|window|click|type)\b", re.I),
+        (
+            "run_laptop_terminal_command",
+            "list_laptop_files",
+            "read_laptop_file",
+            "write_laptop_file",
+            "search_laptop_files",
+            "launch_laptop_app",
+        ),
+    ),
+    (
+        re.compile(r"\b(?:schedule|calendar|time\s*block|meeting|recurring|book|slot|focus)\b", re.I),
+        (
+            "create_time_block",
+            "update_time_block",
+            "delete_time_block",
+            "get_recurring_schedules",
+            "create_recurring_schedule",
+            "update_recurring_schedule",
+        ),
+    ),
+    (
+        re.compile(r"\b(?:finance|finances|expense|expenses|spend|spending|transaction|transactions|budget|bill|bills|salary|income|savings|bank|statement|money|inr|rupee)\b", re.I),
+        ("log_transaction", "log_transactions", "get_finances", "create_budget", "create_bill", "get_savings_goals"),
+    ),
+    (
+        re.compile(r"\b(?:habit|habits|streak|routine|gym|workout|workouts|exercise|yoga)\b", re.I),
+        ("get_habits", "log_habit", "create_habit", "get_workouts", "log_workout"),
+    ),
+    (
+        re.compile(r"\b(?:diary|journal|note|notes|idea|ideas|reflection|vault)\b", re.I),
+        ("create_diary_entry", "read_diary_entries", "get_diary_entry", "update_diary_entry", "delete_diary_entry", "vault_note"),
+    ),
+    (
+        re.compile(r"\b(?:code|coding|repo|repository|git|branch|pr|bug|refactor|handoff|clipboard|secret|approve)\b", re.I),
+        (
+            "ingest_clipboard_handoff",
+            "approve_secret_share",
+            "run_laptop_terminal_command",
+            "read_laptop_file",
+            "write_laptop_file",
+            "search_laptop_files",
+        ),
+    ),
+    (
+        re.compile(r"\b(?:project|projects|goal|goals|outreach|lead|leads|crm|delete|bulk|complete\s+all)\b", re.I),
+        ("create_goal", "update_goal", "complete_tasks", "delete_tasks", "delete_task", "get_outreach_status", "log_outreach"),
+    ),
+    (
+        re.compile(r"\b(?:slack|notification|notifications|phone|mobile|device|mesh|coworker)\b", re.I),
+        ("get_notifications", "list_slack_channels", "read_slack_messages"),
+    ),
+)
+
+
 class ToolRegistry:
     """Registry maintaining available tools for the IRIS Agent."""
 
@@ -90,6 +183,73 @@ class ToolRegistry:
 
     def list_tool_definitions(self) -> list[ToolDefinition]:
         return [tool.to_tool_definition() for tool in self._tools.values()]
+
+    def select_tools_for_intent(
+        self,
+        user_message: str = "",
+        *,
+        max_tools: int = 25,
+    ) -> list[Tool]:
+        """Return an intent-scoped subset of tools capped at ``max_tools`` for LLM turns.
+
+        Retires redundant legacy KG v1 / ``ai_memories`` schemas from default LLM exposure
+        while keeping ``self.execute(...)`` 100% backward-compatible. Small custom registries
+        (e.g. unit-test registries with <= ``max_tools`` tools) expose all non-legacy tools.
+        """
+        cap = max(1, int(max_tools))
+        non_legacy = [t for name, t in self._tools.items() if name not in _LEGACY_HIDDEN_LLM_TOOLS]
+        if len(non_legacy) <= cap:
+            return non_legacy
+
+        selected: list[Tool] = []
+        seen: set[str] = set()
+
+        def _add(name: str) -> None:
+            if len(selected) >= cap or name in seen or name in _LEGACY_HIDDEN_LLM_TOOLS:
+                return
+            t = self._tools.get(name)
+            if t is not None:
+                selected.append(t)
+                seen.add(name)
+
+        # 1. Core tools always available
+        for cname in _CORE_LLM_TOOL_NAMES:
+            _add(cname)
+
+        # 2. Domain-specific toolpacks matched by user intent
+        msg = (user_message or "").strip()
+        if msg:
+            for pattern, pack_names in _DOMAIN_TOOLPACKS:
+                if pattern.search(msg):
+                    for pname in pack_names:
+                        _add(pname)
+                        if len(selected) >= cap:
+                            break
+                if len(selected) >= cap:
+                    break
+
+        return selected[:cap]
+
+    def get_schemas_for_intent(
+        self,
+        user_message: str = "",
+        *,
+        max_tools: int = 25,
+    ) -> list[dict[str, Any]]:
+        """Return compact tool specs scoped to ``user_message`` (capped at ``max_tools``)."""
+        return [t.to_spec() for t in self.select_tools_for_intent(user_message, max_tools=max_tools)]
+
+    def get_tool_definitions_for_intent(
+        self,
+        user_message: str = "",
+        *,
+        max_tools: int = 25,
+    ) -> list[ToolDefinition]:
+        """Return native ToolDefinitions scoped to ``user_message`` (capped at ``max_tools``)."""
+        return [
+            t.to_tool_definition()
+            for t in self.select_tools_for_intent(user_message, max_tools=max_tools)
+        ]
 
     def is_mutating(self, name: str) -> bool:
         tool = self.get(name)

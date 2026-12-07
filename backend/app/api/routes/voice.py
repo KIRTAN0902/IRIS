@@ -515,9 +515,11 @@ async def voice_live_websocket(
             await websocket.close(code=status.WS_1011_INTERNAL_ERROR)
             return
 
+        from app.agent.agent import IRIS_CORE_PERSONA
+
         client = voice.get_genai_client()
         system_instruction = (
-            f"You are IRIS, a natural, warm, sovereign AI companion and workstation orchestrator for {user_name}.\n"
+            f"{IRIS_CORE_PERSONA.format(user_name=user_name)}\n"
             f"Language: {language_label}. Always reply in clear, natural English (Indian English for en-IN); never switch languages unless asked.\n"
             "Voice style: Speak naturally using contractions in 1-2 crisp sentences. Never read markdown, bullets, code symbols, or filler. Ground answers in the real context below.\n"
             "Live Vision: You automatically receive a live snapshot of the user's Windows screen on each voice turn. Answer questions about what is on the screen directly and confidently—never claim you cannot see the screen. If the user says 'Watch my screen' or 'Stop watching', call set_screen_watch(enabled=True|False).\n"

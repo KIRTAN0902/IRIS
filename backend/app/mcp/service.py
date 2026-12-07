@@ -474,7 +474,7 @@ class IrisBrainService:
             raw_pack = {
                 "project": {"canonical_key": "global", "title": "Active Workspace", "status": "active"},
                 "active_projects": [self.organizer.serialize_node(p) for p in active_projects],
-                "sleeping_projects_omitted": [p.canonical_key for p in sleeping_projects],
+                "sleeping_projects_omitted": len(sleeping_projects),
                 "active_priorities": priorities[:5],
                 "connected_goals": goals[:5],
                 "recent_tasks": tasks[:6],

@@ -557,7 +557,7 @@ class BrainGateway:
         title: str,
         summary: str = "",
         *,
-        similarity_threshold: float = 0.85,
+        similarity_threshold: float = 0.92,
     ) -> KBNode | None:
         """Enforce global canonical + semantic dedup for shared ``tech`` and ``concept`` bridges."""
         nt = (node_type or "").strip().lower()
@@ -598,11 +598,14 @@ class BrainGateway:
             if any(normalize_canonical_key(nt, str(a)) == norm_key for a in aliases if a):
                 return node
 
-        # 3. Global semantic cosine dedup across active bridge nodes of the same type
+        # 3. Global semantic cosine dedup across active bridge nodes of the same type.
+        # Strip generic "tech "/"concept " prefixes and require >= 0.92 cosine + token overlap
+        # so distinct technologies (e.g. React vs TypeScript) never falsely collide.
         if not active_bridges:
             return None
 
-        cand_blob = self.organizer.embeddings.embed_text(f"{nt} {title} {summary}".strip())
+        cand_tokens = {t for t in re.findall(r"[a-z0-9]{2,}", (title or "").lower())}
+        cand_blob = self.organizer.embeddings.embed_text((title or "").strip())
         q_vec = np.frombuffer(cand_blob, dtype=np.float32)
         q_norm = float(np.linalg.norm(q_vec))
         if q_norm <= 0:
@@ -611,6 +614,16 @@ class BrainGateway:
         best_node: KBNode | None = None
         best_sim = 0.0
         for node in active_bridges:
+            node_aliases = _json_loads_safe(node.aliases_json, [])
+            node_tokens = {
+                t
+                for t in re.findall(
+                    r"[a-z0-9]{2,}",
+                    f"{node.title or ''} {' '.join(str(a) for a in node_aliases)}".lower(),
+                )
+            }
+            if cand_tokens and node_tokens and not (cand_tokens & node_tokens):
+                continue
             if node.embedding_blob and node.embedding_dim == self.organizer.embeddings.dim:
                 n_vec = np.frombuffer(node.embedding_blob, dtype=np.float32)
                 n_norm = float(np.linalg.norm(n_vec))
@@ -1292,7 +1305,14 @@ class BrainGateway:
         proj_hub_ids = [h["id"] for h in resolved_hubs if h["node_type"] == "project"]
         bridge_hub_ids = [h["id"] for h in resolved_hubs if h["node_type"] in BRIDGE_TYPES]
 
-        all_edges = db.query(KBEdge).filter(KBEdge.valid_to.is_(None)).all()
+        all_edges = (
+            db.query(KBEdge)
+            .filter(
+                KBEdge.valid_to.is_(None),
+                KBEdge.relation_type.in_(("USES_TECH", "APPLIES_CONCEPT")),
+            )
+            .all()
+        )
         # Map bridge_id -> set of connected project_ids and edges
         bridge_to_projects: dict[str, set[str]] = {}
         bridge_edges: dict[str, list[KBEdge]] = {}

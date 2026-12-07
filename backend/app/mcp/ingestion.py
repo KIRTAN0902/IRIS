@@ -128,7 +128,7 @@ def load_live_skeleton(db: Session) -> list[dict[str, Any]]:
     """Load active parent hubs (`goal`, `project`, `priority`, `person`, `task`) from `kb_nodes`."""
     rows = (
         db.query(KBNode)
-        .filter(KBNode.status != "superseded", KBNode.node_type.in_(_SKELETON_TYPES))
+        .filter(KBNode.status.notin_(("superseded", "archived")), KBNode.node_type.in_(_SKELETON_TYPES))
         .order_by(KBNode.updated_at.desc())
         .all()
     )

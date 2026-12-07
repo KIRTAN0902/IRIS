@@ -58,6 +58,16 @@ DEFAULT_IGNORE_DIRS: frozenset[str] = frozenset({
     "site-packages",
     ".parcel-cache",
     ".svelte-kit",
+    "backups",
+    "data",
+    ".gemini",
+    ".agents",
+    ".iris",
+    ".iris_worktrees",
+    ".playwright-mcp",
+    "downloads",
+    ".forge",
+    "__snapshots__",
 })
 
 DEFAULT_IGNORE_FILES: frozenset[str] = frozenset({
@@ -126,6 +136,10 @@ LANG_BY_EXT: dict[str, str] = {
 }
 
 MAX_TEXT_FILE_BYTES = 512 * 1024  # 512 KB cap per source file
+MAX_BLUEPRINT_CHARS = 12_000  # Strict <= 12k char (~3k token) cap on returned blueprint
+
+# In-process file parse cache keyed by (abs_path, mtime_ns, size) for millisecond repeat scans
+_FILE_PARSE_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
 
 # ---------------------------------------------------------------------------
 # Regex Extractors for JS/TS, SQL, Env Keys & Stack Detection
@@ -299,15 +313,7 @@ def _extract_python_file(rel_posix: str, content: str) -> dict[str, Any]:
         return out
 
     out["docstring"] = _first_line(ast.get_docstring(tree))
-
-    # Internal imports
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module:
-            out["imports"].append(node.module)
-        elif isinstance(node, ast.Import):
-            for alias in node.names:
-                out["imports"].append(alias.name)
-    out["imports"] = list(dict.fromkeys(out["imports"]))[:25]
+    top_level_nodes = set(tree.body)
 
     def _decorator_route_info(dec: ast.expr) -> tuple[str, str, str] | None:
         call = dec if isinstance(dec, ast.Call) else None
@@ -410,9 +416,14 @@ def _extract_python_file(rel_posix: str, content: str) -> dict[str, Any]:
                     "doc": _first_line(ast.get_docstring(node), 100),
                 })
 
-    # Also detect nested @mcp.tool() / @router.* functions (e.g. inside create_mcp_server factory)
+    # Single AST walk for imports + nested @mcp.tool() / @router.* functions
     for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node not in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module:
+            out["imports"].append(node.module)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                out["imports"].append(alias.name)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node not in top_level_nodes:
             for dec in node.decorator_list:
                 rinfo = _decorator_route_info(dec)
                 if rinfo:
@@ -424,6 +435,7 @@ def _extract_python_file(rel_posix: str, content: str) -> dict[str, Any]:
                         "path_or_name": path_or_name or node.name,
                         "handler": node.name,
                     })
+    out["imports"] = list(dict.fromkeys(out["imports"]))[:25]
 
     return out
 
@@ -635,27 +647,53 @@ class CodebaseScanner:
                     continue
 
                 try:
-                    raw_bytes = full_path.read_bytes()
+                    st = full_path.stat()
+                    cache_key = (str(full_path), st.st_mtime_ns, st.st_size)
                 except Exception:
                     continue
-                if b"\x00" in raw_bytes[:1024]:
-                    continue  # binary file
 
-                file_hash = hashlib.sha256(raw_bytes).hexdigest()
-                file_hashes[rel_posix] = file_hash
-                dir_files[rel_dir_posix or "."].append(fname)
-
-                if len(raw_bytes) > MAX_TEXT_FILE_BYTES:
-                    content = raw_bytes[:MAX_TEXT_FILE_BYTES].decode("utf-8", errors="ignore")
+                cached_entry = _FILE_PARSE_CACHE.get(cache_key)
+                if cached_entry is not None:
+                    if cached_entry.get("binary"):
+                        continue
+                    file_hash = cached_entry["hash"]
+                    file_hashes[rel_posix] = file_hash
+                    dir_files[rel_dir_posix or "."].append(fname)
+                    lang = cached_entry["lang"]
+                    lang_counts[lang] += 1
+                    content = cached_entry.get("content", "")
                 else:
-                    content = raw_bytes.decode("utf-8", errors="ignore")
+                    try:
+                        with full_path.open("rb") as fh:
+                            raw_bytes = fh.read(MAX_TEXT_FILE_BYTES + 1)
+                    except Exception:
+                        continue
+                    if b"\x00" in raw_bytes[:1024]:
+                        _FILE_PARSE_CACHE[cache_key] = {"binary": True}
+                        continue  # binary file
 
-                lang = LANG_BY_EXT.get(ext, "dockerfile" if low_name.startswith("dockerfile") else "other")
-                lang_counts[lang] += 1
+                    file_hash = hashlib.sha256(raw_bytes[:MAX_TEXT_FILE_BYTES]).hexdigest()
+                    file_hashes[rel_posix] = file_hash
+                    dir_files[rel_dir_posix or "."].append(fname)
+
+                    content = raw_bytes[:MAX_TEXT_FILE_BYTES].decode("utf-8", errors="ignore")
+                    lang = LANG_BY_EXT.get(ext, "dockerfile" if low_name.startswith("dockerfile") else "other")
+                    lang_counts[lang] += 1
+                    _FILE_PARSE_CACHE[cache_key] = {
+                        "binary": False,
+                        "hash": file_hash,
+                        "lang": lang,
+                        "content": "" if ext in (".py", ".ts", ".tsx", ".js", ".jsx") else content,
+                        "parsed": None,
+                    }
+                    cached_entry = _FILE_PARSE_CACHE[cache_key]
 
                 # --- Python ---
                 if ext == ".py":
-                    info = _extract_python_file(rel_posix, content)
+                    info = cached_entry.get("parsed")
+                    if info is None:
+                        info = _extract_python_file(rel_posix, content)
+                        cached_entry["parsed"] = info
                     env_keys.update(info["env_keys"])
                     data_models.extend(info["models"])
                     api_routes.extend(info["routes"])
@@ -708,7 +746,10 @@ class CodebaseScanner:
 
                 # --- TypeScript / JavaScript ---
                 elif ext in (".ts", ".tsx", ".js", ".jsx"):
-                    info = _extract_ts_js_file(rel_posix, content)
+                    info = cached_entry.get("parsed")
+                    if info is None:
+                        info = _extract_ts_js_file(rel_posix, content)
+                        cached_entry["parsed"] = info
                     env_keys.update(info["env_keys"])
                     for imp in info["imports"]:
                         if not imp.startswith("."):
@@ -895,6 +936,72 @@ class CodebaseScanner:
             blueprint["project_meta"]["manifest_episode_id"] = ep_id
             blueprint["project_meta"]["project_status"] = proj_status
 
+        return self._cap_blueprint_chars(blueprint, max_chars=MAX_BLUEPRINT_CHARS)
+
+    @staticmethod
+    def _cap_blueprint_chars(blueprint: dict[str, Any], *, max_chars: int = MAX_BLUEPRINT_CHARS) -> dict[str, Any]:
+        """Enforce strict <= max_chars (~3k tokens) cap on serialized blueprint JSON."""
+        if len(json.dumps(blueprint, default=str)) <= max_chars:
+            return blueprint
+
+        # Stage 1: trim lower-priority verbose sections while keeping architecture & centrality
+        blueprint["docs_excerpts"] = blueprint.get("docs_excerpts", [])[:3]
+        blueprint["frontend_pages_and_components"] = blueprint.get("frontend_pages_and_components", [])[:8]
+        blueprint["directory_map"] = [
+            {"dir": d["dir"], "file_count": d["file_count"], "role": d["role"], "files": d.get("files", [])[:4]}
+            for d in blueprint.get("directory_map", [])[:15]
+        ]
+        blueprint["data_models_and_tables"] = [
+            {"file": m.get("file"), "name": m.get("name"), "kind": m.get("kind"), "fields": (m.get("fields") or [])[:6]}
+            for m in blueprint.get("data_models_and_tables", [])[:12]
+        ]
+        blueprint["api_routes_and_tools"] = blueprint.get("api_routes_and_tools", [])[:15]
+        blueprint["core_modules_and_symbols"] = [
+            {
+                "file": m["file"],
+                "classes": (m.get("classes") or [])[:4],
+                "functions": (m.get("functions") or [])[:4],
+            }
+            for m in blueprint.get("core_modules_and_symbols", [])[:12]
+        ]
+        delta = blueprint.get("project_meta", {}).get("delta_since_last_scan")
+        if isinstance(delta, dict):
+            for k in ("added_files", "changed_files", "deleted_files"):
+                if isinstance(delta.get(k), list):
+                    delta[k] = delta[k][:8]
+        ep_env = blueprint.get("entrypoints_and_env_keys")
+        if isinstance(ep_env, dict):
+            ep_env["entrypoints"] = (ep_env.get("entrypoints") or [])[:10]
+            ep_env["scripts"] = dict(list((ep_env.get("scripts") or {}).items())[:10])
+            ep_env["env_keys"] = (ep_env.get("env_keys") or [])[:40]
+        deps = blueprint.get("dependencies_and_stack")
+        if isinstance(deps, dict) and isinstance(deps.get("packages"), list):
+            deps["packages"] = deps["packages"][:20]
+
+        # Stage 2: iterative shrink if still over budget
+        shrink_keys = (
+            "frontend_pages_and_components",
+            "docs_excerpts",
+            "core_modules_and_symbols",
+            "api_routes_and_tools",
+            "data_models_and_tables",
+            "directory_map",
+        )
+        while len(json.dumps(blueprint, default=str)) > max_chars:
+            shrunk = False
+            for key in shrink_keys:
+                val = blueprint.get(key)
+                if isinstance(val, list) and len(val) > 2:
+                    blueprint[key] = val[: max(2, len(val) // 2)]
+                    shrunk = True
+                    if len(json.dumps(blueprint, default=str)) <= max_chars:
+                        break
+            if not shrunk:
+                for key in shrink_keys:
+                    if isinstance(blueprint.get(key), list) and blueprint[key]:
+                        blueprint[key] = blueprint[key][:1]
+                break
+
         return blueprint
 
     @staticmethod
@@ -1017,6 +1124,16 @@ class CodebaseScanner:
                 status=target_status,
                 source_client=source_client,
             )
+            # Anchor newly created project hubs (or link if self:kirtan already exists)
+            from app.mcp.ingestion import ensure_self_anchor
+
+            if existing is None:
+                self_node = ensure_self_anchor(db, self.organizer)
+                self.organizer.link_nodes(db, self_node.id, proj_node.id, "WORKS_ON", weight=1.0)
+            else:
+                self_node = db.query(KBNode).filter(KBNode.canonical_key == "self:kirtan").first()
+                if self_node is not None:
+                    self.organizer.link_nodes(db, self_node.id, proj_node.id, "WORKS_ON", weight=1.0)
 
             # Build compact searchable plain-text manifest (file path -> symbols)
             manifest_lines = [
