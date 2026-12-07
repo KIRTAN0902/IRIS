@@ -58,7 +58,7 @@ ALL_INTENTS: tuple[str, ...] = (
 )
 
 BRIDGE_TYPES: frozenset[str] = frozenset({"tech", "concept"})
-NOISE_GATED_LAYER1_TYPES: frozenset[str] = frozenset({"fact", "knowledge", "preference", "habit_pattern"})
+NOISE_GATED_LAYER1_TYPES: frozenset[str] = frozenset({"fact", "knowledge", "preference", "habit_pattern", "decision"})
 
 # ---------------------------------------------------------------------------
 # Stage 1 Intent Classification Patterns (Fast & Deterministic)
@@ -198,6 +198,39 @@ _INTERROGATIVE_BODY_RE = re.compile(
     re.I,
 )
 
+_INTERROGATIVE_LEAD_NO_QMARK_RE = re.compile(
+    r"^\s*(?:(?:yeah|hey|ok|okay|so|well|then|and|um|uh|wait|iris)[,\s]+)*"
+    r"(?:"
+    r"(?:what|why|how|when|where|who|which)\s+(?:do|does|did|is|are|was|were|can|could|would|will|should|have|has|had|'s|'re)\b|"
+    r"(?:can|could|would|will|do|does|did|have|has)\s+(?:you|we|i|it|they|iris)\b|"
+    r"(?:is|are)\s+there\b|"
+    r"(?:tell|show|give|remind)\s+me\b"
+    r")",
+    re.I,
+)
+
+_META_COMMAND_RE = re.compile(
+    r"(?:"
+    r"\b(?:alright|all\s+right|okay|ok)\s+then\b.*?\b(?:you\s+can\s+|please\s+)?(?:remove|delete|drop|forget|stop|put|archive|wipe|purge|update|clear)\b|"
+    r"\byou\s+can\s+(?:only\s+|just\s+|now\s+)?(?:remove|delete|forget|stop|archive|wipe|purge|update|clear)\b|"
+    r"\b(?:remove|delete|forget|wipe|purge|archive)\s+(?:all\s+|the\s+|that\s+)?(?:data|info|information|outreach|memory|memories|records?|nodes?|entries|everything)\b|"
+    r"\b(?:stop\s+tracking|put\s+\S+(?:\s+\S+)?\s+on\s+sleep|forget\s+about|wipe\s+all|purge\s+all|archive\s+all)\b|"
+    r"\b(?:can|could|would)\s+you\s+(?:please\s+)?(?:update|edit|modify|clean|clear|remove|delete)\s+(?:your\s+)?(?:database|db|memory|brain|graph)\b"
+    r")",
+    re.I,
+)
+
+_VOICE_TRANSCRIPT_TAG_RE = re.compile(r"\[(?:USER|ASSISTANT|SYSTEM)\]", re.I)
+
+_EPHEMERAL_CHATTER_RE = re.compile(
+    r"(?:"
+    r"\b(?:grabbing|getting|going\s+(?:for|to))\s+(?:a\s+)?(?:coffee|lunch|dinner|breakfast|snack|tea|break|walk)\b|"
+    r"\b(?:be\s+right\s+back|brb|stepping\s+away|back\s+in\s+\d+)\b|"
+    r"\b(?:deep\s+work|focus)\s+(?:block|session)\b.*?\b(?:until|till|at|from)\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?\b"
+    r")",
+    re.I,
+)
+
 _EPHEMERAL_SCHEDULE_RE = re.compile(
     r"(?:"
     r"\b(?:has|have|in|doing|scheduled|blocked|booked)\s+(?:a\s+)?(?:deep\s+work|focus|study|coding|work|meeting|call|lunch|break)\s+(?:block|session)?\s*(?:until|till|at|from)\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?\b|"
@@ -219,9 +252,9 @@ def filter_layer1_noise(
     """Pre-dedup Layer 1 noise gate.
 
     Blocks non-durable conversational noise (raw user questions, greetings/filler,
-    and ephemeral single-day schedule blocks) from creating Layer 1 ``fact`` /
-    ``knowledge`` / ``preference`` / ``habit_pattern`` nodes while allowing raw
-    provenance to remain intact in ``kb_episodes``.
+    meta-commands, raw voice transcript tags, and ephemeral single-day schedule/chatter)
+    from creating Layer 1 ``fact`` / ``knowledge`` / ``preference`` / ``habit_pattern`` /
+    ``decision`` nodes while allowing raw provenance to remain intact in ``kb_episodes``.
     """
     nt = (node_type or "").strip().lower()
     if nt not in NOISE_GATED_LAYER1_TYPES:
@@ -232,22 +265,33 @@ def filter_layer1_noise(
     if len(primary) < 4:
         return True, "too_short"
 
-    # 1. Pure conversational filler / greetings / acknowledgments
+    # 1. Raw voice/chat transcript turn tags (e.g. "[USER] ... [ASSISTANT] ...")
+    if _VOICE_TRANSCRIPT_TAG_RE.search(combined):
+        return True, "raw_voice_transcript"
+
+    # 2. Pure conversational filler / greetings / acknowledgments
     if _PURE_FILLER_RE.match(primary) or (title and _PURE_FILLER_RE.match(title.strip()) and primary == title.strip()):
         return True, "conversational_filler"
 
-    # 2. Ephemeral single-day schedule blocks (e.g. "has a deep work block until 8 pm")
-    if _EPHEMERAL_SCHEDULE_RE.search(combined):
+    # 3. Conversational meta-commands aimed at IRIS (remove/delete/stop/sleep/update DB)
+    if _META_COMMAND_RE.search(combined):
+        return True, "meta_command"
+
+    # 4. Ephemeral single-day schedule blocks & transient daily chatter
+    if _EPHEMERAL_SCHEDULE_RE.search(combined) or _EPHEMERAL_CHATTER_RE.search(combined):
         return True, "ephemeral_schedule_block"
 
-    # 3. Raw user questions / interrogative chat turns
+    # 5. Raw user questions / interrogative chat turns (with or without trailing '?')
     if primary.endswith("?") or (title or "").strip().endswith("?"):
         if _INTERROGATIVE_LEAD_RE.search(primary) or _INTERROGATIVE_BODY_RE.search(combined):
             return True, "interrogative_question"
         # Short direct question with no declarative assertion
         if len(primary.split()) <= 16:
             return True, "interrogative_question"
-    elif _INTERROGATIVE_BODY_RE.search(combined) and len(primary.split()) <= 20:
+    elif (
+        _INTERROGATIVE_BODY_RE.search(combined)
+        or _INTERROGATIVE_LEAD_NO_QMARK_RE.search(primary)
+    ) and len(primary.split()) <= 20:
         return True, "interrogative_question"
 
     return False, None

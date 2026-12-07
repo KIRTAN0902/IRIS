@@ -63,25 +63,18 @@ async def test_new_conversation_knows_what_another_conversation_discussed(db, us
 
 @pytest.mark.asyncio
 async def test_model_written_summary_and_topics_are_saved(db, user, monkeypatch):
-    class Extractor(MockProvider):
-        async def generate_structured(self, *, system, prompt, schema):
-            if schema is MemoryExtractionResponse:
-                assert "Previous conversation summary" in prompt
-                return MemoryExtractionResponse(
-                    conversation_summary="- Decided to pitch NEXUS to 10 agencies\n- Open: pricing",
-                    topics=["startup outreach"],
-                )
-            return AgentResponseSchema(message="Plan saved.")
-
-    provider = Extractor()
-    monkeypatch.setattr("app.agent.agent.get_ai_provider", lambda: provider)
-    monkeypatch.setattr("app.ai.factory.get_ai_provider", lambda: provider)
+    """Wave 1 P0-6: legacy MemoryExtractionResponse / ai_memories extraction is retired;
+    conversation summaries are maintained deterministically without triple-writing ai_memories."""
+    monkeypatch.setattr(
+        "app.agent.agent.get_ai_provider",
+        lambda: MockProvider(default_response_generator=lambda **_: AgentResponseSchema(message="Plan saved.")),
+    )
 
     _, conv = await IrisAgent(default_registry).run_turn(db, user, "Let's pitch 10 agencies")
 
     saved = db.get(AIConversation, conv.id)
-    assert saved.summary.startswith("- Decided to pitch NEXUS")
-    assert saved.topics == ["startup outreach"]
+    assert saved.summary is not None
+    assert "pitch 10 agencies" in saved.summary
 
 
 def _old_thread(db, user, title, *messages):

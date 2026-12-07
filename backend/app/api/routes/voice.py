@@ -449,7 +449,19 @@ def _load_live_voice_context(*, force_refresh: bool = False) -> tuple[User | Non
             situation_text = render_situation(sit, detail="compact")
             pm = build_personal_model(db, user)
             compact_pm = render_personal_model(pm, detail="compact", include_standing_profile=False)
-            pm_text = f"{standing_profile}\n\n{compact_pm}".strip() if standing_profile else compact_pm
+            brain_v2_context = ""
+            try:
+                from app.agent.tools.brain import render_brain_v2_context_pack
+
+                brain_v2_context = render_brain_v2_context_pack(
+                    db,
+                    max_chars=1200,
+                    include_preferences=True,
+                )
+            except Exception:
+                brain_v2_context = ""
+            pm_parts = [p for p in (brain_v2_context, standing_profile, compact_pm) if p]
+            pm_text = "\n\n".join(pm_parts).strip()
             try:
                 from app.computer.app_registry import get_top_apps_summary
 

@@ -80,7 +80,14 @@ class IngestResult:
     rejected_edges: list[dict[str, Any]] = field(default_factory=list)
     superseded_node_ids: list[str] = field(default_factory=list)
     reconciliation_stats: dict[str, int] = field(
-        default_factory=lambda: {"added": 0, "merged": 0, "updated": 0, "noop": 0, "filtered_noise": 0}
+        default_factory=lambda: {
+            "added": 0,
+            "merged": 0,
+            "updated": 0,
+            "noop": 0,
+            "filtered_noise": 0,
+            "dropped_unanchored": 0,
+        }
     )
 
 
@@ -346,6 +353,42 @@ class OntologyIngestionPipeline:
                 if (req_parent and req_parent in alias_key_map)
                 else list(matched_hubs.values())
             )
+            # User-level node types default to self:kirtan when no project hub matches
+            # so repeated global preferences/identities/habits/priorities deduplicate properly.
+            if not parent_candidates and canonical_type in ("preference", "identity", "habit_pattern", "priority"):
+                self_anchor = ensure_self_anchor(db, self.organizer)
+                parent_candidates = [self_anchor]
+                alias_key_map[self_anchor.canonical_key] = self_anchor
+                alias_key_map[self_anchor.id] = self_anchor
+
+            # Hard no-orphan guard for Layer 1 fact/decision/knowledge nodes:
+            # if no Tier 1 parent hub resolves and no explicit edge anchors this node,
+            # keep raw text strictly in kb_episodes and do not create a DEGREE=0 star.
+            if canonical_type in ("fact", "decision", "knowledge") and not parent_candidates:
+                spec_refs = {
+                    str(v).strip()
+                    for v in (spec.get("temp_id"), spec.get("canonical_key"))
+                    if v and str(v).strip()
+                }
+                has_explicit_edge = bool(
+                    spec_refs
+                    and any(
+                        str(e.get("source_key") or "").strip() in spec_refs
+                        or str(e.get("target_key") or "").strip() in spec_refs
+                        for e in candidate_edges
+                    )
+                )
+                if not has_explicit_edge:
+                    result.reconciliation_stats["dropped_unanchored"] = (
+                        result.reconciliation_stats.get("dropped_unanchored", 0) + 1
+                    )
+                    result.reconciliation_stats["filtered_noise"] = (
+                        result.reconciliation_stats.get("filtered_noise", 0) + 1
+                    )
+                    result.rejected_nodes.append(
+                        {"spec": spec, "reason": "unanchored_layer1_orphan"}
+                    )
+                    continue
 
             if reconciled_node is None and not has_explicit_supersedes and parent_candidates:
                 if canonical_type in RECONCILABLE_TYPES:
@@ -427,7 +470,7 @@ class OntologyIngestionPipeline:
                     ref_id=spec.get("ref_id"),
                     sensitivity=str(spec.get("sensitivity") or "operational"),
                     importance=float(spec.get("importance", 0.75 if canonical_type in ("decision", "priority") else 0.6)),
-                    status=str(spec.get("status") or "active"),
+                    status=str(spec["status"]) if spec.get("status") else None,
                     source_client=envelope.source_client or "iris",
                 )
                 if canonical_type in RECONCILABLE_TYPES:

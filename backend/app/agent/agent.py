@@ -285,6 +285,20 @@ class IrisAgent:
                                 )
                             except Exception:
                                 standing_profile = ""
+                            brain_context = ""
+                            try:
+                                from app.agent.tools.brain import render_brain_v2_context_pack
+
+                                brain_context = render_brain_v2_context_pack(
+                                    db,
+                                    max_chars=1200,
+                                    include_preferences=True,
+                                )
+                            except Exception:
+                                brain_context = ""
+                            combined_knowledge = "\n\n".join(
+                                part for part in (brain_context, knowledge_context) if part
+                            )
                             result = await self.harness.run(
                                 provider=provider,
                                 db=db,
@@ -299,7 +313,7 @@ class IrisAgent:
                                     ),
                                     situation=render_situation(situation, detail),
                                     shared=conversation_memory.render_conversations(recent, related),
-                                    knowledge=knowledge_context,
+                                    knowledge=combined_knowledge,
                                 )
                                 + (_VOICE_MODE if voice else ""),
                                 history=history,
@@ -382,10 +396,16 @@ class IrisAgent:
                 }
 
         # 7. Extract and persist contextual memory from this conversational turn
+        # 7. IRIS Brain v2 is the sole active memory store (Wave 1 P0-6).
+        # Legacy ai_memories auto-extraction is retired; durable interactions route
+        # strictly through Brain v2 (sync_interaction_to_brain) in step 10 below.
+        # Still maintain deterministic per-thread conversation summary for cross-thread continuity.
         memories_meta: list[dict[str, Any]] = []
-        if not defer_memory and not skip_memory and not is_fast_path:
-            memories_meta = await self._extract_memories(
-                db, user, user_message, response_schema.message, conversation.id
+        if not skip_memory and not is_fast_path and user_message.strip():
+            conversation_memory.save_summary(
+                db,
+                conversation,
+                conversation_memory.fallback_summary(conversation.summary, user_message),
             )
 
         # 8. Persist conversation turn
@@ -408,7 +428,7 @@ class IrisAgent:
                 "recommended_action": recommended_action,
                 "source": source,
                 "memories_updated": memories_meta,
-                "memory_pending": False if (is_fast_path or skip_memory) else defer_memory,
+                "memory_pending": False,
                 "harness": harness_meta,
                 "fast_path": is_fast_path,
             },
@@ -433,24 +453,10 @@ class IrisAgent:
             fast_path=is_fast_path,
             visual_context=extra.get("visual_context"),
         )
-        # 10. Silent, durable knowledge capture. This only registers provenance
-        # and enqueues a job; it adds no model call and no approval dialog to the
-        # reply path, and it never blocks the response.
+        # 10. Silent, durable knowledge capture strictly via IRIS Brain v2.
+        # Legacy KG v1 (capture_conversation_turn / knowledge_jobs) auto-writes are
+        # retired so Brain v2 (`kb_*`) is the sole active memory store.
         if not skip_memory:
-            try:
-                from app.knowledge.pipeline import capture_conversation_turn
-
-                capture_conversation_turn(
-                    db,
-                    user_id=user.id,
-                    user_message=user_message,
-                    assistant_message=response_schema.message,
-                    conversation_id=conversation.id,
-                    message_id=assistant_msg_row.id,
-                )
-            except Exception as exc:  # noqa: BLE001 - knowledge is additive
-                logger.debug("knowledge_capture_skipped error_type=%s", type(exc).__name__)
-                db.rollback()
             try:
                 from app.mcp.hooks import sync_interaction_to_brain
 
@@ -565,7 +571,8 @@ HOW YOU OPERATE:
 3. PERSONAL: Tailor every suggestion to their routine, work style, peak hours, focus length and estimation habits (e.g. pad estimates if they usually run long, put deep work in their peak window). Honour every stated preference, constraint and instruction.
 4. ANTICIPATE: If something important needs attention (overdue work, a deadline today, a clash with the next commitment, working past sleep time, a goal falling behind), say so briefly even if not asked.
 5. ACT & AUTONOMOUS BRAIN CURATION:
-   - When the user asks to change something or remember/update a fact, preference, decision, or goal, use your tools (`manage_knowledge`, `search_knowledge`, `curate_knowledge`, `vault_note`).
+   - Use `query_brain` as your authoritative knowledge lookup tool for IRIS Brain v2 (active projects, MCP checkpoints, handoffs, codebase summaries, decisions, and preferences).
+   - When the user asks to change something or remember/update a fact, preference, decision, or goal, use your tools (`query_brain`, `curate_knowledge`, `manage_knowledge`, `vault_note`).
    - AUTONOMOUS CURATION IN CHAT & VOICE: Whenever the user naturally states a durable project lifecycle change (`stopped`, `paused`, `sleep mode`, `resumed`, `not finalized / tentative`) or updates a tool/model/preference (`switched from X to Y`), proactively call `curate_knowledge` (`action="set_status"` for `active | sleeping | tentative`, or `action="update"` to update in-place with history), then confirm concisely what was updated.
    - SAFE BOUNDARY FOR REMOVALS: Single-node `update` and `set_status` (`active | sleeping | tentative`) execute immediately. For multi-node or destructive removals (`archive` / `delete` / `terminated program`), ALWAYS call `curate_knowledge(action="preview_archive", node_id_or_key="...")` first, list the matched nodes to the user, and ask for confirmation before archiving.
 6. ONE MEMORY: Every conversation with the user shares the same memory. What was discussed in other conversations (below) is something you already know; connect it naturally (e.g. relate internship plans to startup decisions). Never say you cannot see other conversations; use search_conversations / get_conversation for details.

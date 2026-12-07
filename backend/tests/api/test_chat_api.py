@@ -81,7 +81,7 @@ def test_chat_conversation_cross_user_isolation(client: TestClient, db: Session)
 
 
 def test_deferred_memory_replies_first_then_remembers(client: TestClient, db: Session, monkeypatch):
-    """defer_memory skips extraction in the reply; /remember runs it once."""
+    """Wave 1 P0-6: legacy ai_memories extraction is retired; /remember is a safe no-op."""
     from app.services.memory_service import memory_service
 
     calls = []
@@ -103,18 +103,13 @@ def test_deferred_memory_replies_first_then_remembers(client: TestClient, db: Se
 
     r = client.post(f"/api/chat/messages/{reply['id']}/remember")
     assert r.status_code == 200 and r.json() == {"memories_updated": []}
-    assert len(calls) == 1
-    assert calls[0]["user_message"] == "I prefer deep work at night"
-    assert calls[0]["assistant_message"] == reply["content"]
-
-    # Idempotent: a retry doesn't extract twice.
-    client.post(f"/api/chat/messages/{reply['id']}/remember")
-    assert len(calls) == 1
+    assert len(calls) == 0
 
     assert client.post("/api/chat/messages/999999/remember").status_code == 404
 
 
 def test_memory_extracted_inline_by_default(client: TestClient, db: Session, monkeypatch):
+    """Wave 1 P0-6: chat turns route memory strictly through Brain v2, not legacy ai_memories."""
     from app.services.memory_service import memory_service
 
     calls = []
@@ -125,8 +120,9 @@ def test_memory_extracted_inline_by_default(client: TestClient, db: Session, mon
 
     monkeypatch.setattr(memory_service, "extract_and_store_from_conversation", fake_extract)
     conv = client.post("/api/chat/conversations").json()
-    client.post(f"/api/chat/conversations/{conv['id']}/messages", json={"content": "hello"})
-    assert len(calls) == 1
+    r = client.post(f"/api/chat/conversations/{conv['id']}/messages", json={"content": "hello"})
+    assert r.status_code == 200
+    assert len(calls) == 0
 
 
 def test_fast_path_chat_api_skips_memory_extraction(client: TestClient, db: Session, monkeypatch):

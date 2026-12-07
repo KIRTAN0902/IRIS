@@ -337,5 +337,174 @@ class CurateKnowledgeTool(Tool):
         )
 
 
+class QueryBrainParams(BaseModel):
+    query: str = Field(
+        ...,
+        description="Natural language query, project name, identifier, or topic to search in IRIS Brain v2.",
+    )
+    project: str | None = Field(
+        default=None,
+        description="Optional canonical project name or key (e.g. 'iris', 'marketory') to scope results.",
+    )
+    limit: int = Field(
+        default=8,
+        ge=1,
+        le=20,
+        description="Maximum number of knowledge nodes to return.",
+    )
+    include_sleeping: bool = Field(
+        default=True,
+        description="Include sleeping projects when explicitly queried (default True).",
+    )
+
+
+class QueryBrainTool(Tool):
+    name = "query_brain"
+    description = (
+        "Authoritative read tool for IRIS Brain v2 (`kb_nodes`, MCP checkpoints, handoffs, "
+        "codebase summaries, decisions, preferences, and project briefs). Use this to look up "
+        "any project state, past decision, handoff, or stored memory."
+    )
+    params_model = QueryBrainParams
+    mutates_state = False
+    risk_level = RiskLevel.READ_ONLY
+
+    async def run(self, db: Session, user: User, params: QueryBrainParams) -> ToolResult:  # noqa: ARG002
+        organizer = KnowledgeOrganizer(embedding_service=EmbeddingService(allow_remote=False))
+        policy = ContextPolicyEngine()
+        gateway = BrainGateway(organizer=organizer, policy=policy)
+        res = gateway.query(
+            db,
+            query=params.query,
+            project_key=params.project,
+            limit=params.limit,
+            hops=1,
+            include_secrets=False,
+            include_archived=False,
+            include_sleeping=params.include_sleeping,
+            layer_scope="all",
+        ).to_dict()
+
+        safe_nodes: list[dict[str, Any]] = []
+        for n in res.get("nodes") or []:
+            title_s, _ = policy.scrub_outbound_payload(str(n.get("title") or ""))
+            summary_s, _ = policy.scrub_outbound_payload(str(n.get("summary") or ""))
+            safe_nodes.append(
+                {
+                    "id": n.get("id"),
+                    "canonical_key": n.get("canonical_key"),
+                    "node_type": n.get("node_type"),
+                    "title": title_s,
+                    "summary": summary_s,
+                    "status": n.get("status"),
+                    "score": n.get("score"),
+                }
+            )
+        payload = {
+            "intent": res.get("intent"),
+            "resolved_hubs": res.get("resolved_hubs") or [],
+            "nodes": safe_nodes,
+            "count": len(safe_nodes),
+            "withheld_secrets_count": res.get("withheld_secrets_count", 0),
+        }
+        top_titles = ", ".join(f"{n['title']} ({n['node_type']})" for n in safe_nodes[:4])
+        summary = (
+            f"Brain v2 returned {len(safe_nodes)} node(s) (intent={payload['intent']}): {top_titles}"
+            if safe_nodes
+            else f"No matching IRIS Brain v2 nodes found for '{params.query}'."
+        )
+        return ToolResult(tool_name=self.name, success=True, data=payload, summary=summary)
+
+
+def render_brain_v2_context_pack(
+    db: Session,
+    *,
+    max_chars: int = 1200,
+    include_preferences: bool = True,
+) -> str:
+    """Build a compact, screen-safe Brain v2 active context summary via BrainGateway.
+
+    Omits ``sleeping`` and ``archived`` projects while surfacing active project hubs,
+    key decisions, recent checkpoints/handoffs, and (optionally) user preferences/identity.
+    All text is scrubbed through ``ContextPolicyEngine`` before returning.
+    """
+    organizer = KnowledgeOrganizer(embedding_service=EmbeddingService(allow_remote=False))
+    policy = ContextPolicyEngine()
+    gateway = BrainGateway(organizer=organizer, policy=policy)
+
+    lines: list[str] = ["IRIS BRAIN (ACTIVE CONTEXT):"]
+
+    # 1. Active projects & key decisions via BrainGateway (omits sleeping & archived)
+    brief = gateway.query(
+        db,
+        query="active projects and key decisions",
+        project_key=None,
+        explicit_intent="project_brief",
+        limit=10,
+        hops=1,
+        include_secrets=False,
+        include_archived=False,
+        include_sleeping=False,
+        layer_scope="all",
+    ).to_dict()
+
+    nodes = brief.get("nodes") or []
+    active_projects = [n for n in nodes if n.get("node_type") == "project"]
+    active_decisions = [n for n in nodes if n.get("node_type") == "decision"]
+
+    if active_projects:
+        proj_strs = []
+        for p in active_projects[:5]:
+            s = (p.get("summary") or "").strip()[:80]
+            proj_strs.append(f"{p.get('title')}" + (f" ({s})" if s else ""))
+        lines.append("- Active Projects: " + "; ".join(proj_strs))
+
+    if active_decisions:
+        dec_strs = [f"{(d.get('title') or '').strip()[:90]}" for d in active_decisions[:4]]
+        lines.append("- Key Decisions: " + "; ".join(dec_strs))
+
+    # 2. Recent MCP checkpoints & pending handoffs (active projects only)
+    recent_ops = (
+        db.query(KBNode)
+        .filter(
+            KBNode.node_type.in_(("checkpoint", "handoff")),
+            KBNode.status.notin_(("archived", "superseded", "sleeping")),
+            KBNode.sensitivity != "secret",
+        )
+        .order_by(KBNode.updated_at.desc())
+        .limit(4)
+        .all()
+    )
+    if recent_ops:
+        op_strs = [f"[{n.node_type}] {n.title[:80]}" for n in recent_ops]
+        lines.append("- Recent Checkpoints/Handoffs: " + "; ".join(op_strs))
+
+    # 3. User preferences & identity anchored in kb_nodes
+    if include_preferences:
+        prefs = (
+            db.query(KBNode)
+            .filter(
+                KBNode.node_type.in_(("preference", "identity")),
+                KBNode.status == "active",
+                KBNode.sensitivity != "secret",
+            )
+            .order_by(KBNode.importance.desc(), KBNode.updated_at.desc())
+            .limit(5)
+            .all()
+        )
+        if prefs:
+            pref_strs = [f"{n.title[:90]}" for n in prefs]
+            lines.append("- Preferences/Identity: " + "; ".join(pref_strs))
+
+    if len(lines) == 1:
+        return ""
+
+    raw_block = "\n".join(lines)
+    scrubbed, _ = policy.scrub_outbound_payload(raw_block)
+    if len(scrubbed) > max_chars:
+        scrubbed = scrubbed[: max(0, max_chars - 3)].rstrip() + "..."
+    return scrubbed
+
+
 def brain_tools() -> list[Tool]:
-    return [ApproveSecretShareTool(), IngestClipboardHandoffTool(), CurateKnowledgeTool()]
+    return [QueryBrainTool(), ApproveSecretShareTool(), IngestClipboardHandoffTool(), CurateKnowledgeTool()]

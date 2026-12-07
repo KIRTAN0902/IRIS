@@ -175,6 +175,9 @@ class Settings(BaseSettings):
     knowledge_capture_enabled: bool = True
     # Durable background jobs run in the long-lived backend; serverless drains
     # them on demand through the jobs endpoint.
+    # Legacy KG v1 background worker is disabled by default so IRIS Brain v2 (`kb_*`)
+    # is the sole active memory store. Set ENABLE_LEGACY_KG_V1_WORKER=true to opt in.
+    enable_legacy_kg_v1_worker: bool = False
     knowledge_worker_enabled: bool = True
     knowledge_worker_batch: int = 5
     knowledge_worker_poll_seconds: float = 5.0

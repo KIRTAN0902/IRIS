@@ -94,12 +94,13 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         logging.getLogger(__name__).debug("app_registry_startup_skipped error=%s", exc)
 
-    # Durable knowledge jobs run off the request path and survive restarts via
-    # leased database rows. Serverless deployments never start this loop and
-    # instead drain a bounded batch through POST /api/knowledge/jobs/drain.
+    # Legacy Knowledge Graph v1 background worker is disabled by default so IRIS
+    # Brain v2 (`kb_*`) is the sole active memory store. Opt in explicitly via
+    # ENABLE_LEGACY_KG_V1_WORKER=true if draining historical KG v1 jobs.
     knowledge_stop = asyncio.Event()
     knowledge_task = None
-    if settings.knowledge_worker_enabled:
+    _legacy_kg_worker_env = _os.getenv("ENABLE_LEGACY_KG_V1_WORKER", "").strip().lower() in ("1", "true", "yes")
+    if settings.knowledge_worker_enabled and (settings.enable_legacy_kg_v1_worker or _legacy_kg_worker_env):
         from app.core.database import SessionLocal
         from app.knowledge.jobs import recover_stale_jobs, worker_loop
 

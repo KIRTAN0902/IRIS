@@ -231,7 +231,7 @@ class KnowledgeOrganizer:
         ref_id: str | None = None,
         sensitivity: str = "operational",
         importance: float = 0.5,
-        status: str = "active",
+        status: str | None = None,
         source_client: str = "iris",
         embed: bool = True,
     ) -> KBNode:
@@ -1074,8 +1074,6 @@ class KnowledgeOrganizer:
             results.append({"node_type": "preference", "title": cleaned[:160], "summary": cleaned, "relation_type": "ASSOCIATED_WITH", "importance": 0.7})
         elif any(k in lower for k in ("blocked by", "blocker")):
             results.append({"node_type": "fact", "title": cleaned[:160], "summary": cleaned, "relation_type": "BLOCKS", "importance": 0.85})
-        else:
-            results.append({"node_type": "fact", "title": cleaned[:160], "summary": cleaned, "relation_type": "BELONGS_TO", "importance": 0.55})
         return results
 
     # ------------------------------------------------------------------
