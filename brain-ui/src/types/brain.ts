@@ -13,6 +13,9 @@ export interface GraphNode {
   node_type: string;
   layer: "knowledge" | "execution";
   tier: 0 | 1 | 2;
+  depth?: number;
+  shelf_path?: string[];
+  is_shelf?: boolean;
   primary_project_key: string | null;
   history_count: number;
   canonical_key: string;
@@ -46,6 +49,7 @@ export interface GraphEdge {
   source: string | GraphNode;
   target: string | GraphNode;
   relation_type: string;
+  edge_role?: "containment" | "associative";
   weight: number;
   valid_from: string | null;
   valid_to: string | null;
@@ -285,6 +289,10 @@ export function getRoleLabel(nodeType: string, layer: string): string {
   if (t === "self") return "IDENTITY ROOT";
   if (t === "identity") return "IDENTITY";
   if (t === "project") return "PROJECT HUB";
+  if (t === "domain") return "LIFE DOMAIN";
+  if (t === "feature") return "FEATURE SHELF";
+  if (t === "pillar") return "PILLAR SHELF";
+  if (t === "topic") return "TOPIC SHELF";
   if (t === "concept") return "BRIDGE CONCEPT";
   if (t === "tech") return "TECH";
   if (t === "person") return "PERSON";

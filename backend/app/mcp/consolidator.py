@@ -144,9 +144,11 @@ class SleepTimeConsolidator:
         stale_completed_days: int = 30,
         stale_handoff_hours: int = 24,
         duplicate_cosine_threshold: float = 0.80,
+        max_direct_leaves: int = 8,
+        llm_namer: Callable[[str, list[str]], str] | None = None,
         now: datetime | None = None,
     ) -> dict[str, Any]:
-        """Execute all 4 deterministic maintenance passes.
+        """Execute all 5 deterministic maintenance passes (A–E).
 
         When ``dry_run=True``, performs ZERO database mutations and returns the exact
         preview of actions that would be taken.
@@ -177,6 +179,14 @@ class SleepTimeConsolidator:
             "pass_d_duplicates": {
                 "duplicate_alerts_created": 0,
                 "contradiction_alerts_created": 0,
+            },
+            "pass_e_librarian": {
+                "crowded_hubs_found": 0,
+                "hubs_split": 0,
+                "shelves_created": 0,
+                "leaves_moved": 0,
+                "redundant_shelf_alerts": 0,
+                "undo_tokens": [],
             },
         }
         pending_alerts: list[dict[str, Any]] = []
@@ -407,6 +417,60 @@ class SleepTimeConsolidator:
                             stats["pass_d_duplicates"]["contradiction_alerts_created"] += 1
                         else:
                             stats["pass_d_duplicates"]["duplicate_alerts_created"] += 1
+
+        # ------------------------------------------------------------------
+        # Pass E: Librarian Re-Shelving (crowded hubs & redundant chains)
+        # ------------------------------------------------------------------
+        from app.mcp.librarian import LibrarianOrchestrator
+
+        librarian = LibrarianOrchestrator(organizer=self.organizer)
+        crowded_hubs = librarian.find_crowded_hubs(db, max_direct_leaves=max_direct_leaves)
+        stats["pass_e_librarian"]["crowded_hubs_found"] = len(crowded_hubs)
+
+        for hub_node, _leaf_cnt in crowded_hubs:
+            if dry_run:
+                plan = librarian.split_shelf(
+                    db,
+                    hub_node,
+                    max_direct_leaves=max_direct_leaves,
+                    dry_run=True,
+                    llm_namer=llm_namer,
+                )
+                if plan.get("needs_split"):
+                    stats["pass_e_librarian"]["hubs_split"] += 1
+                    stats["pass_e_librarian"]["shelves_created"] += len(plan.get("proposed_shelves") or [])
+            else:
+                with begin_immediate_write(db):
+                    res_split = librarian.split_shelf(
+                        db,
+                        hub_node,
+                        max_direct_leaves=max_direct_leaves,
+                        dry_run=False,
+                        llm_namer=llm_namer,
+                        source_client="sleep_consolidator",
+                    )
+                if res_split.get("applied"):
+                    stats["pass_e_librarian"]["hubs_split"] += 1
+                    stats["pass_e_librarian"]["shelves_created"] += len(res_split.get("shelves_created") or [])
+                    stats["pass_e_librarian"]["leaves_moved"] += int(res_split.get("leaves_moved", 0))
+                    if res_split.get("undo_token"):
+                        stats["pass_e_librarian"]["undo_tokens"].append(res_split["undo_token"])
+
+        redundant_chains = librarian.detect_redundant_chains(db)
+        for rc in redundant_chains:
+            akey = ("redundant_shelf", json.dumps([rc["node_id"]]))
+            if akey in existing_alerts:
+                continue
+            existing_alerts.add(akey)
+            safe_chain, _ = self.policy.scrub_outbound_payload(rc["chain"])
+            pending_alerts.append(
+                {
+                    "kind": "redundant_shelf",
+                    "node_ids": [rc["node_id"]],
+                    "summary": f"Redundant single-child shelf at depth {rc['depth']}: {safe_chain}",
+                }
+            )
+            stats["pass_e_librarian"]["redundant_shelf_alerts"] += 1
 
         finished = utcnow()
         if not dry_run:

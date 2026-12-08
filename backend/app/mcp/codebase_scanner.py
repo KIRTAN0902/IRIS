@@ -224,7 +224,31 @@ _STACK_SIGNATURES: dict[str, tuple[str, str]] = {
     "typescript": ("build_tools", "TypeScript"),
     "uvicorn": ("build_tools", "Uvicorn"),
     "docker": ("build_tools", "Docker"),
+    "sqlite3": ("databases", "SQLite"),
+    "google": ("ai_models", "Google GenAI"),
 }
+
+_FEATURE_SHELF_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Desktop / UI", ("brain-ui/", "frontend/", "desktop/", "extension/", "components/", "pages/", ".tsx", ".jsx")),
+    ("Brain & Memory", ("/mcp/", "brain", "memory", "librarian", "ontology", "consolidat", "organizer", "gateway", "reconcil")),
+    ("Voice Pipeline", ("voice", "audio", "tts", "stt", "kokoro", "whisper", "worklet", "live_session")),
+    ("Agent & Tools", ("agent", "tool", "skill", "planner", "orchestrat", "autonomy", "daemon", "workflow")),
+    ("Core API", ("/api/", "/routes/", "router", "endpoint", "server", "main.py")),
+    ("Data & Models", ("/models/", "/schemas/", "database", "migration", "backup", ".sql")),
+)
+
+
+def _infer_feature_shelf(rel_posix: str) -> str | None:
+    """Map a repository source path to a coherent feature shelf name (skipping test files)."""
+    low = f"/{rel_posix.lower()}"
+    if "/tests/" in low or "/test_" in low or ".test." in low or ".spec." in low:
+        return None
+    for shelf_name, markers in _FEATURE_SHELF_RULES:
+        if any(m in low for m in markers):
+            return shelf_name
+    if low.endswith((".py", ".ts", ".js")):
+        return "Core Services"
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -598,6 +622,8 @@ class CodebaseScanner:
         centrality_scores: dict[str, tuple[float, list[str]]] = {}
         import_fan_in: Counter[str] = Counter()
         manifest_entries: list[dict[str, Any]] = []
+        feature_files_map: dict[str, list[str]] = defaultdict(list)
+        feature_tech_map: dict[str, set[str]] = defaultdict(set)
 
         for dirpath, dirnames, filenames in os.walk(root):
             rel_dir_path = Path(dirpath).relative_to(root)
@@ -697,10 +723,15 @@ class CodebaseScanner:
                     env_keys.update(info["env_keys"])
                     data_models.extend(info["models"])
                     api_routes.extend(info["routes"])
+                    shelf_name = _infer_feature_shelf(rel_posix)
+                    if shelf_name:
+                        feature_files_map[shelf_name].append(rel_posix)
                     for imp in info["imports"]:
                         top = imp.split(".")[0]
                         raw_stack_signals.add(top)
                         import_fan_in[imp.replace(".", "/")] += 1
+                        if shelf_name and top.lower() in _STACK_SIGNATURES:
+                            feature_tech_map[shelf_name].add(_STACK_SIGNATURES[top.lower()][1])
                     symbols = [
                         *(c["name"] for c in info["classes"]),
                         *(f["name"] for f in info["functions"]),
@@ -751,9 +782,15 @@ class CodebaseScanner:
                         info = _extract_ts_js_file(rel_posix, content)
                         cached_entry["parsed"] = info
                     env_keys.update(info["env_keys"])
+                    shelf_name = _infer_feature_shelf(rel_posix)
+                    if shelf_name:
+                        feature_files_map[shelf_name].append(rel_posix)
                     for imp in info["imports"]:
                         if not imp.startswith("."):
-                            raw_stack_signals.add(imp.split("/")[0].lstrip("@"))
+                            pkg_top = imp.split("/")[0].lstrip("@")
+                            raw_stack_signals.add(pkg_top)
+                            if shelf_name and pkg_top.lower() in _STACK_SIGNATURES:
+                                feature_tech_map[shelf_name].add(_STACK_SIGNATURES[pkg_top.lower()][1])
                     for call_path in info["api_calls"]:
                         api_routes.append({
                             "file": rel_posix,
@@ -932,6 +969,8 @@ class CodebaseScanner:
                 manifest_entries=manifest_entries,
                 preserve_status=preserve_status,
                 source_client=source_client,
+                feature_files_map=dict(feature_files_map),
+                feature_tech_map={k: sorted(v) for k, v in feature_tech_map.items()},
             )
             blueprint["project_meta"]["manifest_episode_id"] = ep_id
             blueprint["project_meta"]["project_status"] = proj_status
@@ -1105,8 +1144,12 @@ class CodebaseScanner:
         manifest_entries: list[dict[str, Any]],
         preserve_status: bool,
         source_client: str,
+        feature_files_map: dict[str, list[str]] | None = None,
+        feature_tech_map: dict[str, list[str]] | None = None,
     ) -> tuple[int, str]:
-        """Persist searchable file-to-symbol manifest in kb_episodes without creating file nodes."""
+        """Persist searchable file-to-symbol manifest in kb_episodes and emit feature -> tech shelves."""
+        from app.mcp.librarian import LibrarianOrchestrator
+
         with begin_immediate_write(db):
             existing = db.query(KBNode).filter(KBNode.canonical_key == canonical_proj_key).first()
             target_status = (
@@ -1134,6 +1177,38 @@ class CodebaseScanner:
                 self_node = db.query(KBNode).filter(KBNode.canonical_key == "self:kirtan").first()
                 if self_node is not None:
                     self.organizer.link_nodes(db, self_node.id, proj_node.id, "WORKS_ON", weight=1.0)
+
+            # Feature-First Librarian Emission: project -> feature shelves -> USES_TECH satellites
+            # Strictly skip mutating graph structure for sleeping/archived hubs when preserve_status=True
+            if feature_files_map and not (
+                existing is not None and preserve_status and existing.status in ("sleeping", "archived")
+            ):
+                librarian = LibrarianOrchestrator(organizer=self.organizer)
+                tech_map = feature_tech_map or {}
+                for shelf_name, flist in sorted(feature_files_map.items()):
+                    if not flist:
+                        continue
+                    sample_files = ", ".join(flist[:5])
+                    shelf_summary = f"{shelf_name} modules ({len(flist)} files): {sample_files}"
+                    shelf_node = librarian.create_shelf(
+                        db,
+                        proj_node,
+                        shelf_name,
+                        shelf_type="feature",
+                        summary=shelf_summary,
+                        source_client=source_client or "codebase_scanner",
+                    )
+                    for tech_name in tech_map.get(shelf_name, [])[:8]:
+                        librarian.cross_link(
+                            db,
+                            tech_name,
+                            shelf_node,
+                            relation_type="USES_TECH",
+                            satellite_type="tech",
+                            source_client=source_client or "codebase_scanner",
+                        )
+                # Ensure parent project status is strictly preserved (never wake sleeping projects)
+                proj_node.status = target_status
 
             # Build compact searchable plain-text manifest (file path -> symbols)
             manifest_lines = [

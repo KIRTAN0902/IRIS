@@ -14,6 +14,10 @@ export const SPECTRAL_PALETTE: string[] = [
 export const TYPE_SPECTRAL_COLORS: Record<string, string> = {
   self: "#ffffff",
   project: "#bfdfff",
+  domain: "#d7e4c0",
+  feature: "#c9ddf2",
+  pillar: "#dfd4be",
+  topic: "#cfd8e3",
   concept: "#f5ddb0",
   tech: "#9ec5e8",
   knowledge: "#d4dae3",

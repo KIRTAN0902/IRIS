@@ -339,15 +339,22 @@ class GatewayQueryResult:
 def _hub_matches_text(node: KBNode, haystack_lower: str) -> bool:
     slug = (node.canonical_key or "").split(":", 1)[-1].lower()
     aliases = _json_loads_safe(node.aliases_json, [])
-    terms = [slug, (node.title or "").lower(), *(str(a).lower() for a in aliases if a)]
+    title_low = (node.title or "").lower()
+    terms = [slug, title_low, *(str(a).lower() for a in aliases if a)]
+    if "&" in title_low:
+        terms.append(re.sub(r"\s*&\s*", " and ", title_low))
     if "-" in slug:
         terms.append(slug.replace("-", " "))
         terms.append(slug.replace("-", ""))
+        terms.append(slug.replace("-", " and "))
+    norm_haystack = re.sub(r"\s*&\s*", " and ", haystack_lower)
     for term in dict.fromkeys(t.strip() for t in terms if t and len(t.strip()) >= 2):
         # Avoid matching generic stopwords like "general"
         if term in ("general", "global", "default", "misc", "all"):
             continue
-        if re.search(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])", haystack_lower):
+        if re.search(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])", haystack_lower) or re.search(
+            rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])", norm_haystack
+        ):
             return True
     return False
 
@@ -383,11 +390,11 @@ def classify_query_intent(
     q = (query or "").strip()
     q_low = q.lower()
 
-    # Resolve mentioned project / tech / concept hubs from live non-archived graph
+    # Resolve mentioned project / domain / tech / concept hubs from live non-archived graph
     hub_nodes = (
         db.query(KBNode)
         .filter(
-            KBNode.node_type.in_(("project", "tech", "concept")),
+            KBNode.node_type.in_(("project", "domain", "tech", "concept")),
             KBNode.status.notin_(("archived", "superseded")),
         )
         .all()
@@ -396,8 +403,9 @@ def classify_query_intent(
 
     if project_key and project_key.strip() and project_key.strip().lower() not in ("global", "general", "*"):
         norm_p = normalize_canonical_key("project", project_key)
+        norm_d = normalize_canonical_key("domain", project_key)
         for h in hub_nodes:
-            if h.canonical_key == norm_p or h.canonical_key == project_key.strip().lower():
+            if h.canonical_key in (norm_p, norm_d, project_key.strip().lower()):
                 resolved_map[h.id] = {
                     "id": h.id,
                     "canonical_key": h.canonical_key,
@@ -423,7 +431,7 @@ def classify_query_intent(
                 }
 
     resolved_hubs = list(resolved_map.values())
-    project_hubs = [h for h in resolved_hubs if h["node_type"] == "project"]
+    project_hubs = [h for h in resolved_hubs if h["node_type"] in ("project", "domain")]
     bridge_hubs = [h for h in resolved_hubs if h["node_type"] in BRIDGE_TYPES]
     identifiers = _extract_identifiers(q)
     cues: list[str] = []
@@ -783,9 +791,9 @@ class BrainGateway:
         )
         intent = cls.intent
         resolved_hubs = cls.resolved_hubs
-        targeted_project_ids = {h["id"] for h in resolved_hubs if h["node_type"] == "project"}
+        targeted_project_ids = {h["id"] for h in resolved_hubs if h["node_type"] in ("project", "domain")}
         targeted_sleeping_ids = {
-            h["id"] for h in resolved_hubs if h["node_type"] == "project" and h["status"] == "sleeping"
+            h["id"] for h in resolved_hubs if h["node_type"] in ("project", "domain") and h["status"] == "sleeping"
         }
 
         # ---- Stage 2: Pre-Rank Lifecycle & Layer Scope Filter (SQL-first) ----
@@ -814,34 +822,29 @@ class BrainGateway:
             # semantic_recall, temporal_history, exact_identifier, relational_bridge auto-include with tags
             allow_sleeping_global = True
 
-        # Pre-compute sleeping projects and their 1-hop reference children
+        # Pre-compute sleeping projects/domains and their recursive containment descendants
         sleeping_projects = (
             db.query(KBNode)
-            .filter(KBNode.node_type == "project", KBNode.status == "sleeping")
+            .filter(KBNode.node_type.in_(("project", "domain")), KBNode.status == "sleeping")
             .all()
         )
         sleeping_project_ids = {p.id for p in sleeping_projects}
         sleeping_child_ids: set[str] = set()
         if sleeping_project_ids:
-            sleep_edges = (
-                db.query(KBEdge)
-                .filter(
-                    KBEdge.valid_to.is_(None),
-                    or_(
-                        KBEdge.source_node_id.in_(sleeping_project_ids),
-                        KBEdge.target_node_id.in_(sleeping_project_ids),
-                    ),
+            from app.mcp.librarian import LibrarianOrchestrator
+
+            _lib_sleep = LibrarianOrchestrator(organizer=self.organizer)
+            for sp_id in sleeping_project_ids:
+                sub = _lib_sleep.collect_recursive_subtree(
+                    db,
+                    sp_id,
+                    max_depth=5,
+                    allow_sleeping=True,
+                    include_secrets=True,
                 )
-                .all()
-            )
-            for se in sleep_edges:
-                other_id = (
-                    se.target_node_id
-                    if se.source_node_id in sleeping_project_ids
-                    else se.source_node_id
-                )
-                if other_id not in sleeping_project_ids:
-                    sleeping_child_ids.add(other_id)
+                for sn, _d in sub["nodes"]:
+                    if sn.id not in sleeping_project_ids and sn.node_type not in ("self", "project", "domain"):
+                        sleeping_child_ids.add(sn.id)
 
         sleeping_omitted: list[str] = []
         if not allow_sleeping_global:
@@ -891,12 +894,19 @@ class BrainGateway:
 
         if intent == INTENT_PROJECT_BRIEF:
             strategy_used = "project_brief_hub_lookup"
-            selected_pairs, edges_out = self._exec_project_brief(
+            selected_pairs, edges_out, shelf_groups, hierarchy_brief = self._exec_project_brief(
                 db,
                 candidates_by_id=candidates_by_id,
                 targeted_project_ids=targeted_project_ids,
+                allow_sleeping=allow_sleeping_global,
+                include_secrets=include_secrets,
                 limit=limit,
             )
+            if shelf_groups:
+                extra_diag["shelf_groups"] = shelf_groups
+            if hierarchy_brief:
+                safe_brief, _ = self.policy.scrub_outbound_payload(hierarchy_brief) if (screen_safe and not include_secrets) else (hierarchy_brief, 0)
+                extra_diag["hierarchy_brief"] = str(safe_brief)
 
         elif intent == INTENT_EXACT_IDENTIFIER:
             strategy_used = "fts5_exact_identifier"
@@ -1054,31 +1064,27 @@ class BrainGateway:
         *,
         candidates_by_id: dict[str, KBNode],
         targeted_project_ids: set[str],
-        limit: int,
-    ) -> tuple[list[tuple[KBNode, float]], list[dict[str, Any]]]:
-        """Direct canonical_key hub lookup + 1-hop Layer 1 children + active decisions (no vector scan)."""
+        allow_sleeping: bool = False,
+        include_secrets: bool = False,
+        limit: int = 8,
+    ) -> tuple[list[tuple[KBNode, float]], list[dict[str, Any]], list[dict[str, Any]], str]:
+        """Multi-hop recursive containment traversal (up to depth 5) for project & domain hubs."""
+        from app.mcp.librarian import LibrarianOrchestrator
+
         selected: dict[str, float] = {}
         edges_collected: list[KBEdge] = []
+        all_shelf_groups: list[dict[str, Any]] = []
+        brief_lines: list[str] = []
 
         if targeted_project_ids:
-            # Targeted project briefing
-            for pid in targeted_project_ids:
-                if pid in candidates_by_id:
-                    selected[pid] = 1.0
-
-            edges = (
-                db.query(KBEdge)
-                .filter(
-                    KBEdge.valid_to.is_(None),
-                    or_(
-                        KBEdge.source_node_id.in_(targeted_project_ids),
-                        KBEdge.target_node_id.in_(targeted_project_ids),
-                    ),
-                )
-                .all()
-            )
+            librarian = LibrarianOrchestrator(organizer=self.organizer)
             type_weight = {
-                "decision": 0.92,
+                "project": 1.00,
+                "domain": 1.00,
+                "feature": 0.94,
+                "pillar": 0.94,
+                "topic": 0.91,
+                "decision": 0.90,
                 "knowledge": 0.86,
                 "fact": 0.82,
                 "tech": 0.78,
@@ -1086,39 +1092,61 @@ class BrainGateway:
                 "preference": 0.72,
                 "person": 0.68,
             }
-            for e in edges:
-                other_id = (
-                    e.target_node_id if e.source_node_id in targeted_project_ids else e.source_node_id
-                )
-                other = candidates_by_id.get(other_id)
-                if other is None or other.node_type == "self" or other.status == "superseded":
+            for pid in targeted_project_ids:
+                if pid not in candidates_by_id:
                     continue
-                base = type_weight.get(other.node_type, 0.70)
-                score = base + 0.05 * float(other.importance)
-                if other_id not in selected or score > selected[other_id]:
-                    selected[other_id] = score
-                edges_collected.append(e)
+                selected[pid] = 1.0
+                sub = librarian.collect_recursive_subtree(
+                    db,
+                    pid,
+                    max_depth=5,
+                    allow_sleeping=allow_sleeping,
+                    include_secrets=include_secrets,
+                )
+                for node, rel_depth in sub["nodes"]:
+                    if node.id not in candidates_by_id or node.node_type == "self" or node.status == "superseded":
+                        continue
+                    base = type_weight.get(node.node_type, 0.70)
+                    # Slight gentle decay with depth so top shelves & direct specs rank cleanly
+                    score = max(0.35, base - 0.02 * rel_depth) + 0.04 * float(node.importance)
+                    if node.id not in selected or score > selected[node.id]:
+                        selected[node.id] = score
+                edges_collected.extend(sub["edges"])
+                for grp in sub["shelf_groups"]:
+                    all_shelf_groups.append(grp)
+                    parts: list[str] = []
+                    if grp.get("tech"):
+                        parts.append("tech: " + ", ".join(t["title"] for t in grp["tech"][:6]))
+                    if grp.get("concepts"):
+                        parts.append("concepts: " + ", ".join(c["title"] for c in grp["concepts"][:4]))
+                    if grp.get("items"):
+                        parts.append("; ".join(it["title"] for it in grp["items"][:5]))
+                    if parts:
+                        brief_lines.append(f"{grp['path_label']}: [{' | '.join(parts)}]")
         else:
-            # Global active briefing: active projects + active Layer 1 decisions/facts
+            # Global active briefing: active projects/domains + active Layer 1 decisions/facts
             for n in candidates_by_id.values():
                 if n.status == "superseded" or n.node_type == "self":
                     continue
-                if n.node_type == "project":
+                if n.node_type in ("project", "domain"):
                     selected[n.id] = 0.95 + 0.04 * float(n.importance)
+                elif n.node_type in ("feature", "pillar"):
+                    selected[n.id] = 0.88 + 0.03 * float(n.importance)
                 elif n.node_type == "decision":
                     selected[n.id] = 0.85 + 0.04 * float(n.importance)
-                elif n.node_type in ("knowledge", "fact", "tech", "concept"):
+                elif n.node_type in ("knowledge", "fact", "tech", "concept", "topic"):
                     selected[n.id] = 0.70 + 0.05 * float(n.importance)
 
         ranked_ids = sorted(selected.keys(), key=lambda nid: selected[nid], reverse=True)[: max(1, limit)]
         ranked_set = set(ranked_ids)
         pairs = [(candidates_by_id[nid], selected[nid]) for nid in ranked_ids]
-        edges_out = [
-            self.organizer.serialize_edge(e)
-            for e in edges_collected
-            if e.source_node_id in ranked_set and e.target_node_id in ranked_set
-        ]
-        return pairs, edges_out
+        seen_eids: set[str] = set()
+        edges_out: list[dict[str, Any]] = []
+        for e in edges_collected:
+            if e.id not in seen_eids and e.source_node_id in ranked_set and e.target_node_id in ranked_set:
+                seen_eids.add(e.id)
+                edges_out.append(self.organizer.serialize_edge(e))
+        return pairs, edges_out, all_shelf_groups[:20], "\n".join(brief_lines[:20])
 
     def _exec_exact_identifier(
         self,

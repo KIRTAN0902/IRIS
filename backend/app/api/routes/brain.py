@@ -228,6 +228,18 @@ def _format_outbound_markdown(mode: str, project: str | None, result: dict[str, 
     if mode == "brief":
         proj_info = result.get("project") or {}
         lines.append(f"## IRIS Project Brief: {proj_info.get('title') or proj_label}")
+        if result.get("shelf_hierarchy"):
+            lines.append("### Knowledge Shelves")
+            for grp in result["shelf_hierarchy"]:
+                parts: list[str] = []
+                if grp.get("tech"):
+                    parts.append("tech: " + ", ".join(t.get("title", "") for t in grp["tech"][:6]))
+                if grp.get("concepts"):
+                    parts.append("concepts: " + ", ".join(c.get("title", "") for c in grp["concepts"][:4]))
+                if grp.get("items"):
+                    parts.append("; ".join(it.get("title", "") for it in grp["items"][:5]))
+                if parts:
+                    lines.append(f"- **{grp.get('path_label') or grp.get('title')}**: {' | '.join(parts)}")
         if result.get("active_priorities"):
             lines.append("### Active Priorities")
             for p in result["active_priorities"]:
@@ -856,7 +868,14 @@ def get_brain_graph(
     comm_label_map = {c["id"]: c["label"] for c in communities}
 
     coords_map, has_semantic = _compute_semantic_coords(nodes)
-    project_id_to_key = {n.id: n.canonical_key for n in nodes if n.node_type == "project"}
+    from app.mcp.librarian import classify_edge_role, compute_graph_depths
+
+    depth_map = compute_graph_depths(
+        db,
+        include_archived=False,
+        include_superseded=include_superseded,
+    )
+    project_id_to_key = {n.id: n.canonical_key for n in nodes if n.node_type in ("project", "domain")}
 
     nodes_out: list[dict[str, Any]] = []
     active_count = 0
@@ -885,13 +904,18 @@ def get_brain_graph(
         exec_sum = exec_summaries.get(n.id)
         ev_count = deg + (sum(exec_sum.values()) if exec_sum else 0)
 
-        tier = 0 if n.node_type == "self" else (1 if n.node_type == "project" else 2)
+        d_info = depth_map.get(n.id, {})
+        dyn_depth = int(d_info.get("depth", 0 if n.node_type == "self" else (1 if n.node_type in ("project", "domain") else 2)))
+        shelf_path = list(d_info.get("shelf_path") or [n.title])
+        is_shelf = bool(d_info.get("is_shelf", n.node_type in ("self", "project", "domain", "feature", "pillar", "topic")))
+
+        tier = 0 if dyn_depth == 0 else (1 if dyn_depth == 1 and n.node_type in ("project", "domain") else 2)
         connected_projects = [
             project_id_to_key[nb_id]
             for nb_id in adj.get(n.id, {})
             if nb_id in project_id_to_key
         ]
-        primary_project_key = (
+        primary_project_key = d_info.get("primary_hub_key") or (
             connected_projects[0]
             if (tier == 2 and len(connected_projects) == 1)
             else None
@@ -903,6 +927,9 @@ def get_brain_graph(
             "node_type": n.node_type,
             "layer": layer,
             "tier": tier,
+            "depth": dyn_depth,
+            "shelf_path": shelf_path,
+            "is_shelf": is_shelf,
             "primary_project_key": primary_project_key,
             "history_count": len(history_list),
             "canonical_key": n.canonical_key,
@@ -933,6 +960,7 @@ def get_brain_graph(
             "source": e.source_node_id,
             "target": e.target_node_id,
             "relation_type": e.relation_type,
+            "edge_role": classify_edge_role(e.relation_type),
             "weight": float(e.weight),
             "valid_from": e.valid_from.isoformat() if e.valid_from else None,
             "valid_to": e.valid_to.isoformat() if e.valid_to else None,

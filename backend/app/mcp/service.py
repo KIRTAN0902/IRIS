@@ -500,10 +500,27 @@ class IrisBrainService:
             return self._wrap_decision(decision)
 
         norm_proj = normalize_canonical_key("project", project)
-        proj_node = db.query(KBNode).filter(KBNode.canonical_key == norm_proj).first()
+        norm_dom = normalize_canonical_key("domain", project)
+        proj_node = (
+            db.query(KBNode)
+            .filter(or_(KBNode.canonical_key == norm_proj, KBNode.canonical_key == norm_dom, KBNode.canonical_key == project.strip().lower()))
+            .first()
+        )
         is_sleeping_project = bool(proj_node is not None and proj_node.status == "sleeping")
+        shelf_hierarchy: list[dict[str, Any]] = []
 
         if proj_node is not None:
+            from app.mcp.librarian import LibrarianOrchestrator
+
+            librarian = LibrarianOrchestrator(organizer=self.organizer)
+            subtree = librarian.collect_recursive_subtree(
+                db,
+                proj_node.id,
+                max_depth=5,
+                allow_sleeping=is_sleeping_project,
+                include_secrets=False,
+            )
+            shelf_hierarchy = subtree.get("shelf_groups") or []
             edges = (
                 db.query(KBEdge)
                 .filter(
@@ -519,6 +536,9 @@ class IrisBrainService:
                 e.target_node_id if e.source_node_id == proj_node.id else e.source_node_id
                 for e in edges
             }
+            for sub_node, _d in subtree.get("nodes") or []:
+                if sub_node.id != proj_node.id:
+                    neighbor_ids.add(sub_node.id)
             if neighbor_ids:
                 neighbors = (
                     db.query(KBNode)
@@ -601,6 +621,7 @@ class IrisBrainService:
         raw_pack = {
             "project": proj_serialized,
             "sleeping_reference": is_sleeping_project,
+            "shelf_hierarchy": shelf_hierarchy[:15],
             "active_priorities": priorities[:5],
             "connected_goals": goals[:5],
             "recent_tasks": tasks[:6],

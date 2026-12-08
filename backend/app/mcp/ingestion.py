@@ -39,7 +39,7 @@ from app.mcp.reconciler import RECONCILABLE_TYPES, reconcile_candidate
 from app.models.knowledge_brain import KBEdge, KBEpisode, KBNode
 from app.utils.datetime import utcnow
 
-_SKELETON_TYPES = ("goal", "project", "priority", "person", "task")
+_SKELETON_TYPES = ("goal", "project", "domain", "feature", "pillar", "topic", "priority", "person", "task")
 _STOPWORDS = frozenset(
     {
         "the", "and", "for", "with", "that", "this", "from", "into", "using", "used",
@@ -56,6 +56,7 @@ class IngestEnvelope:
     source_client: str = "iris"
     raw_content: str = ""
     project_hint: str | None = None
+    shelf_path: list[str] | None = None
     structured_nodes: list[dict[str, Any]] | None = None
     structured_edges: list[dict[str, Any]] | None = None
     structured_meta: dict[str, Any] | None = None
@@ -187,9 +188,26 @@ class OntologyIngestionPipeline:
                 except Exception:
                     continue
 
-        # 2. Ground against live graph skeleton & resolve project_hint
+        # 2. Ground against live graph skeleton & resolve project_hint / shelf_path
+        from app.mcp.librarian import LibrarianOrchestrator
+
+        librarian = LibrarianOrchestrator(organizer=self.organizer)
         skeleton = load_live_skeleton(db)
         matched_hubs: dict[str, KBNode] = {}
+        envelope_shelf_node: KBNode | None = None
+
+        if envelope.shelf_path:
+            envelope_shelf_node = librarian.attach(
+                db,
+                envelope.shelf_path,
+                project_hint=envelope.project_hint,
+                source_client=envelope.source_client or "iris",
+            )
+            if envelope_shelf_node is not None:
+                matched_hubs[envelope_shelf_node.canonical_key] = envelope_shelf_node
+                result.nodes_by_key[envelope_shelf_node.canonical_key] = envelope_shelf_node.id
+                if envelope_shelf_node.node_type == "project":
+                    result.project_key = envelope_shelf_node.canonical_key
 
         if envelope.project_hint:
             proj_node = self.organizer.resolve_or_create_node(
@@ -199,7 +217,8 @@ class OntologyIngestionPipeline:
                 source_client=envelope.source_client,
                 importance=0.85,
             )
-            matched_hubs[proj_node.canonical_key] = proj_node
+            if envelope_shelf_node is None:
+                matched_hubs[proj_node.canonical_key] = proj_node
             result.project_key = proj_node.canonical_key
             result.nodes_by_key[proj_node.canonical_key] = proj_node.id
 
@@ -345,14 +364,72 @@ class OntologyIngestionPipeline:
                     reconciled_node = bridge_hit
                     result.reconciliation_stats["noop"] += 1
 
-            # Phase 7.2: 3-Stage Multi-Source Semantic Deduplication & Reconciliation Gate
-            # BEFORE creating any new Tier 2 knowledge/decision/fact/preference/identity node.
+            # Phase 7.2 + Librarian Hot-Path Shelving:
+            # Resolve deepest matching shelf (via explicit shelf_path, parent_key, or Librarian matcher)
+            # BEFORE creating any new Layer 1 knowledge/decision/fact/preference/identity node.
+            item_shelf_path = spec.get("shelf_path")
+            spec_shelf_node: KBNode | None = None
+            if isinstance(item_shelf_path, list) and item_shelf_path:
+                spec_shelf_node = librarian.attach(
+                    db,
+                    item_shelf_path,
+                    project_hint=envelope.project_hint,
+                    source_client=envelope.source_client or "iris",
+                )
+                if spec_shelf_node is not None:
+                    alias_key_map[spec_shelf_node.canonical_key] = spec_shelf_node
+                    alias_key_map[spec_shelf_node.id] = spec_shelf_node
+                    result.nodes_by_key[spec_shelf_node.canonical_key] = spec_shelf_node.id
+
             req_parent = str(spec.get("parent_key") or "").strip().lower()
-            parent_candidates = (
-                [alias_key_map[req_parent]]
-                if (req_parent and req_parent in alias_key_map)
-                else list(matched_hubs.values())
-            )
+            if spec_shelf_node is not None:
+                parent_candidates = [spec_shelf_node]
+            elif req_parent and req_parent in alias_key_map:
+                parent_candidates = [alias_key_map[req_parent]]
+            elif envelope_shelf_node is not None:
+                parent_candidates = [envelope_shelf_node]
+            else:
+                parent_candidates = list(matched_hubs.values())
+
+            # Librarian hot-path descent: if attached to a top-level project/domain hub,
+            # descend to the deepest matching child shelf when content clearly matches one.
+            if (
+                spec_shelf_node is None
+                and envelope_shelf_node is None
+                and parent_candidates
+                and canonical_type not in ("self", "project", "domain", "feature", "pillar", "topic")
+            ):
+                primary_p = parent_candidates[0]
+                if primary_p.node_type in ("project", "domain"):
+                    deep_shelf = librarian.attach(
+                        db,
+                        primary_p.canonical_key,
+                        content=f"{title} {summary}",
+                        source_client=envelope.source_client or "iris",
+                        allow_create_domain=False,
+                    )
+                    if deep_shelf is not None and deep_shelf.id != primary_p.id:
+                        parent_candidates = [deep_shelf]
+                        alias_key_map[deep_shelf.canonical_key] = deep_shelf
+                        alias_key_map[deep_shelf.id] = deep_shelf
+                        result.nodes_by_key[deep_shelf.canonical_key] = deep_shelf.id
+
+            # If no hub matched yet for fact/decision/knowledge, check Librarian life-domain matcher
+            if not parent_candidates and canonical_type in ("fact", "decision", "knowledge"):
+                inferred_shelf = librarian.attach(
+                    db,
+                    None,
+                    content=f"{title} {summary} {envelope.raw_content[:300]}",
+                    source_client=envelope.source_client or "iris",
+                    allow_create_domain=True,
+                )
+                if inferred_shelf is not None:
+                    parent_candidates = [inferred_shelf]
+                    alias_key_map[inferred_shelf.canonical_key] = inferred_shelf
+                    alias_key_map[inferred_shelf.id] = inferred_shelf
+                    result.nodes_by_key[inferred_shelf.canonical_key] = inferred_shelf.id
+                    matched_hubs[inferred_shelf.canonical_key] = inferred_shelf
+
             # User-level node types default to self:kirtan when no project hub matches
             # so repeated global preferences/identities/habits/priorities deduplicate properly.
             if not parent_candidates and canonical_type in ("preference", "identity", "habit_pattern", "priority"):
@@ -488,15 +565,21 @@ class OntologyIngestionPipeline:
                 result.project_key = node.canonical_key
                 matched_hubs[node.canonical_key] = node
 
+            if parent_candidates:
+                spec = dict(spec)
+                spec["_resolved_parent_key"] = parent_candidates[0].canonical_key
             created_child_records.append((node, spec))
 
         # Auto-generate parent hub edges for extracted child nodes when no explicit edge was supplied
-        if not candidate_edges and matched_hubs:
+        if not candidate_edges and (matched_hubs or any(s.get("_resolved_parent_key") for _, s in created_child_records)):
             for child_node, spec in created_child_records:
                 if child_node.canonical_key in matched_hubs:
                     continue
+                resolved_pk = str(spec.get("_resolved_parent_key") or "").strip().lower()
                 req_parent = str(spec.get("parent_key") or "").strip().lower()
-                if req_parent and req_parent in alias_key_map:
+                if resolved_pk and resolved_pk in alias_key_map:
+                    parents = [alias_key_map[resolved_pk]]
+                elif req_parent and req_parent in alias_key_map:
                     parents = [alias_key_map[req_parent]]
                 else:
                     parents = list(matched_hubs.values())

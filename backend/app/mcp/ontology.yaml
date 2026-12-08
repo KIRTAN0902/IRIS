@@ -20,13 +20,37 @@ classes:
     layer: knowledge
     key_prefix: "project:"
     functional_by_parent_topic: false
-    aliases: ["repo", "repository", "app", "workspace", "codebase", "domain"]
+    aliases: ["repo", "repository", "app", "workspace", "codebase"]
+  domain:
+    parent: work_unit
+    layer: knowledge
+    key_prefix: "domain:"
+    functional_by_parent_topic: false
+    aliases: ["life_area", "wing", "area"]
+  feature:
+    parent: work_unit
+    layer: knowledge
+    key_prefix: "feature:"
+    functional_by_parent_topic: false
+    aliases: ["subsystem", "module", "capability", "component_group"]
+  pillar:
+    parent: work_unit
+    layer: knowledge
+    key_prefix: "pillar:"
+    functional_by_parent_topic: false
+    aliases: ["category", "discipline", "branch"]
+  topic:
+    parent: knowledge_item
+    layer: knowledge
+    key_prefix: "topic:"
+    functional_by_parent_topic: false
+    aliases: ["subtopic", "shelf", "section"]
   concept:
     parent: knowledge_item
     layer: knowledge
     key_prefix: "concept:"
     functional_by_parent_topic: false
-    aliases: ["architecture", "pattern", "theme", "topic", "methodology"]
+    aliases: ["architecture", "pattern", "theme", "methodology"]
   tech:
     parent: knowledge_item
     layer: knowledge
@@ -112,74 +136,149 @@ relations:
   # Layer 1 identity & bridge relations
   WORKS_ON:
     domain: ["self", "person"]
-    range: ["project"]
+    range: ["project", "domain"]
     acyclic: false
     inverse_hint: "WORKED_ON_BY"
+  OWNS_PROJECT:
+    domain: ["self", "person"]
+    range: ["project"]
+    acyclic: true
+    inverse_hint: "OWNED_BY"
+  HAS_PROJECT:
+    domain: ["self", "domain", "person"]
+    range: ["project"]
+    acyclic: true
+    inverse_hint: "PROJECT_OF"
+  HAS_DOMAIN:
+    domain: ["self", "person", "domain"]
+    range: ["domain"]
+    acyclic: true
+    inverse_hint: "DOMAIN_OF"
+  CONTAINS:
+    domain: ["self", "project", "domain", "feature", "pillar", "topic", "goal"]
+    range: ["project", "domain", "feature", "pillar", "topic", "knowledge", "decision", "fact", "preference", "habit_pattern", "task", "goal"]
+    acyclic: true
+    inverse_hint: "CONTAINED_IN"
+  HAS_FEATURE:
+    domain: ["project", "domain", "feature", "pillar", "topic"]
+    range: ["feature", "topic"]
+    acyclic: true
+    inverse_hint: "FEATURE_OF"
+  HAS_PILLAR:
+    domain: ["self", "domain", "project", "pillar", "topic"]
+    range: ["pillar", "topic"]
+    acyclic: true
+    inverse_hint: "PILLAR_OF"
+  HAS_SUBTOPIC:
+    domain: ["self", "project", "domain", "feature", "pillar", "topic"]
+    range: ["topic", "feature", "pillar", "knowledge", "fact", "decision"]
+    acyclic: true
+    inverse_hint: "SUBTOPIC_OF"
+  HAS_DETAIL:
+    domain: ["self", "project", "domain", "feature", "pillar", "topic", "knowledge", "decision"]
+    range: ["fact", "knowledge", "decision", "preference", "habit_pattern", "topic"]
+    acyclic: true
+    inverse_hint: "DETAIL_OF"
+  HAS_DECISION:
+    domain: ["self", "project", "domain", "feature", "pillar", "topic", "goal"]
+    range: ["decision"]
+    acyclic: true
+    inverse_hint: "DECIDED_FOR"
+  HAS_PREFERENCE:
+    domain: ["self", "project", "domain", "feature", "pillar", "topic"]
+    range: ["preference"]
+    acyclic: true
+    inverse_hint: "PREFERENCE_OF"
+  HAS_HABIT:
+    domain: ["self", "project", "domain", "feature", "pillar", "topic"]
+    range: ["habit_pattern"]
+    acyclic: true
+    inverse_hint: "HABIT_OF"
+  HAS_FACT:
+    domain: ["self", "project", "domain", "feature", "pillar", "topic"]
+    range: ["fact"]
+    acyclic: true
+    inverse_hint: "FACT_OF"
+  HAS_KNOWLEDGE:
+    domain: ["self", "project", "domain", "feature", "pillar", "topic"]
+    range: ["knowledge", "fact"]
+    acyclic: true
+    inverse_hint: "KNOWLEDGE_OF"
   DEFINES:
     domain: ["identity", "preference", "habit_pattern"]
-    range: ["self"]
+    range: ["self", "domain", "pillar", "topic"]
     acyclic: false
     inverse_hint: "DEFINED_BY"
   APPLIES_CONCEPT:
-    domain: ["project", "knowledge", "decision", "checkpoint", "task", "fact", "goal"]
+    domain: ["project", "domain", "feature", "pillar", "topic", "knowledge", "decision", "checkpoint", "task", "fact", "goal"]
     range: ["concept"]
     acyclic: false
     inverse_hint: "APPLIED_IN"
   USES_TECH:
-    domain: ["project", "knowledge", "decision", "checkpoint", "task", "fact", "concept"]
+    domain: ["project", "domain", "feature", "pillar", "topic", "knowledge", "decision", "checkpoint", "task", "fact", "concept"]
     range: ["tech"]
     acyclic: false
     inverse_hint: "USED_BY"
+  DEPENDS_ON:
+    domain: ["project", "domain", "feature", "pillar", "topic", "tech", "concept", "task", "knowledge"]
+    range: ["project", "domain", "feature", "pillar", "topic", "tech", "concept", "task", "knowledge"]
+    acyclic: false
+    inverse_hint: "DEPENDED_ON_BY"
+  SHARED_WITH:
+    domain: ["tech", "concept", "project", "domain", "feature", "pillar", "topic"]
+    range: ["tech", "concept", "project", "domain", "feature", "pillar", "topic"]
+    acyclic: false
+    inverse_hint: "SHARED_WITH"
   RELATES_TO:
-    domain: ["concept", "tech", "knowledge", "identity"]
-    range: ["concept", "tech", "knowledge", "identity"]
+    domain: ["concept", "tech", "knowledge", "identity", "domain", "feature", "pillar", "topic", "project"]
+    range: ["concept", "tech", "knowledge", "identity", "domain", "feature", "pillar", "topic", "project"]
     acyclic: false
     inverse_hint: "RELATED_TO"
   KNOWS_ABOUT:
-    domain: ["project", "self", "person"]
-    range: ["knowledge", "fact", "decision", "concept", "tech"]
+    domain: ["project", "domain", "feature", "pillar", "topic", "self", "person"]
+    range: ["knowledge", "fact", "decision", "concept", "tech", "topic"]
     acyclic: false
     inverse_hint: "KNOWN_BY"
   TARGETS:
     domain: ["goal", "priority", "task"]
-    range: ["project", "self"]
+    range: ["project", "domain", "feature", "pillar", "topic", "self"]
     acyclic: false
     inverse_hint: "TARGETED_BY"
 
   # Existing Phase 1-5 relations (100% backward-compatible)
   PART_OF:
-    domain: ["task", "project", "goal", "priority", "blocker", "knowledge"]
-    range: ["project", "goal", "self"]
+    domain: ["task", "project", "domain", "feature", "pillar", "topic", "goal", "priority", "blocker", "knowledge"]
+    range: ["project", "domain", "feature", "pillar", "topic", "goal", "self"]
     acyclic: true
     inverse_hint: "CONTAINS"
   BELONGS_TO:
-    domain: ["priority", "fact", "decision", "preference", "blocker", "task", "habit_pattern", "tech", "person", "goal", "knowledge", "concept", "identity"]
-    range: ["project", "goal", "person", "self"]
+    domain: ["priority", "fact", "decision", "preference", "blocker", "task", "habit_pattern", "tech", "person", "goal", "knowledge", "concept", "identity", "feature", "pillar", "topic", "domain"]
+    range: ["project", "domain", "feature", "pillar", "topic", "goal", "person", "self"]
     acyclic: false
     inverse_hint: "HAS_ITEM"
   HAS_CHECKPOINT:
     domain: ["checkpoint"]
-    range: ["project", "goal", "self"]
+    range: ["project", "domain", "feature", "pillar", "topic", "goal", "self"]
     acyclic: false
     inverse_hint: "CHECKPOINT_OF"
   HAS_HANDOFF:
     domain: ["handoff"]
-    range: ["project", "goal", "self"]
+    range: ["project", "domain", "feature", "pillar", "topic", "goal", "self"]
     acyclic: false
     inverse_hint: "HANDOFF_OF"
   DECIDED_FOR:
     domain: ["decision", "knowledge"]
-    range: ["project", "goal", "task", "self"]
+    range: ["project", "domain", "feature", "pillar", "topic", "goal", "task", "self"]
     acyclic: false
     inverse_hint: "HAS_DECISION"
   ADVANCES:
-    domain: ["task", "project", "checkpoint", "decision", "priority", "goal", "fact", "knowledge"]
-    range: ["goal", "project"]
+    domain: ["task", "project", "domain", "feature", "pillar", "topic", "checkpoint", "decision", "priority", "goal", "fact", "knowledge"]
+    range: ["goal", "project", "domain"]
     acyclic: true
     inverse_hint: "ADVANCED_BY"
   BLOCKS:
     domain: ["blocker", "task", "fact", "decision"]
-    range: ["project", "task", "goal", "self"]
+    range: ["project", "domain", "feature", "pillar", "topic", "task", "goal", "self"]
     acyclic: false
     inverse_hint: "BLOCKED_BY"
   SUPERSEDES:
@@ -195,11 +294,11 @@ relations:
     inverse_hint: "PRODUCED"
   OBSERVED_IN:
     domain: ["habit_pattern", "preference", "fact", "identity"]
-    range: ["project", "goal", "task", "self"]
+    range: ["project", "domain", "feature", "pillar", "topic", "goal", "task", "self"]
     acyclic: false
     inverse_hint: "EXHIBITS"
   ASSOCIATED_WITH:
-    domain: ["self", "identity", "project", "concept", "tech", "knowledge", "decision", "fact", "preference", "priority", "task", "goal", "person", "blocker", "habit_pattern"]
-    range: ["self", "identity", "project", "concept", "tech", "knowledge", "decision", "fact", "preference", "priority", "task", "goal", "person", "blocker", "habit_pattern"]
+    domain: ["self", "identity", "project", "domain", "feature", "pillar", "topic", "concept", "tech", "knowledge", "decision", "fact", "preference", "priority", "task", "goal", "person", "blocker", "habit_pattern"]
+    range: ["self", "identity", "project", "domain", "feature", "pillar", "topic", "concept", "tech", "knowledge", "decision", "fact", "preference", "priority", "task", "goal", "person", "blocker", "habit_pattern"]
     acyclic: false
     inverse_hint: "ASSOCIATED_WITH"

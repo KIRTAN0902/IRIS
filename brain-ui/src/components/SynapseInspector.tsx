@@ -129,6 +129,23 @@ export const SynapseInspector: React.FC<SynapseInspectorProps> = ({
           <>
             {/* Header & Tabular Metadata */}
             <div>
+              {selectedGraphNode?.shelf_path && selectedGraphNode.shelf_path.length > 1 && (
+                <div
+                  className="eyebrow"
+                  style={{
+                    color: "#7b8494",
+                    fontSize: 9.5,
+                    letterSpacing: "0.08em",
+                    marginBottom: 6,
+                    whiteSpace: "nowrap",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                  }}
+                  title={selectedGraphNode.shelf_path.join(" › ")}
+                >
+                  {selectedGraphNode.shelf_path.map((seg) => seg.toUpperCase()).join(" › ")}
+                </div>
+              )}
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
                 {selectedGraphNode ? (
                   <div className="eyebrow" style={{ color: "#596170" }}>

@@ -48,26 +48,46 @@ interface CosmosCanvasProps {
   onSelectNode: (nodeId: string | null) => void;
 }
 
+function getNodeDepth(n: GraphNode): number {
+  if (typeof n.depth === "number" && Number.isFinite(n.depth)) return Math.max(0, n.depth);
+  if (n.tier === 0 || n.node_type === "self") return 0;
+  if (n.tier === 1 || n.node_type === "project" || n.node_type === "domain") return 1;
+  return 2;
+}
+
+function isAssociativeLink(link: GraphEdge): boolean {
+  if (link.edge_role) return link.edge_role === "associative";
+  return (
+    link.relation_type === "USES_TECH" ||
+    link.relation_type === "APPLIES_CONCEPT" ||
+    link.relation_type === "RELATES_TO" ||
+    link.relation_type === "DEPENDS_ON" ||
+    link.relation_type === "SHARED_WITH"
+  );
+}
+
 function resolveSolarNodeColor(n: GraphNode, colorBy: ColorByMode): string {
   if (n.status === "superseded") return SUPERSEDED_COLOR;
   if (n.status === "sleeping") return SLEEPING_COLOR;
   if (n.sensitivity === "secret") return SECRET_COLOR;
-  if (n.tier === 0 || n.node_type === "self") return "#ffd27d";
-  if (n.tier === 1 || n.node_type === "project") {
+  const depth = getNodeDepth(n);
+  if (depth === 0 || n.node_type === "self") return "#ffd27d";
+  if (depth === 1 && (n.node_type === "project" || n.node_type === "domain")) {
     return getProjectStellarColor(n.canonical_key);
   }
   if (colorBy === "type") {
     return getNodeColor(n, "type");
   }
-  // Tier 2 solar-system coloring: project-owned satellites inherit paler tint of parent Project star
+  // Emergent-depth constellation coloring: descendants inherit progressively softer tint of root hub
   if (n.primary_project_key) {
-    return tintTowardWhite(getProjectStellarColor(n.primary_project_key), 0.34);
+    const tint = Math.min(0.62, 0.22 + Math.max(0, depth - 1) * 0.11);
+    return tintTowardWhite(getProjectStellarColor(n.primary_project_key), tint);
   }
   // Direct identity / person satellites of Kirtan
   if (n.node_type === "identity" || n.node_type === "person") {
     return "#f5ddb0";
   }
-  // Cross-project bridge (tech/concept shared across >= 2 projects) -> crisp Pure Starlight White/Pale Gold
+  // Cross-project bridge (tech/concept shared across >= 2 hubs) -> crisp Pure Starlight White/Pale Gold
   return "#f5efe0";
 }
 
@@ -217,21 +237,30 @@ export const CosmosCanvas = React.forwardRef<CosmosCanvasHandle, CosmosCanvasPro
 
       fg.graphData({ nodes: clonedNodes, links: clonedEdges });
 
-      // Tiered repulsion: strong on Tier 1 Project hubs so star systems separate cleanly
+      // Continuous-depth repulsion: scales smoothly from root/hubs down to deep leaves
       const scaleRepel = Math.abs(physics.repelForce) / 165;
       const charge = fg.d3Force("charge") as { strength?: (fn: (n: object) => number) => void } | undefined;
       if (charge && typeof charge.strength === "function") {
         charge.strength((obj: object) => {
           const n = obj as GraphNode;
-          if (n.tier === 1 || n.node_type === "project") return -420 * scaleRepel;
-          if (n.tier === 0 || n.node_type === "self") return -260 * scaleRepel;
-          return -95 * scaleRepel;
+          const d = getNodeDepth(n);
+          if (d === 0 || n.node_type === "self") return -260 * scaleRepel;
+          if (d === 1 && n.is_shelf) return -420 * scaleRepel;
+          const base = Math.max(55, 290 * Math.pow(0.68, d));
+          return -(n.is_shelf ? base * 1.2 : base) * scaleRepel;
         });
       }
 
-      // Tiered link distances: Sun<->Project (~175), Project<->Satellite (~56), Bridge (~95), Sun<->Identity (~75)
+      // Continuous-depth link distances & spring strengths:
+      // - Containment edges: stronger spring, tighter orbit at higher depth
+      // - Associative cross-links: weaker spring so shared tech satellites never collapse constellations
       const scaleDist = physics.linkDistance / 72;
-      const linkForce = fg.d3Force("link") as { distance?: (fn: (l: object) => number) => void } | undefined;
+      const linkForce = fg.d3Force("link") as
+        | {
+            distance?: (fn: (l: object) => number) => void;
+            strength?: (fn: (l: object) => number) => void;
+          }
+        | undefined;
       if (linkForce && typeof linkForce.distance === "function") {
         linkForce.distance((l: object) => {
           const link = l as GraphEdge;
@@ -239,22 +268,33 @@ export const CosmosCanvas = React.forwardRef<CosmosCanvasHandle, CosmosCanvasPro
           const tId = typeof link.target === "string" ? link.target : link.target.id;
           const s = nodesById.get(sId);
           const t = nodesById.get(tId);
-          if (link.relation_type === "WORKS_ON" || s?.tier === 0 || t?.tier === 0) {
-            if (s?.tier === 1 || t?.tier === 1) {
-              // Push sleeping reference projects out to the outer cold-reference orbit (~265 vs 175)
-              const projEnd = s?.tier === 1 ? s : t;
-              return (projEnd?.status === "sleeping" ? 265 : 175) * scaleDist;
+          const ds = s ? getNodeDepth(s) : 2;
+          const dt = t ? getNodeDepth(t) : 2;
+          const childDepth = Math.max(ds, dt);
+
+          if (isAssociativeLink(link)) {
+            const isBridge =
+              (!s?.primary_project_key && (s?.node_type === "tech" || s?.node_type === "concept")) ||
+              (!t?.primary_project_key && (t?.node_type === "tech" || t?.node_type === "concept"));
+            return (isBridge ? 105 : Math.max(36, 72 * Math.pow(0.82, Math.max(0, childDepth - 2)))) * scaleDist;
+          }
+
+          if (ds === 0 || dt === 0) {
+            const outer = ds === 0 ? t : s;
+            if (outer?.is_shelf || outer?.node_type === "project" || outer?.node_type === "domain") {
+              return (outer?.status === "sleeping" ? 265 : 175) * scaleDist;
             }
-            return 75 * scaleDist;
+            return 78 * scaleDist;
           }
-          // Cross-project bridge (no single primary_project_key)
-          if (
-            (s?.tier === 2 && !s.primary_project_key) ||
-            (t?.tier === 2 && !t.primary_project_key)
-          ) {
-            return 95 * scaleDist;
-          }
-          return 56 * scaleDist;
+
+          return Math.max(28, 130 * Math.pow(0.68, Math.max(1, childDepth - 1))) * scaleDist;
+        });
+      }
+      if (linkForce && typeof linkForce.strength === "function") {
+        linkForce.strength((l: object) => {
+          const link = l as GraphEdge;
+          if (isAssociativeLink(link)) return 0.12;
+          return 0.82;
         });
       }
 
@@ -354,123 +394,37 @@ export const CosmosCanvas = React.forwardRef<CosmosCanvasHandle, CosmosCanvasPro
         }
 
         // -----------------------------------------------------------
-        // TIER 1: PROJECT SUPER-PARENTS — BIG BRIGHT MAJOR STARS
+        // CONTINUOUS-DEPTH CELESTIAL BODIES (depth >= 1, no hardcoded tier cap)
         // -----------------------------------------------------------
-        if (n.tier === 1 || n.node_type === "project") {
-          const coreR =
-            (isSleeping ? 4.8 : 5.8) + Math.min(2.2, Math.log((n.degree || 0) + 1) * 0.75);
-          const coronaScale =
-            (isSleeping ? 23 : 30) + Math.min(10, Math.log((n.degree || 0) + 1) * 3.0);
-
-          const core = new THREE.Mesh(
-            new THREE.SphereGeometry(coreR, 24, 24),
-            new THREE.MeshBasicMaterial({
-              color: isSleeping ? SLEEPING_COLOR : "#ffffff",
-              transparent: true,
-              opacity,
-            })
-          );
-          group.add(core);
-
-          const starHalo = new THREE.Sprite(
-            new THREE.SpriteMaterial({
-              map: getOpticalStarTexture(color),
-              transparent: true,
-              opacity: !isHighlighted ? 0.1 : isSleeping ? 0.44 : 0.96,
-              blending: THREE.AdditiveBlending,
-              depthWrite: false,
-            })
-          );
-          starHalo.scale.set(coronaScale, coronaScale, 1);
-          group.add(starHalo);
-
-          // Static 4-point optical diffraction spikes (active projects only; sleeping stars stay quiet)
-          if (isHighlighted && !isSleeping) {
-            const spikes = new THREE.Sprite(
-              new THREE.SpriteMaterial({
-                map: getDiffractionSpikeTexture(color),
-                transparent: true,
-                opacity: 0.44,
-                blending: THREE.AdditiveBlending,
-                depthWrite: false,
-              })
-            );
-            spikes.scale.set(coronaScale * 1.45, coronaScale * 1.45, 1);
-            group.add(spikes);
-          }
-
-          if (isHighlighted) {
-            if (isTentative) {
-              const dashed = new THREE.Sprite(
-                new THREE.SpriteMaterial({
-                  map: getDashedRingTexture("#d6c49a"),
-                  transparent: true,
-                  opacity: 0.62,
-                  depthWrite: false,
-                })
-              );
-              dashed.scale.set(coreR * 3.6, coreR * 3.6, 1);
-              group.add(dashed);
-            } else {
-              // Razor-thin static orbital reference ring
-              const r = coreR * 1.65;
-              const ring = new THREE.Mesh(
-                new THREE.RingGeometry(r, r + 0.18, 48),
-                new THREE.MeshBasicMaterial({
-                  color,
-                  side: THREE.DoubleSide,
-                  transparent: true,
-                  opacity: isSleeping ? 0.16 : 0.2,
-                  depthWrite: false,
-                })
-              );
-              group.add(ring);
-            }
-          }
-
-          if (isSelected) {
-            const reticle = new THREE.Sprite(
-              new THREE.SpriteMaterial({
-                map: getTargetReticleTexture(),
-                transparent: true,
-                opacity: 0.85,
-                depthWrite: false,
-              })
-            );
-            reticle.scale.set(coronaScale * 0.85, coronaScale * 0.85, 1);
-            group.add(reticle);
-          }
-
-          if (isHighlighted) {
-            const projLabel = isTentative
-              ? `[TENTATIVE] ${n.title}`
-              : isSleeping
-              ? `${n.title} · SLEEPING`
-              : n.title;
-            const label = makeCartographicLabel(projLabel, {
-              color: isSleeping ? "#94a3b8" : isTentative ? "#e6d3a3" : "#eceef2",
-              scale: isSleeping ? 7.0 : 7.8,
-              opacity: isSelected ? 1.0 : isSleeping ? 0.72 : 0.94,
-            });
-            label.position.set(0, -(coreR + 6.5), 0);
-            group.add(label);
-          }
-          return group;
-        }
-
-        // -----------------------------------------------------------
-        // TIER 2: SATELLITE DATA STARS & CROSS-PROJECT BRIDGES
-        // -----------------------------------------------------------
+        const depth = getNodeDepth(n);
+        const isShelf = Boolean(
+          n.is_shelf ||
+            n.node_type === "project" ||
+            n.node_type === "domain" ||
+            n.node_type === "feature" ||
+            n.node_type === "pillar" ||
+            n.node_type === "topic"
+        );
         const isBridge = !n.primary_project_key && (n.node_type === "tech" || n.node_type === "concept");
-        const coreR = isBridge ? 2.6 : isExec ? 1.45 : 1.7 + Math.min(0.8, (n.betweenness || 0) * 1.2);
-        const haloScale = isBridge ? 13 : isExec ? 7.2 : 8.5 + Math.min(3.5, (n.betweenness || 0) * 5);
+        const continuousRadius = Math.max(2.5, 16 * Math.pow(0.68, depth));
+        const degreeBoost = isShelf ? Math.min(1.8, Math.log((n.degree || 0) + 1) * 0.55) : 0;
+        const coreR = isBridge
+          ? Math.max(2.2, continuousRadius * 0.36)
+          : isExec
+          ? Math.max(1.3, continuousRadius * 0.25)
+          : Math.max(1.45, continuousRadius * (isShelf ? 0.52 : 0.32) + degreeBoost * (isSleeping ? 0.6 : 1));
+        const haloScale = Math.max(
+          6.8,
+          continuousRadius * (isShelf ? 2.75 : isBridge ? 2.1 : 1.75) + (isShelf ? degreeBoost * 2.4 : 0)
+        );
+        const depthBrightness = Math.max(0.52, 0.96 - (depth - 1) * 0.09);
 
         const core = new THREE.Mesh(
-          new THREE.SphereGeometry(coreR, 12, 12),
+          new THREE.SphereGeometry(coreR, depth <= 1 ? 24 : 14, depth <= 1 ? 24 : 14),
           new THREE.MeshBasicMaterial({
             color: isSuperseded || isSleeping ? color : "#ffffff",
             transparent: true,
-            opacity: !isHighlighted ? 0.08 : isSuperseded ? 0.28 : isSleeping ? 0.48 : 0.92,
+            opacity: !isHighlighted ? 0.08 : isSuperseded ? 0.28 : isSleeping ? 0.48 : Math.min(1.0, depthBrightness + 0.06),
           })
         );
         group.add(core);
@@ -479,7 +433,7 @@ export const CosmosCanvas = React.forwardRef<CosmosCanvasHandle, CosmosCanvasPro
           new THREE.SpriteMaterial({
             map: getOpticalStarTexture(color),
             transparent: true,
-            opacity: !isHighlighted ? 0.06 : isSuperseded ? 0.22 : isSleeping ? 0.4 : 0.88,
+            opacity: !isHighlighted ? 0.06 : isSuperseded ? 0.22 : isSleeping ? 0.42 : depthBrightness,
             blending: THREE.AdditiveBlending,
             depthWrite: false,
           })
@@ -487,18 +441,48 @@ export const CosmosCanvas = React.forwardRef<CosmosCanvasHandle, CosmosCanvasPro
         halo.scale.set(haloScale, haloScale, 1);
         group.add(halo);
 
-        // Subtle dashed muted ring for tentative Tier 2 stars
-        if (isTentative && isHighlighted) {
-          const dashed = new THREE.Sprite(
+        // Static 4-point optical diffraction spikes for active depth-1 major hubs only
+        if (depth === 1 && isShelf && isHighlighted && !isSleeping) {
+          const spikes = new THREE.Sprite(
             new THREE.SpriteMaterial({
-              map: getDashedRingTexture("#d6c49a"),
+              map: getDiffractionSpikeTexture(color),
               transparent: true,
-              opacity: 0.58,
+              opacity: 0.44,
+              blending: THREE.AdditiveBlending,
               depthWrite: false,
             })
           );
-          dashed.scale.set(Math.max(10, haloScale * 1.1), Math.max(10, haloScale * 1.1), 1);
-          group.add(dashed);
+          spikes.scale.set(haloScale * 1.45, haloScale * 1.45, 1);
+          group.add(spikes);
+        }
+
+        // Subtle reference rings for hubs / tentative nodes
+        if (isHighlighted) {
+          if (isTentative) {
+            const dashed = new THREE.Sprite(
+              new THREE.SpriteMaterial({
+                map: getDashedRingTexture("#d6c49a"),
+                transparent: true,
+                opacity: 0.6,
+                depthWrite: false,
+              })
+            );
+            dashed.scale.set(Math.max(10, haloScale * 1.12), Math.max(10, haloScale * 1.12), 1);
+            group.add(dashed);
+          } else if (depth === 1 && isShelf) {
+            const r = coreR * 1.65;
+            const ring = new THREE.Mesh(
+              new THREE.RingGeometry(r, r + 0.18, 48),
+              new THREE.MeshBasicMaterial({
+                color,
+                side: THREE.DoubleSide,
+                transparent: true,
+                opacity: isSleeping ? 0.16 : 0.2,
+                depthWrite: false,
+              })
+            );
+            group.add(ring);
+          }
         }
 
         if (isSelected) {
@@ -510,29 +494,37 @@ export const CosmosCanvas = React.forwardRef<CosmosCanvasHandle, CosmosCanvasPro
               depthWrite: false,
             })
           );
-          reticle.scale.set(Math.max(13, haloScale * 1.25), Math.max(13, haloScale * 1.25), 1);
+          reticle.scale.set(Math.max(13, haloScale * 1.1), Math.max(13, haloScale * 1.1), 1);
           group.add(reticle);
         }
 
-        // Child labels hidden when zoomed out; shown on hover, selection, search, tentative, or All Labels
+        // Continuous-depth label threshold: depth-1 hubs always labeled, depth-2 shelves labeled when highlighted,
+        // deeper leaves appear on hover, selection, search, tentative, or All Labels
         const shouldLabel =
           isHighlighted &&
-          (showLabels ||
+          (depth <= 1 ||
+            (depth === 2 && isShelf) ||
+            showLabels ||
             isSelected ||
             isTentative ||
             n.id === hoveredNodeId ||
             (hasFocusFilter && focusSet.has(n.id)));
 
         if (shouldLabel) {
-          const baseText = isExec ? `${n.node_type.toUpperCase()} · ${n.title}` : n.title;
+          const baseText = isExec
+            ? `${n.node_type.toUpperCase()} · ${n.title}`
+            : isSleeping && depth <= 1
+            ? `${n.title} · SLEEPING`
+            : n.title;
           const text = isTentative ? `[TENTATIVE] ${baseText}` : baseText;
+          const labelScale = Math.max(5.0, 8.2 * Math.pow(0.86, Math.max(0, depth - 1)));
           const label = makeCartographicLabel(text, {
             color: isSuperseded ? "#8b93a3" : isTentative ? "#e6d3a3" : isSleeping ? "#94a3b8" : "#eceef2",
             mono: isExec,
-            scale: 5.8,
-            opacity: isSelected ? 1.0 : isSleeping ? 0.68 : 0.86,
+            scale: labelScale,
+            opacity: isSelected ? 1.0 : isSleeping ? 0.7 : Math.max(0.74, 0.94 - (depth - 1) * 0.05),
           });
-          label.position.set(0, -(coreR + 4.2), 0);
+          label.position.set(0, -(coreR + (depth <= 1 ? 6.5 : 4.4)), 0);
           group.add(label);
         }
 
@@ -553,16 +545,21 @@ export const CosmosCanvas = React.forwardRef<CosmosCanvasHandle, CosmosCanvasPro
 
           if (hasFocusFilter && !isFocused) return "rgba(210, 224, 245, 0.04)";
 
-          // Kirtan <-> Project (WORKS_ON) warm-silver structural spine (cooler/dimmer for sleeping projects)
-          if (link.relation_type === "WORKS_ON" || s?.tier === 0 || t?.tier === 0) {
+          // Associative cross-links (USES_TECH, APPLIES_CONCEPT, etc.): subtle low-opacity filaments
+          if (isAssociativeLink(link)) {
+            return isFocused ? "rgba(196, 214, 238, 0.62)" : "rgba(164, 182, 206, 0.11)";
+          }
+
+          // Primary containment spine from Kirtan (depth 0)
+          if (link.relation_type === "WORKS_ON" || s?.tier === 0 || t?.tier === 0 || getNodeDepth(s!) === 0 || getNodeDepth(t!) === 0) {
             const isSleepingLink = s?.status === "sleeping" || t?.status === "sleeping";
             if (isSleepingLink) {
               return isFocused ? "rgba(154, 174, 200, 0.65)" : "rgba(132, 146, 166, 0.16)";
             }
-            return isFocused ? "rgba(255, 232, 185, 0.85)" : "rgba(240, 224, 195, 0.34)";
+            return isFocused ? "rgba(255, 232, 185, 0.85)" : "rgba(240, 224, 195, 0.36)";
           }
 
-          // Project <-> Child tinted subtly toward parent Project color
+          // Containment hierarchy tinted subtly toward root hub color
           const projKey =
             s?.tier === 1
               ? s.canonical_key
@@ -571,10 +568,10 @@ export const CosmosCanvas = React.forwardRef<CosmosCanvasHandle, CosmosCanvasPro
               : s?.primary_project_key || t?.primary_project_key;
           if (projKey) {
             const pHex = getProjectStellarColor(projKey);
-            return hexToRgba(pHex, isFocused ? 0.8 : 0.22);
+            return hexToRgba(pHex, isFocused ? 0.82 : 0.28);
           }
 
-          return isFocused ? "rgba(236, 242, 250, 0.78)" : "rgba(210, 224, 245, 0.18)";
+          return isFocused ? "rgba(236, 242, 250, 0.78)" : "rgba(210, 224, 245, 0.22)";
         })
         .linkWidth((l: object) => {
           const link = l as GraphEdge;
@@ -585,10 +582,13 @@ export const CosmosCanvas = React.forwardRef<CosmosCanvasHandle, CosmosCanvasPro
           const isFocused =
             highlightEdgeIds.has(link.id) || (hasFocusFilter && focusSet.has(sId) && focusSet.has(tId));
 
-          if (link.relation_type === "WORKS_ON" || s?.tier === 0 || t?.tier === 0) {
-            return isFocused ? 1.4 : 0.9;
+          if (isAssociativeLink(link)) {
+            return isFocused ? 0.65 : 0.28;
           }
-          return isFocused ? 0.95 : 0.45;
+          if (link.relation_type === "WORKS_ON" || s?.tier === 0 || t?.tier === 0) {
+            return isFocused ? 1.45 : 0.95;
+          }
+          return isFocused ? 1.05 : 0.55;
         })
         .linkDirectionalArrowLength((l: object) => {
           const link = l as GraphEdge;
