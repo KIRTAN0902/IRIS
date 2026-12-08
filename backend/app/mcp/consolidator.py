@@ -144,7 +144,7 @@ class SleepTimeConsolidator:
         stale_completed_days: int = 30,
         stale_handoff_hours: int = 24,
         duplicate_cosine_threshold: float = 0.80,
-        max_direct_leaves: int = 8,
+        max_direct_leaves: int = 15,
         llm_namer: Callable[[str, list[str]], str] | None = None,
         now: datetime | None = None,
     ) -> dict[str, Any]:
@@ -419,42 +419,31 @@ class SleepTimeConsolidator:
                             stats["pass_d_duplicates"]["duplicate_alerts_created"] += 1
 
         # ------------------------------------------------------------------
-        # Pass E: Librarian Re-Shelving (crowded hubs & redundant chains)
+        # Pass E: Librarian Advisory (crowded hubs & redundant chains)
         # ------------------------------------------------------------------
+        from app.mcp.invariants import assert_graph_invariants, capture_graph_stats
         from app.mcp.librarian import LibrarianOrchestrator
 
         librarian = LibrarianOrchestrator(organizer=self.organizer)
         crowded_hubs = librarian.find_crowded_hubs(db, max_direct_leaves=max_direct_leaves)
         stats["pass_e_librarian"]["crowded_hubs_found"] = len(crowded_hubs)
 
-        for hub_node, _leaf_cnt in crowded_hubs:
-            if dry_run:
-                plan = librarian.split_shelf(
-                    db,
-                    hub_node,
-                    max_direct_leaves=max_direct_leaves,
-                    dry_run=True,
-                    llm_namer=llm_namer,
-                )
-                if plan.get("needs_split"):
-                    stats["pass_e_librarian"]["hubs_split"] += 1
-                    stats["pass_e_librarian"]["shelves_created"] += len(plan.get("proposed_shelves") or [])
-            else:
-                with begin_immediate_write(db):
-                    res_split = librarian.split_shelf(
-                        db,
-                        hub_node,
-                        max_direct_leaves=max_direct_leaves,
-                        dry_run=False,
-                        llm_namer=llm_namer,
-                        source_client="sleep_consolidator",
-                    )
-                if res_split.get("applied"):
-                    stats["pass_e_librarian"]["hubs_split"] += 1
-                    stats["pass_e_librarian"]["shelves_created"] += len(res_split.get("shelves_created") or [])
-                    stats["pass_e_librarian"]["leaves_moved"] += int(res_split.get("leaves_moved", 0))
-                    if res_split.get("undo_token"):
-                        stats["pass_e_librarian"]["undo_tokens"].append(res_split["undo_token"])
+        for hub_node, leaf_cnt in crowded_hubs:
+            akey = ("crowded_hub", json.dumps([hub_node.id]))
+            if akey in existing_alerts:
+                continue
+            existing_alerts.add(akey)
+            safe_title, _ = self.policy.scrub_outbound_payload(hub_node.title)
+            pending_alerts.append(
+                {
+                    "kind": "crowded_hub",
+                    "node_ids": [hub_node.id],
+                    "summary": (
+                        f"Crowded hub '{safe_title}' ({hub_node.canonical_key}) has {leaf_cnt} direct L1 leaves "
+                        f"(> {max_direct_leaves}); manual curation required."
+                    ),
+                }
+            )
 
         redundant_chains = librarian.detect_redundant_chains(db)
         for rc in redundant_chains:
@@ -475,6 +464,7 @@ class SleepTimeConsolidator:
         finished = utcnow()
         if not dry_run:
             with begin_immediate_write(db):
+                before_stats = capture_graph_stats(db)
                 _ensure_consolidation_tables(db)
                 for al in pending_alerts:
                     db.execute(
@@ -509,6 +499,7 @@ class SleepTimeConsolidator:
                         "stats_json": json.dumps(stats),
                     },
                 )
+                assert_graph_invariants(db, before_stats)
 
         return {
             "ok": True,

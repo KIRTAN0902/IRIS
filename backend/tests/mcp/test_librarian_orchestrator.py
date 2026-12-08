@@ -243,14 +243,26 @@ def test_split_shelf_preserves_sleeping_and_reverts_cleanly(isolated_db):
     )
     node_count_before = db.query(KBNode).count()
 
-    # Dry-run must make zero mutations
-    dry_plan = librarian.split_shelf(db, iris, max_direct_leaves=8, dry_run=True)
-    assert dry_plan["needs_split"] is True
-    assert 2 <= len(dry_plan["proposed_shelves"]) <= 5
+    # Blind offline call (shelf_groups=None) must be non-mutating / alert-only
+    blind_plan = librarian.split_shelf(db, iris, max_direct_leaves=8, dry_run=False)
+    assert blind_plan["needs_split"] is True
+    assert blind_plan["status"] == "manual_curation_required"
+    assert blind_plan["applied"] is False
     assert db.query(KBNode).count() == node_count_before
 
-    # Apply split
-    apply_res = librarian.split_shelf(db, iris, max_direct_leaves=8, dry_run=False)
+    # Explicit curated shelf_groups dry-run must make zero mutations
+    curated_groups = {
+        "Voice Pipeline": [f"fact:flat-{i}" for i in range(4)],
+        "Brain & Memory": [f"fact:flat-{i}" for i in range(4, 8)],
+        "Observatory UI": [f"fact:flat-{i}" for i in range(8, 12)],
+    }
+    dry_plan = librarian.split_shelf(db, iris, max_direct_leaves=8, shelf_groups=curated_groups, dry_run=True)
+    assert dry_plan["needs_split"] is True
+    assert len(dry_plan["proposed_shelves"]) == 3
+    assert db.query(KBNode).count() == node_count_before
+
+    # Apply explicit curated split
+    apply_res = librarian.split_shelf(db, iris, max_direct_leaves=8, shelf_groups=curated_groups, dry_run=False)
     db.commit()
     assert apply_res["applied"] is True
     assert apply_res["undo_token"].startswith("libundo-")
@@ -465,9 +477,12 @@ def test_consolidator_pass_e_librarian_dry_run_and_apply(isolated_db):
     consolidator = SleepTimeConsolidator(organizer=organizer, policy=policy, gateway=gateway)
     dry = consolidator.run(db, dry_run=True, max_direct_leaves=8)
     assert dry["stats"]["pass_e_librarian"]["crowded_hubs_found"] == 1
-    assert dry["stats"]["pass_e_librarian"]["hubs_split"] == 1
+    assert dry["stats"]["pass_e_librarian"]["hubs_split"] == 0
 
     applied = consolidator.run(db, dry_run=False, max_direct_leaves=8)
-    assert applied["stats"]["pass_e_librarian"]["hubs_split"] == 1
-    assert applied["stats"]["pass_e_librarian"]["leaves_moved"] == 10
-    assert len(applied["stats"]["pass_e_librarian"]["undo_tokens"]) == 1
+    assert applied["stats"]["pass_e_librarian"]["crowded_hubs_found"] == 1
+    assert applied["stats"]["pass_e_librarian"]["hubs_split"] == 0
+    assert applied["stats"]["pass_e_librarian"]["leaves_moved"] == 0
+    assert applied["stats"]["pass_e_librarian"]["undo_tokens"] == []
+    alerts = consolidator.list_alerts(db, status="open")
+    assert any(a["kind"] == "crowded_hub" for a in alerts)

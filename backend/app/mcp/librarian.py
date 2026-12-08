@@ -23,6 +23,11 @@ from sqlalchemy import or_, text
 from sqlalchemy.orm import Session
 
 from app.mcp.bridges import ensure_self_anchor
+from app.mcp.invariants import (
+    LAYER2_EXECUTION_TYPES,
+    assert_graph_invariants,
+    capture_graph_stats,
+)
 from app.mcp.organizer import (
     EmbeddingService,
     KnowledgeOrganizer,
@@ -125,16 +130,6 @@ _GENERIC_SHELF_NOUNS: frozenset[str] = frozenset(
     }
 )
 
-_CLUSTER_STOPWORDS: frozenset[str] = frozenset(
-    {
-        "the", "and", "for", "with", "that", "this", "from", "into", "using", "used",
-        "use", "will", "should", "must", "have", "has", "are", "was", "were", "been",
-        "about", "over", "under", "via", "when", "where", "which", "only", "also",
-        "note", "fact", "decision", "knowledge", "project", "iris", "kirtan", "system",
-        "based", "local", "default", "current", "active", "mode", "data", "all",
-    }
-)
-
 # Deterministic life-domain signatures for hot-path domain minting
 _LIFE_DOMAIN_SIGNATURES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     (
@@ -177,78 +172,6 @@ _LIFE_DOMAIN_SIGNATURES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
         (
             "book", "books", "reading list", "chapter", "podcast", "newsletter",
             "philosophy", "biography", "essay",
-        ),
-    ),
-)
-
-# Deterministic topic buckets for SPLIT_SHELF offline clustering
-_SPLIT_BUCKETS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    (
-        "Voice & Audio",
-        (
-            "voice", "audio", "audioworklet", "tts", "stt", "kokoro", "whisper",
-            "microphone", "mic", "ring-buffer", "ring buffer", "pcm", "speech",
-            "gemini live", "barge-in", "vad", "wake word", "playback",
-        ),
-    ),
-    (
-        "Brain & Memory",
-        (
-            "brain", "memory", "graph", "ontology", "fts5", "embedding", "vector",
-            "sqlite-vec", "mcp", "handoff", "checkpoint", "consolidat", "librarian",
-            "reconcil", "knowledge", "ingestion", "gateway", "policy", "egress",
-        ),
-    ),
-    (
-        "Backend API & Data",
-        (
-            "fastapi", "endpoint", "route", "router", "database", "sqlite", "postgres",
-            "sqlalchemy", "schema", "migration", "backup", "wal", "webhook", "auth",
-            "jwt", "session", "middleware", "server", "uvicorn", "rest", "graphql",
-        ),
-    ),
-    (
-        "Frontend & UI",
-        (
-            "react", "vite", "tailwind", "three.js", "threejs", "canvas", "webgl",
-            "component", "ui", "frontend", "css", "layout", "inspector", "electron",
-            "desktop", "extension", "browser", "theme", "dark mode", "observatory",
-        ),
-    ),
-    (
-        "Agent & Tools",
-        (
-            "agent", "tool", "tools", "planner", "orchestrat", "skill", "prompt",
-            "llm", "gemini", "model", "router", "intent", "subagent", "workflow",
-            "autonomy", "daemon", "reminder", "nudge", "briefing",
-        ),
-    ),
-    (
-        "Testing & DevOps",
-        (
-            "pytest", "test", "tests", "ci", "cd", "docker", "deploy", "build",
-            "lint", "audit", "benchmark", "latency", "telemetry", "monitor", "script",
-        ),
-    ),
-    (
-        "Gym & Training",
-        (
-            "gym", "workout", "forearm", "wrist", "bench", "squat", "deadlift",
-            "hypertrophy", "reps", "sets", "pullup", "pushup", "strength", "lift",
-        ),
-    ),
-    (
-        "Yoga & Mobility",
-        (
-            "yoga", "stretch", "mobility", "flexibility", "breathwork", "meditation",
-            "posture", "recovery", "foam roll",
-        ),
-    ),
-    (
-        "Nutrition & Recovery",
-        (
-            "protein", "calorie", "diet", "meal", "creatine", "hydration", "sleep",
-            "macros", "supplement", "water",
         ),
     ),
 )
@@ -1188,17 +1111,21 @@ class LibrarianOrchestrator:
         db: Session,
         crowded_hub_key: str | KBNode,
         *,
-        max_direct_leaves: int = 8,
+        max_direct_leaves: int = 15,
+        shelf_groups: dict[str, list[str]] | None = None,
         dry_run: bool = True,
         llm_namer: Callable[[str, list[str]], str] | None = None,
         source_client: str = "librarian",
     ) -> dict[str, Any]:
-        """Split an overcrowded hub (> max_direct_leaves) into 2-5 coherent child shelves.
+        """Split an overcrowded hub using explicit curated ``shelf_groups`` only.
 
         - Preserves ``sleeping`` and ``archived`` hubs strictly (never wakes or mutates them).
-        - In ``dry_run=True``: returns exact proposed plan with ZERO DB mutations.
-        - In ``dry_run=False``: persists a full Undo snapshot in ``kb_memory_plans``
-          (``kind="undo"``) before mutating any nodes/edges, and returns ``undo_token``.
+        - Hard-excludes Layer-2 execution classes (``checkpoint``, ``handoff``, ``priority``,
+          ``goal``, ``task``, ``blocker``) from any shelf re-parenting.
+        - Without explicit ``shelf_groups`` (blind offline mode), operates strictly as
+          non-mutating / alert-only (``status="manual_curation_required"``).
+        - Expires replaced edges bi-temporally (``valid_to = now``) and validates
+          ``assert_graph_invariants`` before returning.
         """
         hub = self._resolve_node_ref(db, crowded_hub_key)
         if hub is None:
@@ -1212,6 +1139,7 @@ class LibrarianOrchestrator:
                 "reason": f"hub_status_{hub.status}",
                 "needs_split": False,
                 "dry_run": dry_run,
+                "applied": False,
             }
 
         active_nodes = (
@@ -1241,7 +1169,11 @@ class LibrarianOrchestrator:
                 pid, cid = pair
                 if pid == hub.id and cid not in seen_leaves:
                     child = nodes_by_id[cid]
-                    if child.node_type not in SHELF_TYPES and child.node_type not in ASSOCIATIVE_NODE_TYPES:
+                    if (
+                        child.node_type not in SHELF_TYPES
+                        and child.node_type not in ASSOCIATIVE_NODE_TYPES
+                        and child.node_type not in LAYER2_EXECUTION_TYPES
+                    ):
                         seen_leaves.add(cid)
                         direct_leaves.append((child, e))
             else:
@@ -1256,21 +1188,62 @@ class LibrarianOrchestrator:
                     seen_sats.add(other_id)
                     direct_satellites.append((other, e))
 
-        if len(direct_leaves) <= max_direct_leaves:
+        # Blind offline mode: never auto-cluster or mutate; return advisory status only
+        if not shelf_groups:
             return {
                 "ok": True,
                 "hub_key": hub.canonical_key,
                 "hub_title": hub.title,
-                "needs_split": False,
+                "needs_split": len(direct_leaves) > max_direct_leaves,
+                "status": "manual_curation_required",
                 "direct_leaf_count": len(direct_leaves),
                 "max_direct_leaves": max_direct_leaves,
                 "dry_run": dry_run,
+                "applied": False,
                 "proposed_shelves": [],
             }
 
-        # Cluster direct leaves into 2-5 coherent groups
-        clusters = self._cluster_leaves(hub.title, [n for n, _ in direct_leaves], llm_namer=llm_namer)
+        leaf_by_id = {n.id: n for n, _ in direct_leaves}
+        leaf_by_key = {n.canonical_key: n for n, _ in direct_leaves}
         leaf_edge_by_id = {n.id: e for n, e in direct_leaves}
+
+        clusters: list[tuple[str, list[KBNode]]] = []
+        assigned_ids: set[str] = set()
+        for raw_title, refs in shelf_groups.items():
+            title = str(raw_title or "").strip()
+            if not title:
+                continue
+            members: list[KBNode] = []
+            for ref in refs or []:
+                ref_s = str(ref or "").strip()
+                node = leaf_by_id.get(ref_s) or leaf_by_key.get(ref_s)
+                if node is None or node.id in assigned_ids or node.node_type in LAYER2_EXECUTION_TYPES:
+                    continue
+                assigned_ids.add(node.id)
+                members.append(node)
+            if members:
+                if llm_namer is not None:
+                    try:
+                        suggested = str(llm_namer(hub.title, [m.title for m in members]) or "").strip()
+                        if suggested:
+                            title = suggested[:80]
+                    except Exception:
+                        pass
+                clusters.append((title, members))
+
+        if not clusters:
+            return {
+                "ok": True,
+                "hub_key": hub.canonical_key,
+                "hub_title": hub.title,
+                "needs_split": len(direct_leaves) > max_direct_leaves,
+                "status": "no_matching_leaves",
+                "direct_leaf_count": len(direct_leaves),
+                "max_direct_leaves": max_direct_leaves,
+                "dry_run": dry_run,
+                "applied": False,
+                "proposed_shelves": [],
+            }
 
         child_shelf_type = (
             "feature"
@@ -1278,7 +1251,7 @@ class LibrarianOrchestrator:
             else ("pillar" if hub.node_type == "domain" else "topic")
         )
 
-        # Match direct tech/concept satellites to the best cluster(s)
+        # Match direct tech/concept satellites to the best curated shelf
         sat_assignments: dict[str, list[tuple[KBNode, KBEdge]]] = defaultdict(list)
         for sat, sat_edge in direct_satellites:
             sat_toks = _norm_tokens(f"{sat.title} {sat.canonical_key.split(':', 1)[-1]}")
@@ -1320,10 +1293,13 @@ class LibrarianOrchestrator:
                 "direct_leaf_count": len(direct_leaves),
                 "max_direct_leaves": max_direct_leaves,
                 "dry_run": True,
+                "applied": False,
                 "proposed_shelves": proposed_shelves,
             }
 
-        # Apply mode: capture full rollback snapshot BEFORE mutating any rows
+        # Apply mode: capture invariant baseline + rollback snapshot BEFORE mutating any rows
+        before_stats = capture_graph_stats(db)
+        now = utcnow()
         undo_token = f"libundo-{uuid4().hex[:12]}"
         removed_edges_snapshot: list[dict[str, Any]] = []
         created_shelf_ids: list[str] = []
@@ -1344,7 +1320,6 @@ class LibrarianOrchestrator:
             )
             if shelf.id not in existing_shelf_ids_before and shelf.id not in created_shelf_ids:
                 created_shelf_ids.append(shelf.id)
-                # Record parent->shelf edge for undo cleanup
                 p_edge = (
                     db.query(KBEdge)
                     .filter(
@@ -1361,7 +1336,7 @@ class LibrarianOrchestrator:
                 old_edge = leaf_edge_by_id.get(m.id)
                 if old_edge is not None:
                     removed_edges_snapshot.append(self._serialize_edge_for_undo(old_edge))
-                    db.delete(old_edge)
+                    old_edge.valid_to = now
                     db.flush()
                 new_rel = containment_relation_for(shelf.node_type, m.node_type)
                 new_edge = self.organizer.link_nodes(db, shelf.id, m.id, new_rel, weight=1.0)
@@ -1370,7 +1345,7 @@ class LibrarianOrchestrator:
 
             for sat, old_sat_edge in sat_assignments.get(cname, []):
                 removed_edges_snapshot.append(self._serialize_edge_for_undo(old_sat_edge))
-                db.delete(old_sat_edge)
+                old_sat_edge.valid_to = now
                 db.flush()
                 _s, new_sat_edge = self.cross_link(
                     db,
@@ -1392,6 +1367,7 @@ class LibrarianOrchestrator:
             "removed_edges": removed_edges_snapshot,
         }
         self._save_undo_snapshot(db, undo_token, undo_payload)
+        assert_graph_invariants(db, before_stats)
 
         return {
             "ok": True,
@@ -1406,119 +1382,6 @@ class LibrarianOrchestrator:
             "cross_links_moved": cross_links_moved,
             "proposed_shelves": proposed_shelves,
         }
-
-    def _cluster_leaves(
-        self,
-        hub_title: str,
-        leaves: list[KBNode],
-        *,
-        llm_namer: Callable[[str, list[str]], str] | None = None,
-    ) -> list[tuple[str, list[KBNode]]]:
-        """Deterministically group leaves into 2-5 coherent shelves."""
-        bucketed: dict[str, list[KBNode]] = defaultdict(list)
-        unassigned: list[KBNode] = []
-
-        for leaf in leaves:
-            hay = f"{leaf.title} {leaf.summary or ''}".lower()
-            best_bucket: str | None = None
-            best_hits = 0
-            for bname, keywords in _SPLIT_BUCKETS:
-                hits = sum(1 for kw in keywords if kw in hay)
-                if hits > best_hits:
-                    best_hits = hits
-                    best_bucket = bname
-            if best_bucket is not None and best_hits > 0:
-                bucketed[best_bucket].append(leaf)
-            else:
-                unassigned.append(leaf)
-
-        # Cluster unassigned leaves via greedy cosine similarity
-        if unassigned:
-            embed_clusters: list[list[KBNode]] = []
-            for leaf in unassigned:
-                lvec = leaf.embedding_blob or self.organizer.embeddings.embed_text(
-                    f"{leaf.title} {leaf.summary or ''}"
-                )
-                placed = False
-                best_idx = -1
-                best_sim = 0.0
-                for idx, grp in enumerate(embed_clusters):
-                    rep = grp[0]
-                    rvec = rep.embedding_blob or self.organizer.embeddings.embed_text(
-                        f"{rep.title} {rep.summary or ''}"
-                    )
-                    sim = _cosine_sim(lvec, rvec)
-                    if sim >= 0.28 and sim > best_sim:
-                        best_sim = sim
-                        best_idx = idx
-                if best_idx >= 0:
-                    embed_clusters[best_idx].append(leaf)
-                    placed = True
-                if not placed:
-                    embed_clusters.append([leaf])
-
-            for idx, grp in enumerate(embed_clusters, start=1):
-                name = self._derive_cluster_title(grp, fallback=f"General Topics {idx}")
-                bucketed[name].extend(grp)
-
-        # Ensure between 2 and 5 clusters
-        items = sorted(bucketed.items(), key=lambda kv: (-len(kv[1]), kv[0]))
-
-        # If everything landed in 1 bucket, bisect deterministically by node_type or midpoint
-        if len(items) == 1 and len(items[0][1]) >= 4:
-            all_members = items[0][1]
-            decisions = [m for m in all_members if m.node_type == "decision"]
-            others = [m for m in all_members if m.node_type != "decision"]
-            if decisions and others:
-                items = [(f"{items[0][0]} Decisions", decisions), (items[0][0], others)]
-            else:
-                mid = len(all_members) // 2
-                items = [
-                    (f"{items[0][0]} Core", all_members[:mid]),
-                    (f"{items[0][0]} Details", all_members[mid:]),
-                ]
-
-        # Cap at 5 clusters by merging smallest tail buckets into "Core & Notes"
-        if len(items) > 5:
-            top4 = list(items[:4])
-            tail_nodes: list[KBNode] = []
-            for _, members in items[4:]:
-                tail_nodes.extend(members)
-            top4.append(("Core & Notes", tail_nodes))
-            items = top4
-
-        # Optional LLM namer refinement
-        refined: list[tuple[str, list[KBNode]]] = []
-        used_names: set[str] = set()
-        for cname, members in items:
-            final_name = cname
-            if llm_namer is not None:
-                try:
-                    suggested = str(llm_namer(hub_title, [m.title for m in members]) or "").strip()
-                    if suggested:
-                        final_name = suggested[:80]
-                except Exception:
-                    pass
-            base = final_name
-            suffix = 2
-            while final_name.lower() in used_names:
-                final_name = f"{base} {suffix}"
-                suffix += 1
-            used_names.add(final_name.lower())
-            refined.append((final_name, members))
-
-        return refined
-
-    @staticmethod
-    def _derive_cluster_title(members: list[KBNode], *, fallback: str = "General Notes") -> str:
-        counts: Counter[str] = Counter()
-        for m in members:
-            toks = re.findall(r"[a-z]{3,}", f"{m.title} {m.summary or ''}".lower())
-            for t in toks:
-                if t not in _CLUSTER_STOPWORDS:
-                    counts[t] += 1
-        top = [w.capitalize() for w, _ in counts.most_common(2)]
-        return " & ".join(top) if top else fallback
 
     @staticmethod
     def _serialize_edge_for_undo(edge: KBEdge) -> dict[str, Any]:
@@ -1587,11 +1450,14 @@ class LibrarianOrchestrator:
                 pass
         db.flush()
 
-        # 3. Restore original edges verbatim
+        # 3. Restore original edges verbatim (reactivate bi-temporally expired edges or re-insert)
         edges_restored = 0
         for ed in removed_edges:
             exists = db.query(KBEdge).filter(KBEdge.id == ed["id"]).first()
             if exists is not None:
+                if exists.valid_to is not None:
+                    exists.valid_to = None
+                    edges_restored += 1
                 continue
             restored = KBEdge(
                 id=ed["id"],
@@ -1623,8 +1489,8 @@ class LibrarianOrchestrator:
     # Cold-Path Maintenance Helpers (Pass E)
     # ------------------------------------------------------------------
 
-    def find_crowded_hubs(self, db: Session, *, max_direct_leaves: int = 8) -> list[tuple[KBNode, int]]:
-        """Find active structural hubs with > max_direct_leaves direct non-shelf leaf children."""
+    def find_crowded_hubs(self, db: Session, *, max_direct_leaves: int = 15) -> list[tuple[KBNode, int]]:
+        """Find active structural hubs with > max_direct_leaves direct non-shelf L1 leaf children."""
         active_nodes = (
             db.query(KBNode)
             .filter(KBNode.status.notin_(("archived", "superseded")))
@@ -1646,6 +1512,7 @@ class LibrarianOrchestrator:
                 and parent.status == "active"
                 and child.node_type not in SHELF_TYPES
                 and child.node_type not in ASSOCIATIVE_NODE_TYPES
+                and child.node_type not in LAYER2_EXECUTION_TYPES
             ):
                 leaf_counts[pid].add(cid)
 

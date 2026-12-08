@@ -117,47 +117,70 @@ class MergeNodeIn(BaseModel):
 # ------------------------------------------------------------------
 
 
+_CHAT_UI_PREFIX_RE = re.compile(
+    r"^\s*(?:you|gemini|chatgpt|claude)\s+said(?:\s*:\s*|\s*\n+)",
+    re.IGNORECASE,
+)
+
+
+def _strip_chat_ui_chrome(raw_text: str) -> str:
+    """Remove leading browser chat UI speaker labels such as 'You said:' / 'Gemini said:'."""
+    cleaned = (raw_text or "").strip()
+    for _ in range(3):
+        updated = _CHAT_UI_PREFIX_RE.sub("", cleaned, count=1).strip()
+        if updated == cleaned:
+            break
+        cleaned = updated
+    return cleaned
+
+
 def _extract_deterministic_summary(
     messages: list[ChatMessageItem],
     page_title: str,
     goal_override: str,
 ) -> tuple[str, list[str], list[str], list[str]]:
     """Fast (<5ms), offline extraction of goal, decisions, constraints, and file hints."""
+    from app.mcp.gateway import filter_layer1_noise
+
     decisions: list[str] = []
     constraints: list[str] = []
     file_hints: list[str] = []
     file_re = re.compile(r"\b[\w./\\-]+\.(?:py|ts|tsx|js|jsx|json|yaml|yml|md|sql)\b")
 
+    cleaned_messages: list[tuple[str, str]] = []
     for msg in messages:
-        text_val = (msg.content or "").strip()
+        text_val = _strip_chat_ui_chrome(msg.content or "")
         if not text_val:
             continue
+        cleaned_messages.append((msg.role, text_val))
         for match in file_re.findall(text_val):
             if match not in file_hints and len(file_hints) < 12:
                 file_hints.append(match)
         for line in text_val.splitlines():
-            clean = line.strip(" -*•\t")
+            clean = _strip_chat_ui_chrome(line.strip(" -*•\t"))
             if len(clean) < 12:
                 continue
             low = clean.lower()
             if any(k in low for k in ("decided", "decision", "we will use", "let's use", "architecture:", "plan:")):
-                if clean[:220] not in decisions and len(decisions) < 8:
+                blocked, _ = filter_layer1_noise("decision", clean[:220], clean[:220], source_type="browser_chat")
+                if not blocked and clean[:220] not in decisions and len(decisions) < 8:
                     decisions.append(clean[:220])
             elif any(k in low for k in ("must ", "constraint", "never ", "do not ", "non-negotiable", "requirement")):
-                if clean[:220] not in constraints and len(constraints) < 6:
+                blocked, _ = filter_layer1_noise("decision", clean[:220], clean[:220], source_type="browser_chat")
+                if not blocked and clean[:220] not in constraints and len(constraints) < 6:
                     constraints.append(clean[:220])
 
-    if not decisions and messages:
+    if not decisions and cleaned_messages:
         # Take the last substantive assistant or user turn snippet as fallback decision context
-        for msg in reversed(messages):
-            snippet = (msg.content or "").strip()
-            if snippet:
+        for _role, snippet in reversed(cleaned_messages):
+            blocked, _ = filter_layer1_noise("decision", snippet[:240], snippet[:240], source_type="browser_chat")
+            if not blocked:
                 decisions.append(snippet[:240])
                 break
 
-    goal = (goal_override or "").strip()
+    goal = _strip_chat_ui_chrome(goal_override or "")
     if not goal:
-        first_user = next((m.content.strip() for m in messages if m.role.lower() == "user" and m.content.strip()), "")
+        first_user = next((txt for role, txt in cleaned_messages if role.lower() == "user" and txt), "")
         goal = (first_user[:240] if first_user else page_title) or "Continue captured browser discussion"
 
     return goal, decisions, constraints, file_hints
@@ -788,12 +811,36 @@ def get_brain_graph(
         if anchor is not None:
             anchor_edges = (
                 db.query(KBEdge)
-                .filter(or_(KBEdge.source_node_id == anchor.id, KBEdge.target_node_id == anchor.id))
+                .filter(
+                    KBEdge.valid_to.is_(None),
+                    or_(KBEdge.source_node_id == anchor.id, KBEdge.target_node_id == anchor.id),
+                )
                 .all()
             )
+            hop1_ids: set[str] = set()
             for e in anchor_edges:
                 other_id = e.target_node_id if e.source_node_id == anchor.id else e.source_node_id
                 expanded_exec_ids.add(other_id)
+                hop1_ids.add(other_id)
+            if hop1_ids:
+                shelf_hop1_ids = {
+                    n.id
+                    for n in db.query(KBNode)
+                    .filter(KBNode.id.in_(hop1_ids), KBNode.node_type.in_(("feature", "pillar", "topic")))
+                    .all()
+                }
+                if shelf_hop1_ids:
+                    hop2_edges = (
+                        db.query(KBEdge)
+                        .filter(
+                            KBEdge.valid_to.is_(None),
+                            or_(KBEdge.source_node_id.in_(shelf_hop1_ids), KBEdge.target_node_id.in_(shelf_hop1_ids)),
+                        )
+                        .all()
+                    )
+                    for e2 in hop2_edges:
+                        expanded_exec_ids.add(e2.source_node_id)
+                        expanded_exec_ids.add(e2.target_node_id)
 
     if include_execution or node_types:
         nodes = all_candidate_nodes
@@ -808,6 +855,7 @@ def get_brain_graph(
     edges = (
         db.query(KBEdge)
         .filter(
+            KBEdge.valid_to.is_(None),
             KBEdge.source_node_id.in_(node_id_set),
             KBEdge.target_node_id.in_(node_id_set),
         )
@@ -816,7 +864,7 @@ def get_brain_graph(
         else []
     )
 
-    # Compute attached hidden execution summaries for project & self hubs
+    # Compute attached hidden execution summaries for project & self hubs (1-hop + 2-hop curated shelves)
     hub_ids = {n.id for n in nodes if n.node_type in ("project", "self")}
     exec_summaries: dict[str, dict[str, int]] = {
         hid: {"goals": 0, "tasks": 0, "checkpoints": 0, "handoffs": 0} for hid in hub_ids
@@ -824,7 +872,10 @@ def get_brain_graph(
     if hub_ids:
         all_hub_edges = (
             db.query(KBEdge)
-            .filter(or_(KBEdge.source_node_id.in_(hub_ids), KBEdge.target_node_id.in_(hub_ids)))
+            .filter(
+                KBEdge.valid_to.is_(None),
+                or_(KBEdge.source_node_id.in_(hub_ids), KBEdge.target_node_id.in_(hub_ids)),
+            )
             .all()
         )
         neighbor_ids_all = {
@@ -837,6 +888,7 @@ def get_brain_graph(
             else {}
         )
         seen_pairs: set[tuple[str, str]] = set()
+        shelf_to_hubs: dict[str, set[str]] = {}
         for e in all_hub_edges:
             for hid, other_id in ((e.source_node_id, e.target_node_id), (e.target_node_id, e.source_node_id)):
                 if hid not in hub_ids or (hid, other_id) in seen_pairs:
@@ -845,7 +897,9 @@ def get_brain_graph(
                 nb = nb_map.get(other_id)
                 if nb is None:
                     continue
-                if nb.node_type == "goal":
+                if nb.node_type in ("feature", "pillar", "topic"):
+                    shelf_to_hubs.setdefault(nb.id, set()).add(hid)
+                elif nb.node_type == "goal":
                     exec_summaries[hid]["goals"] += 1
                 elif nb.node_type == "task":
                     exec_summaries[hid]["tasks"] += 1
@@ -853,6 +907,45 @@ def get_brain_graph(
                     exec_summaries[hid]["checkpoints"] += 1
                 elif nb.node_type == "handoff":
                     exec_summaries[hid]["handoffs"] += 1
+
+        if shelf_to_hubs:
+            shelf_ids = set(shelf_to_hubs.keys())
+            hop2_hub_edges = (
+                db.query(KBEdge)
+                .filter(
+                    KBEdge.valid_to.is_(None),
+                    or_(KBEdge.source_node_id.in_(shelf_ids), KBEdge.target_node_id.in_(shelf_ids)),
+                )
+                .all()
+            )
+            hop2_ids = {
+                e.target_node_id if e.source_node_id in shelf_ids else e.source_node_id
+                for e in hop2_hub_edges
+            } - hub_ids
+            hop2_map = (
+                {n.id: n for n in db.query(KBNode).filter(KBNode.id.in_(hop2_ids), KBNode.status != "archived").all()}
+                if hop2_ids
+                else {}
+            )
+            for e in hop2_hub_edges:
+                for sid, other_id in ((e.source_node_id, e.target_node_id), (e.target_node_id, e.source_node_id)):
+                    if sid not in shelf_to_hubs:
+                        continue
+                    nb2 = hop2_map.get(other_id)
+                    if nb2 is None:
+                        continue
+                    for hid in shelf_to_hubs[sid]:
+                        if (hid, other_id) in seen_pairs:
+                            continue
+                        seen_pairs.add((hid, other_id))
+                        if nb2.node_type == "goal":
+                            exec_summaries[hid]["goals"] += 1
+                        elif nb2.node_type == "task":
+                            exec_summaries[hid]["tasks"] += 1
+                        elif nb2.node_type == "checkpoint":
+                            exec_summaries[hid]["checkpoints"] += 1
+                        elif nb2.node_type == "handoff":
+                            exec_summaries[hid]["handoffs"] += 1
 
     # Compute pure-Python graph analytics (degree, betweenness, communities)
     adj = build_undirected_adjacency(

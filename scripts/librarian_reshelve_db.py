@@ -25,6 +25,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
 from app.core.database import begin_immediate_write
+from app.mcp.invariants import assert_graph_invariants, capture_graph_stats
 from app.mcp.librarian import (
     LibrarianOrchestrator,
     build_library_catalog,
@@ -68,8 +69,14 @@ def main() -> int:
     parser.add_argument(
         "--max-direct-leaves",
         type=int,
-        default=8,
-        help="Maximum direct non-shelf leaves on a hub before splitting (default: 8)",
+        default=15,
+        help="Maximum direct non-shelf L1 leaves on a hub before flagging (default: 15)",
+    )
+    parser.add_argument(
+        "--plan",
+        type=Path,
+        default=None,
+        help="Optional JSON curation plan mapping hub_key -> {shelf_title: [leaf_keys]} for --apply",
     )
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument(
@@ -129,7 +136,7 @@ def main() -> int:
             return 0
 
         if not apply_mode:
-            print("\n[4] PROPOSED EMERGENT-DEPTH RE-SHELVING PLAN:")
+            print("\n[4] CROWDED HUB ADVISORY (MANUAL CURATION REQUIRED):")
             for hub, leaf_cnt in crowded:
                 plan = librarian.split_shelf(
                     db,
@@ -137,20 +144,23 @@ def main() -> int:
                     max_direct_leaves=args.max_direct_leaves,
                     dry_run=True,
                 )
-                print(f"\n  Hub: {hub.canonical_key} \"{hub.title}\" (direct_leaves={leaf_cnt})")
-                for sh in plan.get("proposed_shelves") or []:
-                    xlink_str = ", ".join(x["canonical_key"] for x in sh.get("cross_links") or [])
-                    print(
-                        f"    + CREATE {sh['shelf_type']}: \"{sh['title']}\" "
-                        f"({len(sh['leaf_ids'])} leaves"
-                        f"{f', cross-links: {xlink_str}' if xlink_str else ''})"
-                    )
-                    for lt in (sh.get("leaf_titles") or [])[:4]:
-                        print(f"        - {lt[:78]}")
-                    if len(sh.get("leaf_titles") or []) > 4:
-                        print(f"        - ... (+{len(sh['leaf_titles']) - 4} more)")
-            print("\nDry-run complete. Re-run with --apply to execute with verified backup & Undo snapshot.")
+                print(
+                    f"\n  Hub: {hub.canonical_key} \"{hub.title}\" "
+                    f"(direct_leaves={leaf_cnt}, status={plan.get('status')})"
+                )
+            print("\nDry-run complete. Provide an explicit --plan JSON with --apply to re-shelve.")
             return 0
+
+        if args.plan is None:
+            print(
+                "ERROR: Blind offline auto-splitting is disabled. Pass --plan <curation_plan.json> with --apply.",
+                file=sys.stderr,
+            )
+            return 2
+
+        import json as _json
+
+        curation_plan: dict[str, dict[str, list[str]]] = _json.loads(args.plan.read_text(encoding="utf-8"))
 
         # --apply mode: verified backup first!
         backup_svc = DatabaseBackupService(db_path=db_path)
@@ -162,11 +172,16 @@ def main() -> int:
         total_leaves = 0
         total_xlinks = 0
         with begin_immediate_write(db):
+            before_stats = capture_graph_stats(db)
             for hub, _cnt in crowded:
+                hub_groups = curation_plan.get(hub.canonical_key)
+                if not hub_groups:
+                    continue
                 res = librarian.split_shelf(
                     db,
                     hub,
                     max_direct_leaves=args.max_direct_leaves,
+                    shelf_groups=hub_groups,
                     dry_run=False,
                     source_client="librarian_reshelve_cli",
                 )
@@ -176,6 +191,7 @@ def main() -> int:
                     total_shelves += len(res.get("shelves_created") or [])
                     total_leaves += int(res.get("leaves_moved", 0))
                     total_xlinks += int(res.get("cross_links_moved", 0))
+            assert_graph_invariants(db, before_stats)
 
         # Post-apply integrity check
         post_depths = compute_graph_depths(db)

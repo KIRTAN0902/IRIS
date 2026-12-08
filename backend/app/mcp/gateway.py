@@ -294,6 +294,19 @@ def filter_layer1_noise(
     ) and len(primary.split()) <= 20:
         return True, "interrogative_question"
 
+    # 6. Scraped browser/chat UI chrome & ephemeral voice session confirmations
+    low_combined = combined.lower()
+    if re.search(
+        r"\b(?:hands[- ]?free mode (?:is )?(?:activated|enabled|on|off)|"
+        r"voice mode (?:is )?(?:enabled|activated|on|off)|"
+        r"microphone (?:is )?(?:muted|unmuted|on|off)|"
+        r"ready to help|how can i help you today)\b",
+        low_combined,
+    ):
+        return True, "ui_chrome_noise"
+    if re.match(r"^(?:you|gemini|chatgpt|claude)\s+said\b[:\s]*$", primary, re.IGNORECASE):
+        return True, "ui_chrome_noise"
+
     return False, None
 
 
@@ -1560,15 +1573,25 @@ class BrainGateway:
         vec_ranked_ids = sorted(vec_sims.keys(), key=lambda nid: vec_sims[nid], reverse=True)
         vec_ranks: dict[str, int] = {nid: idx + 1 for idx, nid in enumerate(vec_ranked_ids)}
 
-        # 3. Reciprocal Rank Fusion (RRF, k=60)
+        # 3. Reciprocal Rank Fusion (RRF, k=60) with relevance floor
+        qualified_ids = {
+            n.id
+            for n in candidates
+            if (n.id in fts_ranks) or (vec_sims.get(n.id, -1.0) >= 0.42)
+        }
+        if not qualified_ids:
+            return [], [], vector_backend
+
         hub_neighbors = self._collect_hub_neighbor_ids(db, targeted_hub_ids)
         now = utcnow()
         rrf_scores: dict[str, float] = {}
         for n in candidates:
+            if n.id not in qualified_ids:
+                continue
             score = 0.0
             if n.id in fts_ranks:
                 score += 1.0 / (rrf_k + fts_ranks[n.id])
-            if n.id in vec_ranks and vec_sims.get(n.id, -1.0) > 0.0:
+            if n.id in vec_ranks and vec_sims.get(n.id, -1.0) >= 0.42:
                 score += 1.0 / (rrf_k + vec_ranks[n.id])
             if n.id in targeted_hub_ids or n.id in hub_neighbors:
                 score += 0.006
@@ -1618,8 +1641,7 @@ class BrainGateway:
             frontier = next_frontier
 
         final_ids = sorted(selected_scores.keys(), key=lambda nid: selected_scores[nid], reverse=True)
-        max_total = max(limit, limit + 4 if hops > 0 else limit)
-        final_ids = final_ids[:max_total]
+        final_ids = final_ids[: max(1, limit)]
         final_set = set(final_ids)
 
         pairs = [(candidates_by_id[nid], selected_scores[nid]) for nid in final_ids]
@@ -1632,8 +1654,10 @@ class BrainGateway:
 
     @staticmethod
     def _collect_hub_neighbor_ids(db: Session, hub_ids: set[str]) -> set[str]:
+        """Collect 1-hop neighbors plus 2-hop leaves under curated containment shelves."""
         if not hub_ids:
             return set()
+        from app.mcp.librarian import CONTAINMENT_RELATIONS
         edges = (
             db.query(KBEdge)
             .filter(
@@ -1646,7 +1670,40 @@ class BrainGateway:
             .all()
         )
         out = set(hub_ids)
+        hop1_ids: set[str] = set()
         for e in edges:
             out.add(e.source_node_id)
             out.add(e.target_node_id)
+            if e.source_node_id not in hub_ids:
+                hop1_ids.add(e.source_node_id)
+            if e.target_node_id not in hub_ids:
+                hop1_ids.add(e.target_node_id)
+
+        if hop1_ids:
+            shelf_ids = {
+                n.id
+                for n in db.query(KBNode)
+                .filter(
+                    KBNode.id.in_(hop1_ids),
+                    KBNode.node_type.in_(("feature", "pillar", "topic", "domain", "project")),
+                    KBNode.status.notin_(("archived", "superseded")),
+                )
+                .all()
+            }
+            if shelf_ids:
+                hop2_edges = (
+                    db.query(KBEdge)
+                    .filter(
+                        KBEdge.valid_to.is_(None),
+                        KBEdge.relation_type.in_(CONTAINMENT_RELATIONS),
+                        or_(
+                            KBEdge.source_node_id.in_(shelf_ids),
+                            KBEdge.target_node_id.in_(shelf_ids),
+                        ),
+                    )
+                    .all()
+                )
+                for e2 in hop2_edges:
+                    out.add(e2.source_node_id)
+                    out.add(e2.target_node_id)
         return out

@@ -235,6 +235,25 @@ export const CosmosCanvas = React.forwardRef<CosmosCanvasHandle, CosmosCanvasPro
         axisGroupRef.current.visible = layoutMode === "semantic";
       }
 
+      const associativeDegree = new Map<string, number>();
+      for (const e of clonedEdges) {
+        if (!isAssociativeLink(e)) continue;
+        const sId = e.source;
+        const tId = e.target;
+        const sNode = nodesById.get(sId);
+        const tNode = nodesById.get(tId);
+        if (sNode && (sNode.node_type === "tech" || sNode.node_type === "concept")) {
+          associativeDegree.set(sId, (associativeDegree.get(sId) ?? 0) + 1);
+        }
+        if (tNode && (tNode.node_type === "tech" || tNode.node_type === "concept")) {
+          associativeDegree.set(tId, (associativeDegree.get(tId) ?? 0) + 1);
+        }
+      }
+      const isSingleOwnerSatellite = (n?: GraphNode) =>
+        Boolean(n && (n.node_type === "tech" || n.node_type === "concept") && (associativeDegree.get(n.id) ?? 0) <= 1);
+      const isMultiHubBridge = (n?: GraphNode) =>
+        Boolean(n && (n.node_type === "tech" || n.node_type === "concept") && (associativeDegree.get(n.id) ?? 0) >= 2);
+
       fg.graphData({ nodes: clonedNodes, links: clonedEdges });
 
       // Continuous-depth repulsion: scales smoothly from root/hubs down to deep leaves
@@ -246,6 +265,7 @@ export const CosmosCanvas = React.forwardRef<CosmosCanvasHandle, CosmosCanvasPro
           const d = getNodeDepth(n);
           if (d === 0 || n.node_type === "self") return -260 * scaleRepel;
           if (d === 1 && n.is_shelf) return -420 * scaleRepel;
+          if (isSingleOwnerSatellite(n)) return -55 * scaleRepel;
           const base = Math.max(55, 290 * Math.pow(0.68, d));
           return -(n.is_shelf ? base * 1.2 : base) * scaleRepel;
         });
@@ -273,10 +293,8 @@ export const CosmosCanvas = React.forwardRef<CosmosCanvasHandle, CosmosCanvasPro
           const childDepth = Math.max(ds, dt);
 
           if (isAssociativeLink(link)) {
-            const isBridge =
-              (!s?.primary_project_key && (s?.node_type === "tech" || s?.node_type === "concept")) ||
-              (!t?.primary_project_key && (t?.node_type === "tech" || t?.node_type === "concept"));
-            return (isBridge ? 105 : Math.max(36, 72 * Math.pow(0.82, Math.max(0, childDepth - 2)))) * scaleDist;
+            const isBridge = isMultiHubBridge(s) || isMultiHubBridge(t);
+            return (isBridge ? 85 : 58) * scaleDist;
           }
 
           if (ds === 0 || dt === 0) {
@@ -293,7 +311,12 @@ export const CosmosCanvas = React.forwardRef<CosmosCanvasHandle, CosmosCanvasPro
       if (linkForce && typeof linkForce.strength === "function") {
         linkForce.strength((l: object) => {
           const link = l as GraphEdge;
-          if (isAssociativeLink(link)) return 0.12;
+          if (isAssociativeLink(link)) {
+            const sId = typeof link.source === "string" ? link.source : link.source.id;
+            const tId = typeof link.target === "string" ? link.target : link.target.id;
+            const isBridge = isMultiHubBridge(nodesById.get(sId)) || isMultiHubBridge(nodesById.get(tId));
+            return isBridge ? 0.28 : 0.42;
+          }
           return 0.82;
         });
       }
@@ -545,9 +568,9 @@ export const CosmosCanvas = React.forwardRef<CosmosCanvasHandle, CosmosCanvasPro
 
           if (hasFocusFilter && !isFocused) return "rgba(210, 224, 245, 0.04)";
 
-          // Associative cross-links (USES_TECH, APPLIES_CONCEPT, etc.): subtle low-opacity filaments
+          // Associative cross-links (USES_TECH, APPLIES_CONCEPT, etc.): crisp visible filaments
           if (isAssociativeLink(link)) {
-            return isFocused ? "rgba(196, 214, 238, 0.62)" : "rgba(164, 182, 206, 0.11)";
+            return isFocused ? "rgba(196, 214, 238, 0.62)" : "rgba(164, 182, 206, 0.28)";
           }
 
           // Primary containment spine from Kirtan (depth 0)
@@ -583,7 +606,7 @@ export const CosmosCanvas = React.forwardRef<CosmosCanvasHandle, CosmosCanvasPro
             highlightEdgeIds.has(link.id) || (hasFocusFilter && focusSet.has(sId) && focusSet.has(tId));
 
           if (isAssociativeLink(link)) {
-            return isFocused ? 0.65 : 0.28;
+            return isFocused ? 0.65 : 0.55;
           }
           if (link.relation_type === "WORKS_ON" || s?.tier === 0 || t?.tier === 0) {
             return isFocused ? 1.45 : 0.95;
