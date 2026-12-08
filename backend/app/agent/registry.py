@@ -119,8 +119,9 @@ _DOMAIN_TOOLPACKS: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
         ),
     ),
     (
-        re.compile(r"\b(?:schedule|calendar|time\s*block|meeting|recurring|book|slot|focus)\b", re.I),
+        re.compile(r"\b(?:schedule|calendar|time\s*block|meeting|recurring|book|slot|focus|remind|reminder|reminders|alarm|snooze)\b", re.I),
         (
+            "manage_reminders",
             "create_time_block",
             "update_time_block",
             "delete_time_block",
@@ -128,6 +129,13 @@ _DOMAIN_TOOLPACKS: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
             "create_recurring_schedule",
             "update_recurring_schedule",
         ),
+    ),
+    (
+        re.compile(
+            r"(?:https?://|\b(?:search|web|google|lookup|look\s+up|latest|news|docs?|documentation|article|url|website|browse|read\s+url|github\.com|instagram\.com|youtube\.com|youtu\.be|reel|save\s+link|ingest)\b)",
+            re.I,
+        ),
+        ("web_research", "ingest_link"),
     ),
     (
         re.compile(r"\b(?:finance|finances|expense|expenses|spend|spending|transaction|transactions|budget|bill|bills|salary|income|savings|bank|statement|money|inr|rupee)\b", re.I),
@@ -394,6 +402,12 @@ def create_default_registry() -> ToolRegistry:
 
     # Notification ingestion & listener status (for Notification coworker)
     for tool in notification_tools():
+        registry.register(tool)
+
+    # Wave 3B External World Connectors (web research, reminders, content intake)
+    from app.agent.tools.connectors import connector_tools
+
+    for tool in connector_tools():
         registry.register(tool)
 
     return registry

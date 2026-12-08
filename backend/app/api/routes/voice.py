@@ -529,6 +529,8 @@ async def voice_live_websocket(
             "- Deterministic multi-step open+type or open+snap sequences (e.g. 'open Notepad and type hello') -> ALWAYS call execute_action_batch(actions) in ONE tool call (launch_app -> wait_for_window -> focus_window -> type_text / hotkey) instead of slow multi-turn loops.\n"
             "- Complex or open-ended Windows laptop/desktop/browser/file work -> call dispatch_autonomous_task(goal, context) immediately so it runs asynchronously without delaying speech.\n"
             "- [IRIS STATUS] approval prompts with approval_token -> ask verbal yes/no confirmation, then call resolve_pending_approval(approval_token, approved).\n"
+            "- Live web questions, latest news/docs, or reading a URL -> call web_research(mode='search'|'read_url', query=..., url=...).\n"
+            "- Setting, listing, snoozing, or completing reminders -> call manage_reminders(action=..., title=..., in_minutes=... | due_at=...).\n"
             "- Phone apps, tasks, or general IRIS actions -> launch_mobile_app, manage_daily_tasks, or execute_iris_command.\n\n"
             f"{pm_text}\n\n"
             f"{situation_text}\n"

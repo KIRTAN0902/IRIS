@@ -1481,3 +1481,323 @@ def get_brain_graph_telemetry(db: Session = Depends(get_db)) -> dict[str, Any]:
             "total_episodes": sum(stream_counts.values()),
         },
     }
+
+
+# ------------------------------------------------------------------
+# Wave 3A: Consolidation, Proactive Briefings, Backups & Telemetry
+# ------------------------------------------------------------------
+
+
+class ConsolidateRequestIn(BaseModel):
+    dry_run: bool = True
+    stale_completed_days: int = Field(default=30, ge=1, le=365)
+    stale_handoff_hours: int = Field(default=24, ge=1, le=720)
+
+
+class ResolveAlertIn(BaseModel):
+    status: Literal["resolved", "dismissed"] = "resolved"
+
+
+class AckNudgeIn(BaseModel):
+    status: Literal["acknowledged", "dismissed"] = "acknowledged"
+
+
+class CreateBackupIn(BaseModel):
+    tag: str = Field(default="manual", min_length=1, max_length=32)
+
+
+@router.post("/maintenance/consolidate", dependencies=[Depends(_require_loopback)])
+def run_brain_consolidation(
+    payload: ConsolidateRequestIn | None = None,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Run SleepTimeConsolidator passes (defaults to dry_run=True)."""
+    from app.mcp.consolidator import SleepTimeConsolidator
+
+    req = payload or ConsolidateRequestIn()
+    consolidator = SleepTimeConsolidator()
+    return consolidator.run(
+        db,
+        dry_run=req.dry_run,
+        stale_completed_days=req.stale_completed_days,
+        stale_handoff_hours=req.stale_handoff_hours,
+    )
+
+
+@router.get("/maintenance/alerts", dependencies=[Depends(_require_loopback)])
+def list_brain_maintenance_alerts(
+    status: str | None = Query(default="open"),
+    limit: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """List screen-safe maintenance alerts (contradictions, duplicates, stale handoffs)."""
+    from app.mcp.consolidator import SleepTimeConsolidator
+
+    alerts = SleepTimeConsolidator().list_alerts(db, status=status, limit=limit)
+    return {"alerts": alerts, "count": len(alerts)}
+
+
+@router.post("/maintenance/alerts/{alert_id}/resolve", dependencies=[Depends(_require_loopback)])
+def resolve_brain_maintenance_alert(
+    alert_id: str,
+    payload: ResolveAlertIn | None = None,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Mark a maintenance alert as resolved or dismissed."""
+    from app.mcp.consolidator import SleepTimeConsolidator
+
+    req = payload or ResolveAlertIn()
+    try:
+        return SleepTimeConsolidator().resolve_alert(db, alert_id, status=req.status)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/briefing/daily", dependencies=[Depends(_require_loopback)])
+def get_daily_proactive_briefing(
+    kind: Literal["morning", "evening"] = Query(default="morning"),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Generate or fetch the idempotent, screen-safe daily proactive briefing."""
+    from app.services.proactive_briefing import ProactiveBriefingService
+
+    return ProactiveBriefingService().generate_briefing(db, kind=kind)
+
+
+@router.get("/nudges", dependencies=[Depends(_require_loopback)])
+def list_proactive_nudges(
+    status: str | None = Query(default="unread"),
+    limit: int = Query(default=25, ge=1, le=100),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """List unread or historical proactive notifications and nudges."""
+    from app.services.proactive_briefing import ProactiveBriefingService
+
+    items = ProactiveBriefingService().list_notifications(db, status=status, limit=limit)
+    return {"nudges": items, "count": len(items)}
+
+
+@router.post("/nudges/{nudge_id}/ack", dependencies=[Depends(_require_loopback)])
+def acknowledge_proactive_nudge(
+    nudge_id: str,
+    payload: AckNudgeIn | None = None,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Acknowledge or dismiss a proactive notification/nudge."""
+    from app.services.proactive_briefing import ProactiveBriefingService
+
+    req = payload or AckNudgeIn()
+    try:
+        return ProactiveBriefingService().acknowledge_notification(db, nudge_id, status=req.status)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/backups", dependencies=[Depends(_require_loopback)])
+def list_database_backups() -> dict[str, Any]:
+    """List versioned SQLite online backups newest-first."""
+    from app.services.db_backup import DatabaseBackupService
+
+    backups = DatabaseBackupService().list_backups(verify=False)
+    return {"backups": backups, "count": len(backups)}
+
+
+@router.post("/backups", dependencies=[Depends(_require_loopback)])
+def trigger_manual_database_backup(payload: CreateBackupIn | None = None) -> dict[str, Any]:
+    """Create a WAL-safe verified online backup of iris.db."""
+    from app.services.db_backup import DatabaseBackupService
+
+    req = payload or CreateBackupIn()
+    try:
+        return DatabaseBackupService().create_backup(tag=req.tag)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/telemetry/summary", dependencies=[Depends(_require_loopback)])
+def get_brain_telemetry_summary(
+    window_hours: int = Query(default=24, ge=1, le=720),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Return subsystem health & latency rollup over the requested window."""
+    from app.services.telemetry import default_telemetry_service
+
+    return default_telemetry_service.get_summary(db, window_hours=window_hours)
+
+
+# ------------------------------------------------------------------
+# Wave 3B: Reminders & External Content Intake
+# ------------------------------------------------------------------
+
+
+class CreateReminderIn(BaseModel):
+    title: str = Field(..., min_length=1, max_length=240)
+    due_at: str | None = Field(default=None)
+    in_minutes: int | None = Field(default=None, ge=1, le=43200)
+    notes: str = Field(default="", max_length=1000)
+    timezone: str = Field(default="Asia/Kolkata", max_length=64)
+    recurrence: Literal["none", "daily", "weekdays", "weekly"] = "none"
+    project_slug: str | None = Field(default=None, max_length=120)
+
+
+class SnoozeReminderIn(BaseModel):
+    minutes: int = Field(default=15, ge=1, le=10080)
+    until: str | None = None
+
+
+class ContentIntakeIn(BaseModel):
+    url: str = Field(..., min_length=4, max_length=2048)
+    note: str = Field(default="", max_length=2000)
+    project: str | None = Field(default=None, max_length=120)
+    source_type: Literal["auto", "github", "article", "docs", "youtube", "instagram"] = "auto"
+    dry_run: bool = False
+
+
+class ContentIntakeBatchItemIn(BaseModel):
+    url: str = Field(..., min_length=4, max_length=2048)
+    note: str = Field(default="", max_length=2000)
+    caption: str = Field(default="", max_length=2000)
+    dm_text: str = Field(default="", max_length=2000)
+    project: str | None = Field(default=None, max_length=120)
+    source_type: Literal["auto", "github", "article", "docs", "youtube", "instagram"] = "auto"
+
+
+class ContentIntakeBatchIn(BaseModel):
+    items: list[ContentIntakeBatchItemIn] = Field(..., min_length=1, max_length=100)
+    dry_run: bool = False
+
+
+@router.get("/reminders", dependencies=[Depends(_require_loopback)])
+def list_brain_reminders(
+    status: str | None = Query(default=None),
+    include_completed: bool = Query(default=False),
+    limit: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """List timezone-aware reminders."""
+    from app.services.reminders import default_reminder_service
+
+    items = default_reminder_service.list_reminders(
+        db,
+        status=status,
+        include_completed=include_completed,
+        limit=limit,
+    )
+    return {"reminders": items, "count": len(items)}
+
+
+@router.post("/reminders", dependencies=[Depends(_require_loopback)])
+def create_brain_reminder(
+    payload: CreateReminderIn,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Create a timezone-aware reminder (Asia/Kolkata default)."""
+    from app.services.reminders import default_reminder_service
+
+    try:
+        return default_reminder_service.create_reminder(
+            db,
+            title=payload.title,
+            due_at=payload.due_at,
+            in_minutes=payload.in_minutes,
+            notes=payload.notes,
+            timezone_name=payload.timezone,
+            recurrence=payload.recurrence,
+            project_slug=payload.project_slug,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/reminders/{reminder_id}/snooze", dependencies=[Depends(_require_loopback)])
+def snooze_brain_reminder(
+    reminder_id: str,
+    payload: SnoozeReminderIn | None = None,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Snooze a reminder by N minutes or until a specific timestamp."""
+    from app.services.reminders import default_reminder_service
+
+    req = payload or SnoozeReminderIn()
+    try:
+        return default_reminder_service.snooze_reminder(
+            db,
+            reminder_id,
+            minutes=req.minutes,
+            until=req.until,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/reminders/{reminder_id}/complete", dependencies=[Depends(_require_loopback)])
+def complete_brain_reminder(
+    reminder_id: str,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Complete a reminder (or advance recurring reminders to their next occurrence)."""
+    from app.services.reminders import default_reminder_service
+
+    try:
+        return default_reminder_service.complete_reminder(db, reminder_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.delete("/reminders/{reminder_id}", dependencies=[Depends(_require_loopback)])
+def cancel_brain_reminder(
+    reminder_id: str,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Cancel a reminder."""
+    from app.services.reminders import default_reminder_service
+
+    try:
+        return default_reminder_service.cancel_reminder(db, reminder_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/intake", dependencies=[Depends(_require_loopback)])
+async def ingest_external_content(
+    payload: ContentIntakeIn,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Extract and ingest a single GitHub/article/YouTube/Instagram link into Brain v2."""
+    from app.services.content_intake import default_content_intake_service
+
+    res = await default_content_intake_service.ingest_url(
+        db,
+        payload.url,
+        note=payload.note,
+        project=payload.project,
+        source_type=payload.source_type,
+        dry_run=payload.dry_run,
+    )
+    if res.get("ssrf_blocked"):
+        raise HTTPException(status_code=400, detail=str(res.get("error") or "URL blocked by SSRF guard."))
+    return res
+
+
+@router.post("/intake/batch", dependencies=[Depends(_require_loopback)])
+async def ingest_external_content_batch(
+    payload: ContentIntakeBatchIn,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Batch-ingest multi-item link / Instagram DM / bookmark drops into Brain v2."""
+    from app.services.content_intake import default_content_intake_service
+
+    raw_items = [item.model_dump() for item in payload.items]
+    return await default_content_intake_service.ingest_batch(db, raw_items, dry_run=payload.dry_run)
+
+
+@router.get("/intake/recent", dependencies=[Depends(_require_loopback)])
+def list_recent_external_intake(
+    limit: int = Query(default=20, ge=1, le=100),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """List recently ingested external content episodes newest-first."""
+    from app.services.content_intake import default_content_intake_service
+
+    items = default_content_intake_service.list_recent_intake(db, limit=limit)
+    return {"items": items, "count": len(items)}

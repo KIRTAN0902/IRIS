@@ -293,8 +293,10 @@ class IrisAgent:
                             except Exception:
                                 standing_profile = ""
                             brain_context = ""
+                            nudge_badge = ""
                             try:
                                 from app.agent.tools.brain import render_brain_v2_context_pack
+                                from app.services.proactive_briefing import ProactiveBriefingService
 
                                 brain_context = await asyncio.to_thread(
                                     render_brain_v2_context_pack,
@@ -302,10 +304,15 @@ class IrisAgent:
                                     max_chars=1200,
                                     include_preferences=True,
                                 )
+                                nudge_badge = await asyncio.to_thread(
+                                    ProactiveBriefingService().render_unread_nudge_badge,
+                                    db,
+                                )
                             except Exception:
                                 brain_context = ""
+                                nudge_badge = ""
                             combined_knowledge = "\n\n".join(
-                                part for part in (brain_context, knowledge_context) if part
+                                part for part in (brain_context, nudge_badge, knowledge_context) if part
                             )
                             result = await self.harness.run(
                                 provider=provider,
@@ -477,6 +484,37 @@ class IrisAgent:
             except Exception as exc:  # noqa: BLE001
                 logger.debug("brain_capture_skipped error_type=%s", type(exc).__name__)
                 db.rollback()
+        # 11. Lightweight fire-and-forget turn & tool telemetry (never leaks prompts/secrets)
+        try:
+            from app.services.telemetry import default_telemetry_service
+
+            turn_latency_ms = round((time.monotonic() - turn_started) * 1000.0, 2) if "turn_started" in locals() else 0.0
+            schema_cnt = len(self.registry.select_tools_for_intent(user_message, max_tools=25))
+            await asyncio.to_thread(
+                default_telemetry_service.record_event,
+                db,
+                event_type="voice_turn" if voice else "chat_turn",
+                name=source,
+                latency_ms=turn_latency_ms,
+                success=True,
+                tool_schema_count=schema_cnt,
+                meta={"source": source, "count": len(actions_executed)},
+            )
+            for act in actions_executed:
+                await asyncio.to_thread(
+                    default_telemetry_service.record_event,
+                    db,
+                    event_type="tool_call",
+                    name=str(act.get("tool_name") or "unknown"),
+                    latency_ms=float(act.get("latency_ms") or 0.0),
+                    success=bool(act.get("success", True)),
+                    meta={
+                        "tool_name": str(act.get("tool_name") or "unknown"),
+                        **({"error_type": "tool_error"} if not act.get("success", True) else {}),
+                    },
+                )
+        except Exception:
+            pass
         return out, conversation
 
     async def remember_turn(self, db: Session, user: User, message_id: int) -> list[dict[str, Any]]:

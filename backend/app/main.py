@@ -116,8 +116,23 @@ async def lifespan(app: FastAPI):
             )
         knowledge_task = asyncio.create_task(worker_loop(knowledge_stop))
 
+    autonomy_stop = asyncio.Event()
+    autonomy_task = None
+    if (
+        settings.enable_autonomy_daemon
+        and "PYTEST_CURRENT_TEST" not in _os.environ
+        and _os.getenv("TESTING", "").strip().lower() not in ("1", "true", "yes")
+    ):
+        from app.services.autonomy_daemon import run_autonomy_daemon
+
+        autonomy_task = asyncio.create_task(run_autonomy_daemon(autonomy_stop))
+
     yield
 
+    if autonomy_task is not None:
+        autonomy_stop.set()
+        autonomy_task.cancel()
+        await asyncio.gather(autonomy_task, return_exceptions=True)
     if app_registry_task is not None and not app_registry_task.done():
         app_registry_task.cancel()
         await asyncio.gather(app_registry_task, return_exceptions=True)

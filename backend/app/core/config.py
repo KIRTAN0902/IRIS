@@ -170,6 +170,13 @@ class Settings(BaseSettings):
     remote_companion_url: str = "https://irisforgecode.dpdns.org"
     iris_companion_secret: str = "iris_colab_secret_2026"
 
+    # --- Wave 3A: Autonomy Daemon (Backup, Sleep Consolidation, Proactive Briefings) ---
+    enable_autonomy_daemon: bool = True
+    autonomy_poll_seconds: float = 300.0
+    autonomy_morning_hour_ist: int = 8
+    autonomy_evening_hour_ist: int = 21
+    autonomy_max_auto_backups: int = 14
+
     # --- Knowledge System ---
     # Automatic, silent capture is on by default. It never asks for approval.
     knowledge_capture_enabled: bool = True

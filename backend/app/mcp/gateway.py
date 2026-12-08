@@ -989,6 +989,24 @@ class BrainGateway:
             nodes_out.append(ser)
 
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        try:
+            from app.services.telemetry import default_telemetry_service
+
+            default_telemetry_service.record_event(
+                db,
+                event_type="gateway_query",
+                name=intent,
+                latency_ms=latency_ms,
+                success=True,
+                meta={
+                    "intent": intent,
+                    "nodes_returned": len(nodes_out),
+                    "withheld_secrets": withheld_secrets,
+                    "vector_backend": vector_backend,
+                },
+            )
+        except Exception:
+            pass
         diagnostics: dict[str, Any] = {
             "strategy_used": strategy_used,
             "latency_ms": latency_ms,

@@ -52,6 +52,8 @@ class UnifiedVoiceBridge:
         self._pending_approvals: dict[str, dict[str, Any]] = {}
         self._autonomous_tasks: dict[str, asyncio.Task[Any]] = {}
         self._loop_factory: Callable[..., AutonomousLaptopLoop] | None = None
+        self._web_research_service: Any | None = None
+        self._reminder_service: Any | None = None
 
     def attach_live_session(self, session: Any) -> None:
         """Attach an active Gemini Live session for mid-session status and approval prompts."""
@@ -495,6 +497,69 @@ class UnifiedVoiceBridge:
         finally:
             db.close()
 
+    async def web_research(
+        self,
+        mode: str = "search",
+        query: str = "",
+        url: str = "",
+        max_results: int = 5,
+    ) -> dict[str, Any]:
+        """Search the live web (mode='search') or read a public webpage (mode='read_url') safely."""
+        from app.services.web_research import default_web_research_service
+
+        svc = self._web_research_service or default_web_research_service
+        db = self.db_factory()
+        try:
+            if (mode or "search").strip().lower() == "read_url":
+                return await svc.read_url(url, db=db)
+            return await svc.search(query, max_results=max_results, db=db)
+        finally:
+            db.close()
+
+    async def manage_reminders(
+        self,
+        action: str = "list",
+        title: str = "",
+        due_at: str = "",
+        in_minutes: int = 0,
+        reminder_id: str = "",
+        minutes: int = 15,
+        recurrence: str = "none",
+        notes: str = "",
+        project_slug: str = "",
+    ) -> dict[str, Any]:
+        """Create, list, snooze, complete, or cancel timezone-aware reminders (Asia/Kolkata default)."""
+        from app.services.reminders import default_reminder_service
+
+        svc = self._reminder_service or default_reminder_service
+        act = (action or "list").strip().lower()
+
+        def _run_sync() -> dict[str, Any]:
+            db = self.db_factory()
+            try:
+                if act == "create":
+                    return svc.create_reminder(
+                        db,
+                        title=title,
+                        due_at=due_at or None,
+                        in_minutes=in_minutes if in_minutes > 0 else None,
+                        notes=notes,
+                        recurrence=recurrence or "none",
+                        project_slug=project_slug or None,
+                    )
+                if act == "snooze":
+                    return svc.snooze_reminder(db, reminder_id, minutes=minutes, until=due_at or None)
+                if act == "complete":
+                    return svc.complete_reminder(db, reminder_id)
+                if act == "cancel":
+                    return svc.cancel_reminder(db, reminder_id)
+                items = svc.list_reminders(db)
+                return {"reminders": items, "count": len(items)}
+            finally:
+                db.close()
+
+        return await asyncio.to_thread(_run_sync)
+
     # --- Tool Registration for LiveConnectConfig -----------------------------
 
     NON_BLOCKING_TOOLS: frozenset[str] = frozenset({
@@ -507,6 +572,8 @@ class UnifiedVoiceBridge:
         "inspect_current_screen",
         "approve_secret_share",
         "ingest_clipboard_handoff",
+        "web_research",
+        "manage_reminders",
     })
 
     def get_callable_tools(self) -> list[Callable[..., Any]]:
@@ -525,6 +592,8 @@ class UnifiedVoiceBridge:
             self.execute_iris_command,
             self.approve_secret_share,
             self.ingest_clipboard_handoff,
+            self.web_research,
+            self.manage_reminders,
         ]
 
     def get_live_tools(self, client: Any = None) -> list[Any]:
@@ -570,6 +639,8 @@ class UnifiedVoiceBridge:
             "query_screen_followup": self.query_screen_followup,
             "approve_secret_share": self.approve_secret_share,
             "ingest_clipboard_handoff": self.ingest_clipboard_handoff,
+            "web_research": self.web_research,
+            "manage_reminders": self.manage_reminders,
             # Legacy aliases
             "launch_laptop_app": self.launch_laptop_app,
             "launch_mobile_app": self.launch_mobile_app,
