@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError } from "@/api/client";
 import { voiceApi, type VoiceStatus } from "@/api/endpoints";
 import { launchPhoneApp } from "@/lib/appLauncher";
+import { playMicReady, playQuotaNotice, playToolPulse } from "@/features/home/earcons";
 
 /**
  * Hands-free voice conversation: listen → transcribe → ask IRIS → speak → listen.
@@ -206,11 +207,13 @@ interface VoiceTurnTrace {
   voice_name?: string | null;
   mic_chunk_ms?: number | null;
   vad_silence_wait_ms?: number | null;
+  vad_to_audio_end_ms?: number | null;
   stt_ms?: number | null;
   llm_ms?: number | null;
   ws_connect_ms?: number | null;
   context_load_ms?: number | null;
   gemini_connect_ms?: number | null;
+  audio_end_to_first_audio_ms?: number | null;
   audio_end_to_first_chunk_ms?: number | null;
   speech_end_to_first_audio_rx_ms?: number | null;
   rx_to_speaker_play_ms?: number | null;
@@ -243,6 +246,7 @@ interface Session {
   analyser: AnalyserNode | null;
   stream: MediaStream | null;
   processor?: AudioNode | null;
+  playbackNode?: AudioWorkletNode | null;
   muteGain?: GainNode | null;
   workletUrl?: string | null;
   /** Latest microphone loudness (RMS) while recording. */
@@ -324,6 +328,8 @@ export function useVoiceConversation(
       s.ws = null;
     }
     s.processor?.disconnect();
+    s.playbackNode?.disconnect();
+    s.playbackNode = null;
     s.muteGain?.disconnect();
     if (s.workletUrl) {
       URL.revokeObjectURL(s.workletUrl);
@@ -728,14 +734,50 @@ export function useVoiceConversation(
       s.ws = ws;
 
       const activeSources: AudioBufferSourceNode[] = [];
+      let playbackNode: AudioWorkletNode | null = null;
+      let workletPlaying = false;
+      let pendingTurnComplete = false;
+      let quotaEarconPlayed = false;
       let playHead = s.ctx ? s.ctx.currentTime + 0.018 : 0;
       let pendingBytes: Uint8Array | null = null;
       let completionTimeout: number | null = null;
+
+      const isPlaybackActive = () => workletPlaying || activeSources.length > 0;
+
+      const finishTurnAfterPlayback = () => {
+        if (pendingHandsfreeEnter) {
+          // Single confirmation finished playing: close Live WS cleanly & hand off to headless Handsfree VAD
+          pendingHandsfreeEnter = false;
+          end();
+          onHandsfreeActivatedRef.current?.();
+          return;
+        }
+        if (s.active) {
+          // V-05: Keep UI in thinking phase if background tool/reasoning is still IN_PROGRESS
+          if (interactionStatus !== "IDLE") {
+            turnCompleteAwaitingIdle = true;
+            setPhase("thinking");
+          } else {
+            turnCompleteAwaitingIdle = false;
+            setPhase("listening");
+            setSaid("");
+          }
+        }
+      };
 
       const stopPlayback = () => {
         if (completionTimeout) {
           window.clearTimeout(completionTimeout);
           completionTimeout = null;
+        }
+        pendingTurnComplete = false;
+        workletPlaying = false;
+        if (playbackNode) {
+          try {
+            playbackNode.port.postMessage({ type: "flush" });
+          } catch {
+            /* worklet already closed */
+          }
         }
         activeSources.forEach((src) => {
           try {
@@ -779,6 +821,26 @@ export function useVoiceConversation(
         if (!even) return;
 
         const pcm = new Int16Array(bytes.slice(0, even).buffer);
+
+        // V-11: Zero-jitter AudioWorklet ring-buffer playback (transferable Int16Array, 0 ms barge-in flush)
+        if (playbackNode) {
+          if (turnRxToPlayMs === null) {
+            turnRxToPlayMs = 0;
+          }
+          workletPlaying = true;
+          try {
+            playbackNode.port.postMessage(
+              { type: "push", samples: pcm, sampleRate: rate },
+              [pcm.buffer],
+            );
+            return;
+          } catch {
+            workletPlaying = false;
+            playbackNode = null;
+            s.playbackNode = null;
+          }
+        }
+
         const buffer = ctx.createBuffer(1, pcm.length, rate);
         const channel = buffer.getChannelData(0);
         for (let i = 0; i < pcm.length; i++) channel[i] = pcm[i] / 32768;
@@ -850,7 +912,7 @@ export function useVoiceConversation(
 
               // V-09: Continuous AEC-cleaned PCM streaming during playback so Gemini's native
               // START_OF_ACTIVITY_INTERRUPTS fires immediately, paired with a local barge-in flush.
-              if (activeSources.length > 0) {
+              if (isPlaybackActive()) {
                 const echoGate = Math.max(0.035, s.floor * 2.8);
                 if (rms > echoGate) {
                   ws.send(pcmBuffer);
@@ -892,7 +954,7 @@ export function useVoiceConversation(
                       lastVadCutoffMs = Math.round(silenceMs);
                       silenceMs = 0;
                       droppingStaleAudio = false;
-                      ws.send(JSON.stringify({ type: "audio_stream_end" }));
+                      ws.send(JSON.stringify({ type: "audio_stream_end", vad_to_audio_end_ms: lastVadCutoffMs }));
                     }
                   } else {
                     // Idle silence: do NOT stream dead PCM frames; keep tiny pre-roll ring buffer
@@ -906,6 +968,44 @@ export function useVoiceConversation(
             };
 
             if (ctx.audioWorklet && typeof AudioWorkletNode !== "undefined") {
+              // V-11: Initialize zero-jitter PCM ring-buffer playback worklet (clean fallback to AudioBufferSourceNode)
+              try {
+                await ctx.audioWorklet.addModule("/pcm-playback-worklet.js");
+                if (s.active && ws.readyState === WebSocket.OPEN) {
+                  const pNode = new AudioWorkletNode(ctx, "iris-pcm-playback", {
+                    numberOfInputs: 0,
+                    numberOfOutputs: 1,
+                    outputChannelCount: [1],
+                    processorOptions: { inputSampleRate: 24000, bufferSeconds: 16 },
+                  });
+                  pNode.port.onmessage = (ev: MessageEvent<{ type?: string }>) => {
+                    if (ev.data?.type === "drained") {
+                      workletPlaying = false;
+                      if (pendingTurnComplete) {
+                        pendingTurnComplete = false;
+                        if (completionTimeout) {
+                          window.clearTimeout(completionTimeout);
+                          completionTimeout = null;
+                        }
+                        finishTurnAfterPlayback();
+                      } else if (turnCompleteAwaitingIdle && interactionStatus === "IDLE" && s.active) {
+                        turnCompleteAwaitingIdle = false;
+                        setPhase("listening");
+                        setSaid("");
+                      } else if (s.active && interactionStatus !== "IDLE") {
+                        setPhase("thinking");
+                      }
+                    }
+                  };
+                  pNode.connect(ctx.destination);
+                  playbackNode = pNode;
+                  s.playbackNode = pNode;
+                }
+              } catch (playbackErr) {
+                console.warn("[IRIS Voice] AudioWorklet playback unavailable; falling back to AudioBufferSourceNode:", playbackErr);
+                playbackNode = null;
+              }
+
               const workletBlob = new Blob([PCM16_WORKLET_CODE], { type: "application/javascript" });
               const workletUrl = URL.createObjectURL(workletBlob);
               s.workletUrl = workletUrl;
@@ -981,6 +1081,7 @@ export function useVoiceConversation(
                 s.live = true;
                 setEngineMode("LIVE");
                 setPhase("listening");
+                playMicReady(s.ctx);
                 console.info(`[IRIS Voice] Connected to Gemini Live model=${data.model} voice=${data.voice} input_rate=${data.input_rate || LIVE_INPUT_SAMPLE_RATE}`);
                 resolve(true);
               }
@@ -1039,6 +1140,10 @@ export function useVoiceConversation(
               const retryAfterS = typeof data.retry_after_s === "number" ? data.retry_after_s : null;
               if (st === "quota_exhausted" || st === "rate_limited") {
                 s.quotaHalted = true;
+                if (!quotaEarconPlayed) {
+                  quotaEarconPlayed = true;
+                  playQuotaNotice();
+                }
                 setVoiceNotice({
                   status: st,
                   message:
@@ -1065,14 +1170,18 @@ export function useVoiceConversation(
               }
             } else if (data.type === "interaction_status") {
               const norm = String(data.status || "IDLE").toUpperCase();
+              const prevStatus = interactionStatus;
               if (norm === "IN_PROGRESS" || norm === "REQUIRES_ACTION") {
                 interactionStatus = norm;
-                if (activeSources.length === 0 && s.active) {
+                if (norm === "IN_PROGRESS" && prevStatus !== "IN_PROGRESS") {
+                  playToolPulse(s.ctx);
+                }
+                if (!isPlaybackActive() && s.active) {
                   setPhase("thinking");
                 }
               } else {
                 interactionStatus = "IDLE";
-                if (turnCompleteAwaitingIdle && activeSources.length === 0 && s.active) {
+                if (turnCompleteAwaitingIdle && !isPlaybackActive() && s.active) {
                   turnCompleteAwaitingIdle = false;
                   setPhase("listening");
                   setSaid("");
@@ -1093,9 +1202,14 @@ export function useVoiceConversation(
                 voice_name: (bm.voice_name as string | undefined) ?? null,
                 mic_chunk_ms: latestMicChunkMs,
                 vad_silence_wait_ms: lastVadCutoffMs,
+                vad_to_audio_end_ms: (bm.vad_to_audio_end_ms as number | undefined) ?? lastVadCutoffMs,
                 ws_connect_ms: (bm.ws_connect_ms as number | undefined) ?? null,
                 context_load_ms: (bm.context_load_ms as number | undefined) ?? null,
                 gemini_connect_ms: (bm.gemini_connect_ms as number | undefined) ?? null,
+                audio_end_to_first_audio_ms:
+                  (bm.audio_end_to_first_audio_ms as number | undefined) ??
+                  (bm.audio_end_to_first_chunk_ms as number | undefined) ??
+                  null,
                 audio_end_to_first_chunk_ms: (bm.audio_end_to_first_chunk_ms as number | undefined) ?? null,
                 speech_end_to_first_audio_rx_ms: rxLatency,
                 rx_to_speaker_play_ms: rxToPlay,
@@ -1108,27 +1222,24 @@ export function useVoiceConversation(
               turnFirstAudioRxLatencyMs = null;
               turnRxToPlayMs = null;
               lastBackendMetrics = null;
-              const delay = Math.max(0, (playHead - (s.ctx?.currentTime ?? 0)) * 1000) + 120;
-              completionTimeout = window.setTimeout(() => {
-                if (pendingHandsfreeEnter) {
-                  // Single confirmation finished playing: close Live WS cleanly & hand off to headless Handsfree VAD
-                  pendingHandsfreeEnter = false;
-                  end();
-                  onHandsfreeActivatedRef.current?.();
-                  return;
+              if (playbackNode) {
+                if (workletPlaying) {
+                  pendingTurnComplete = true;
+                  if (completionTimeout) window.clearTimeout(completionTimeout);
+                  completionTimeout = window.setTimeout(() => {
+                    if (pendingTurnComplete) {
+                      pendingTurnComplete = false;
+                      workletPlaying = false;
+                      finishTurnAfterPlayback();
+                    }
+                  }, 12_000);
+                } else {
+                  finishTurnAfterPlayback();
                 }
-                if (s.active) {
-                  // V-05: Keep UI in thinking phase if background tool/reasoning is still IN_PROGRESS
-                  if (interactionStatus !== "IDLE") {
-                    turnCompleteAwaitingIdle = true;
-                    setPhase("thinking");
-                  } else {
-                    turnCompleteAwaitingIdle = false;
-                    setPhase("listening");
-                    setSaid("");
-                  }
-                }
-              }, delay);
+              } else {
+                const delay = Math.max(0, (playHead - (s.ctx?.currentTime ?? 0)) * 1000) + 120;
+                completionTimeout = window.setTimeout(finishTurnAfterPlayback, delay);
+              }
             } else if (data.type === "interrupted") {
               droppingStaleAudio = false;
               turnCompleteAwaitingIdle = false;
@@ -1162,6 +1273,10 @@ export function useVoiceConversation(
         // V-02: Never fall back to converse() / Kokoro / browser TTS on quota exhaustion or rate limit
         if (s.quotaHalted || ev.code === 4402 || ev.code === 4429) {
           s.quotaHalted = true;
+          if (!quotaEarconPlayed) {
+            quotaEarconPlayed = true;
+            playQuotaNotice();
+          }
           if (ev.code === 4402) {
             setVoiceNotice((prev) =>
               prev ?? {
@@ -1196,6 +1311,8 @@ export function useVoiceConversation(
           s.live = false;
           setEngineMode(s.ttsServer ? "STREAM_TTS" : "BROWSER");
           s.processor?.disconnect();
+          s.playbackNode?.disconnect();
+          s.playbackNode = null;
           s.muteGain?.disconnect();
           s.processor = null;
           s.muteGain = null;

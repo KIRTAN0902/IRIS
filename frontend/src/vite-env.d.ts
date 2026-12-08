@@ -9,6 +9,8 @@ interface IrisDesktopBridge {
   openExternal: (url: string) => void;
   selectProjectDirectory?: () => Promise<string | null>;
   onOpenAgyDrawer?: (callback: () => void) => () => void;
+  onVoiceToggle?: (callback: () => void) => () => void;
+  onMorningBriefing?: (callback: () => void) => () => void;
   showHandsfreeOverlay?: () => void;
   setHandsfreeOverlayState?: (state: "listening" | "speaking" | "executing" | "approval") => void;
   hideHandsfreeOverlay?: () => void;

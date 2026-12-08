@@ -52,6 +52,11 @@ _SAFE_META_KEYS: frozenset[str] = frozenset({
     "dry_run",
     "orphans_archived",
     "fts_repaired",
+    "mode",
+    "tpm_used",
+    "vad_to_audio_end_ms",
+    "audio_end_to_first_audio_ms",
+    "tool_call_ms",
 })
 
 _RETENTION_DAYS = 30
@@ -173,6 +178,10 @@ class TelemetryService:
         since_iso = (ts - timedelta(hours=max(1, int(window_hours)))).isoformat()
 
         chat_latencies: list[float] = []
+        voice_latencies: list[float] = []
+        voice_vad_ms: list[float] = []
+        voice_ttfa_ms: list[float] = []
+        voice_tool_ms: list[float] = []
         schema_counts: list[int] = []
         intent_latencies: dict[str, list[float]] = defaultdict(list)
         tool_total = 0
@@ -183,18 +192,36 @@ class TelemetryService:
         if _table_exists(db, "iris_telemetry_events"):
             rows = db.execute(
                 text(
-                    "SELECT event_type, name, latency_ms, success, tool_schema_count "
+                    "SELECT event_type, name, latency_ms, success, tool_schema_count, meta_json "
                     "FROM iris_telemetry_events WHERE created_at >= :since"
                 ),
                 {"since": since_iso},
             ).fetchall()
             total_events = len(rows)
-            for et, nm, lat, ok, tsc in rows:
+            for et, nm, lat, ok, tsc, mj in rows:
                 lat_f = float(lat or 0.0)
                 if et == "chat_turn":
                     chat_latencies.append(lat_f)
                     if tsc is not None:
                         schema_counts.append(int(tsc))
+                elif et == "voice_turn":
+                    voice_latencies.append(lat_f)
+                    try:
+                        meta = json.loads(mj) if mj else {}
+                    except Exception:
+                        meta = {}
+                    if isinstance(meta, dict):
+                        vad_val = meta.get("vad_to_audio_end_ms")
+                        if isinstance(vad_val, (int, float)):
+                            voice_vad_ms.append(float(vad_val))
+                        ttfa_val = meta.get("audio_end_to_first_audio_ms")
+                        if isinstance(ttfa_val, (int, float)):
+                            voice_ttfa_ms.append(float(ttfa_val))
+                        else:
+                            voice_ttfa_ms.append(lat_f)
+                        tc_val = meta.get("tool_call_ms")
+                        if isinstance(tc_val, (int, float)):
+                            voice_tool_ms.append(float(tc_val))
                 elif et == "gateway_query":
                     intent_latencies[str(nm)].append(lat_f)
                 elif et == "tool_call":
@@ -223,6 +250,16 @@ class TelemetryService:
                 "p50_ms": _percentile(chat_latencies, 50),
                 "p95_ms": _percentile(chat_latencies, 95),
                 "avg_tool_schemas": round(sum(schema_counts) / len(schema_counts), 1) if schema_counts else 0.0,
+            },
+            "voice_turns": {
+                "count": len(voice_latencies),
+                "p50_ms": _percentile(voice_latencies, 50),
+                "p95_ms": _percentile(voice_latencies, 95),
+                "vad_to_audio_end_p50_ms": _percentile(voice_vad_ms, 50),
+                "audio_end_to_first_audio_p50_ms": _percentile(voice_ttfa_ms, 50),
+                "audio_end_to_first_audio_p95_ms": _percentile(voice_ttfa_ms, 95),
+                "tool_call_p50_ms": _percentile(voice_tool_ms, 50),
+                "tool_call_p95_ms": _percentile(voice_tool_ms, 95),
             },
             "gateway_intents": {
                 intent: {

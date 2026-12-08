@@ -422,6 +422,8 @@ export function VoiceSessionProvider({ children }: { children: ReactNode }) {
   voiceStartRef.current = voice.start;
   const voiceEndRef = useRef(voice.end);
   voiceEndRef.current = voice.end;
+  const voiceTapRef = useRef(voice.tap);
+  voiceTapRef.current = voice.tap;
   const voicePhaseRef = useRef(voice.phase);
   voicePhaseRef.current = voice.phase;
 
@@ -606,6 +608,29 @@ export function VoiceSessionProvider({ children }: { children: ReactNode }) {
       }
     };
   }, [watchHandsfreeTask]);
+
+  // Electron desktop IPC: Alt+V global voice toggle & tray Morning Briefing trigger (safe no-op in browser)
+  useEffect(() => {
+    const desktop = window.irisDesktop;
+    if (!desktop) return;
+
+    const unsubToggle = desktop.onVoiceToggle?.(() => {
+      if (voicePhaseRef.current === "off") {
+        void voiceStartRef.current();
+      } else {
+        voiceEndRef.current();
+      }
+    });
+
+    const unsubBriefing = desktop.onMorningBriefing?.(() => {
+      void voiceStartRef.current("Give me my morning briefing.");
+    });
+
+    return () => {
+      unsubToggle?.();
+      unsubBriefing?.();
+    };
+  }, []);
 
   // Keep backend wake-word state aligned with frontend voice lifecycle
   useEffect(() => {

@@ -272,15 +272,18 @@ class UnifiedVoiceBridge:
 
     # --- Core Universal & Brain v2 Voice Capabilities ------------------------
 
-    async def get_today_overview(self) -> str:
-        """Get today's current schedule block, top pending tasks, upcoming reminders, and unread briefing in one fast call."""
+    async def get_today_overview(self, include_briefing: bool = True) -> str:
+        """Get today's schedule, top pending tasks, reminders, unclaimed handoffs, and morning briefing in one fast call."""
         def _run_sync() -> str:
             from app.intelligence.situation import build_situation
+            from app.mcp.policy import ContextPolicyEngine
             from app.models.enums import TaskStatus
+            from app.models.knowledge_brain import KBNode
             from app.models.task import Task
             from app.services.reminders import default_reminder_service
 
             parts: list[str] = []
+            policy = ContextPolicyEngine()
             with self.db_factory() as db:
                 try:
                     sit = build_situation(db, self.user)
@@ -324,15 +327,52 @@ class UnifiedVoiceBridge:
                     pass
 
                 try:
-                    from app.services.proactive_briefing import ProactiveBriefingService
-
-                    badge = ProactiveBriefingService().render_unread_nudge_badge(db)
-                    if badge:
-                        parts.append(badge.splitlines()[0][:100])
+                    pending_handoffs = (
+                        db.query(KBNode)
+                        .filter(
+                            KBNode.node_type == "handoff",
+                            KBNode.status == "pending",
+                            KBNode.sensitivity != "secret",
+                        )
+                        .order_by(KBNode.created_at.asc())
+                        .limit(3)
+                        .all()
+                    )
+                    if pending_handoffs:
+                        ho_titles = ", ".join(str(h.title or "Handoff").strip()[:60] for h in pending_handoffs)
+                        parts.append(f"Unclaimed handoffs ({len(pending_handoffs)}): {ho_titles}")
                 except Exception:
                     pass
 
-            return format_voice_tool_result(". ".join(parts) if parts else "Your schedule and task list are clear.", max_chars=400)
+                if include_briefing:
+                    try:
+                        from app.services.proactive_briefing import ProactiveBriefingService
+
+                        briefing = ProactiveBriefingService(policy=policy).generate_briefing(db, kind="morning")
+                        payload = briefing.get("payload") if isinstance(briefing, dict) else None
+                        if isinstance(payload, dict):
+                            active_projs = payload.get("active_projects") or []
+                            if active_projs:
+                                p_names = ", ".join(
+                                    str(p.get("title") if isinstance(p, dict) else p).strip()[:40]
+                                    for p in active_projs[:3]
+                                    if p
+                                )
+                                if p_names:
+                                    parts.append(f"Active projects: {p_names}")
+                            overdue = payload.get("overdue_tasks") or []
+                            if overdue:
+                                parts.append(f"{len(overdue)} overdue task" + ("s" if len(overdue) != 1 else ""))
+                        elif isinstance(briefing, dict) and briefing.get("body"):
+                            first_line = str(briefing["body"]).splitlines()[0][:120]
+                            if first_line:
+                                parts.append(first_line)
+                    except Exception:
+                        pass
+
+            raw_summary = ". ".join(parts) if parts else "Your schedule and task list are clear."
+            scrubbed, _ = policy.scrub_outbound_payload(raw_summary)
+            return format_voice_tool_result(str(scrubbed), max_chars=550)
 
         return await asyncio.to_thread(_run_sync)
 

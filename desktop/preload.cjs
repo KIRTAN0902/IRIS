@@ -35,4 +35,14 @@ contextBridge.exposeInMainWorld('irisDesktop', {
     ipcRenderer.on('open-agy-drawer', handler);
     return () => ipcRenderer.removeListener('open-agy-drawer', handler);
   },
+  onVoiceToggle: (callback) => {
+    const handler = () => callback();
+    ipcRenderer.on('iris:voice-toggle', handler);
+    return () => ipcRenderer.removeListener('iris:voice-toggle', handler);
+  },
+  onMorningBriefing: (callback) => {
+    const handler = () => callback();
+    ipcRenderer.on('iris:voice-morning-briefing', handler);
+    return () => ipcRenderer.removeListener('iris:voice-morning-briefing', handler);
+  },
 });

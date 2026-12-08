@@ -609,6 +609,17 @@ function createTray() {
         if (mainWindow) mainWindow.hide();
       },
     },
+    {
+      label: 'Morning Briefing (Voice)',
+      type: 'normal',
+      click: () => {
+        showWindow();
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('iris:voice-morning-briefing');
+        }
+        log('Tray: triggered Morning Briefing (Voice)');
+      },
+    },
     { type: 'separator' },
     {
       label: '🚨 EMERGENCY KILL-SWITCH (Ctrl+Alt+K)',
@@ -955,6 +966,26 @@ app.whenReady().then(() => {
     if (mainWindow) mainWindow.webContents.send('open-agy-drawer');
     log('Alt+G: requested Antigravity drawer');
   });
+
+  // Global JARVIS Live Voice toggle (Alt+V)
+  try {
+    const voiceToggleRegistered = globalShortcut.register('Alt+V', () => {
+      if (overlayWindow && !overlayWindow.isDestroyed() && overlayWindow.isVisible()) {
+        applyOverlayState('listening');
+      } else {
+        showWindow();
+      }
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('iris:voice-toggle');
+      }
+      log('Alt+V: toggled live voice');
+    });
+    if (!voiceToggleRegistered) {
+      log('Warning: Alt+V global shortcut could not be registered (already in use).');
+    }
+  } catch (err) {
+    log(`Warning: Alt+V global shortcut registration failed: ${err?.message || err}`);
+  }
 
   // Emergency Kill-Switch global shortcuts (model-independent hard stop)
   globalShortcut.register('CommandOrControl+Alt+K', () => {

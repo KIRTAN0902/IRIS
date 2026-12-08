@@ -553,9 +553,12 @@ def schedule_voice_telemetry(
     tool_schema_count: int,
     tpm_used: int,
     pending_tasks: set[asyncio.Task[Any]],
+    vad_to_audio_end_ms: float | None = None,
+    audio_end_to_first_audio_ms: float | None = None,
+    tool_call_ms: float | None = None,
     db_factory: Any = None,
 ) -> asyncio.Task[Any] | None:
-    """Record non-blocking voice_turn telemetry via TelemetryService."""
+    """Record non-blocking 3-point voice_turn latency telemetry via TelemetryService."""
 
     def _record_sync() -> None:
         from app.core.database import SessionLocal
@@ -564,6 +567,16 @@ def schedule_voice_telemetry(
         factory = db_factory or SessionLocal
         db = factory()
         try:
+            meta: dict[str, Any] = {
+                "mode": "LIVE_WS",
+                "tpm_used": int(tpm_used),
+            }
+            if vad_to_audio_end_ms is not None:
+                meta["vad_to_audio_end_ms"] = round(max(0.0, float(vad_to_audio_end_ms)), 1)
+            if audio_end_to_first_audio_ms is not None:
+                meta["audio_end_to_first_audio_ms"] = round(max(0.0, float(audio_end_to_first_audio_ms)), 1)
+            if tool_call_ms is not None:
+                meta["tool_call_ms"] = round(max(0.0, float(tool_call_ms)), 1)
             default_telemetry_service.record_event(
                 db,
                 event_type="voice_turn",
@@ -573,7 +586,7 @@ def schedule_voice_telemetry(
                 tokens_in=tokens_in,
                 tokens_out=tokens_out,
                 tool_schema_count=tool_schema_count,
-                meta={"mode": "LIVE_WS", "tpm_used": tpm_used},
+                meta=meta,
             )
         except Exception:
             pass
@@ -832,6 +845,7 @@ async def voice_live_websocket(
         turn_trace: dict[str, float | int | None] = {
             "last_input_ts": None,
             "first_chunk_ts": None,
+            "vad_to_audio_end_ms": None,
             "tool_call_ms": 0.0,
             "pcm_bytes_out": 0,
             "turn_num": 0,
@@ -1014,12 +1028,13 @@ async def voice_live_websocket(
                                 await session.send_realtime_input(
                                     audio=types.Blob(data=raw, mime_type=f"audio/pcm;rate={rate}")
                                 )
-                            elif p_type == "text":
+                            elif p_type in ("text", "text_input"):
                                 text = payload.get("text", "").strip()
                                 if text:
                                     barge_in_state["drop_stale_audio"] = False
                                     turn_trace["last_input_ts"] = _time.perf_counter()
                                     turn_trace["first_chunk_ts"] = None
+                                    turn_trace["vad_to_audio_end_ms"] = None
                                     turn_trace["tool_call_ms"] = 0.0
                                     turn_trace["pcm_bytes_out"] = 0
                                     await session.send_client_content(
@@ -1029,6 +1044,9 @@ async def voice_live_websocket(
                             elif p_type == "audio_stream_end":
                                 barge_in_state["drop_stale_audio"] = False
                                 turn_trace["last_input_ts"] = _time.perf_counter()
+                                raw_vad = payload.get("vad_to_audio_end_ms")
+                                if isinstance(raw_vad, (int, float)) and raw_vad >= 0:
+                                    turn_trace["vad_to_audio_end_ms"] = round(float(raw_vad), 1)
                                 if getattr(settings, "ai_live_smart_vision", False):
                                     try:
                                         await _maybe_send_live_vision_frame(
@@ -1182,6 +1200,8 @@ async def voice_live_websocket(
                             last_in = turn_trace["last_input_ts"]
                             ttfa_ms = round((first_ts - last_in) * 1000.0, 1) if (first_ts and last_in) else None
                             stream_ms = round((now_ts - first_ts) * 1000.0, 1) if first_ts else None
+                            vad_ms = turn_trace.get("vad_to_audio_end_ms")
+                            tool_ms = round(float(turn_trace.get("tool_call_ms") or 0.0), 1)
                             tpm_now, _ = tpm_tracker.add(0)
                             metrics = {
                                 "type": "latency_metrics",
@@ -1192,27 +1212,30 @@ async def voice_live_websocket(
                                 "ws_connect_ms": ws_connect_ms,
                                 "context_load_ms": context_load_ms,
                                 "gemini_connect_ms": gemini_connect_ms,
+                                "vad_to_audio_end_ms": vad_ms,
+                                "audio_end_to_first_audio_ms": ttfa_ms,
                                 "audio_end_to_first_chunk_ms": ttfa_ms,
                                 "first_chunk_to_turn_complete_ms": stream_ms,
-                                "tool_call_ms": round(float(turn_trace.get("tool_call_ms") or 0.0), 1),
+                                "tool_call_ms": tool_ms,
                                 "pcm_bytes_out": int(turn_trace.get("pcm_bytes_out") or 0),
                                 "tpm_used": tpm_now,
                                 "tpm_limit": tpm_tracker.limit,
                             }
                             logger.info(
-                                "[VOICE_TRACE] mode=LIVE_WS event=turn_complete turn=%s model=%s voice_name=%s audio_end_to_first_chunk_ms=%s first_chunk_to_turn_complete_ms=%s tool_call_ms=%s pcm_bytes_out=%s tpm_used=%s",
+                                "[VOICE_TRACE] mode=LIVE_WS event=turn_complete turn=%s model=%s voice_name=%s vad_to_audio_end_ms=%s audio_end_to_first_audio_ms=%s first_chunk_to_turn_complete_ms=%s tool_call_ms=%s pcm_bytes_out=%s tpm_used=%s",
                                 metrics["turn"],
                                 model_name,
                                 voice_name,
+                                vad_ms,
                                 ttfa_ms,
                                 stream_ms,
-                                metrics["tool_call_ms"],
+                                tool_ms,
                                 metrics["pcm_bytes_out"],
                                 tpm_now,
                             )
                             await websocket.send_json(metrics)
                             await websocket.send_json({"type": "turn_complete"})
-                            # Non-blocking post-turn Brain v2 ingest, Voice<->Text mirror, and Telemetry
+                            # Non-blocking post-turn Brain v2 ingest, Voice<->Text mirror, and 3-point Telemetry
                             u_turn = " ".join(turn_user_chunks).strip()
                             a_turn = " ".join(turn_assistant_chunks).strip()
                             turn_user_chunks.clear()
@@ -1229,9 +1252,13 @@ async def voice_live_websocket(
                                 tokens_out=turn_trace.get("last_tokens_out"),
                                 tool_schema_count=tool_schema_count,
                                 tpm_used=tpm_now,
+                                vad_to_audio_end_ms=float(vad_ms) if isinstance(vad_ms, (int, float)) else None,
+                                audio_end_to_first_audio_ms=ttfa_ms,
+                                tool_call_ms=tool_ms,
                                 pending_tasks=active_brain_tasks,
                             )
                             turn_trace["first_chunk_ts"] = None
+                            turn_trace["vad_to_audio_end_ms"] = None
                             turn_trace["tool_call_ms"] = 0.0
                             turn_trace["pcm_bytes_out"] = 0
                             turn_trace["last_tokens_in"] = None
