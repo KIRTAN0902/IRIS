@@ -468,9 +468,9 @@ def test_compact_uia_tree_fallback_and_voice_bridge_tool_surface(db: Session, mo
     tool_names = {fn.__name__ for fn in bridge.get_callable_tools()}
     assert "dispatch_autonomous_task" in tool_names
     assert "resolve_pending_approval" in tool_names
-    # Mobile/IRIS-core compatibility retained
-    assert "launch_mobile_app" in tool_names
-    assert "inspect_current_screen" in tool_names
+    # Lean Brain v2 & on-demand vision capabilities exposed on Live tool surface
+    assert "capture_and_explain_screen" in tool_names
+    assert "query_brain" in tool_names
     # Hardcoded Windows laptop tools removed from Live tool declarations
     for forbidden in ("lock_workstation", "lock_laptop", "launch_laptop_app", "get_laptop_status", "open_application", "execute_terminal_command"):
         assert forbidden not in tool_names

@@ -372,11 +372,22 @@ class IrisAgent:
 
         # 5. Deterministic fallback if AI is unavailable or failed
         if response_schema is None:
-            ctx = _ensure_context()
-            response_schema = self._deterministic_fallback(db, user, ctx, user_message)
-            source = "DETERMINISTIC"
-            if not response_schema.missing_information:
-                response_schema.missing_information = "AI provider offline. Local deterministic intelligence engine active."
+            if voice:
+                response_schema = AgentResponseSchema(
+                    thought="AI provider unavailable during voice turn; suppressing deterministic schedule fallback.",
+                    actions=[],
+                    message="Voice AI quota reached or temporarily unavailable — please continue in text chat.",
+                    actions_summary=[],
+                    evidence=[],
+                    missing_information="AI provider unavailable during voice turn.",
+                )
+                source = "VOICE_UNAVAILABLE"
+            else:
+                ctx = _ensure_context()
+                response_schema = self._deterministic_fallback(db, user, ctx, user_message)
+                source = "DETERMINISTIC"
+                if not response_schema.missing_information:
+                    response_schema.missing_information = "AI provider offline. Local deterministic intelligence engine active."
             for action in response_schema.actions:
                 res = await self.registry.execute(
                     name=action.tool_name, db=db, user=user, parameters=action.parameters

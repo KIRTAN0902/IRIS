@@ -346,6 +346,249 @@ def _resolve_live_model_chain() -> list[str]:
     return candidates or ["gemini-4-live", "gemini-3.8-live"]
 
 
+def _classify_live_error(exc: Exception) -> tuple[str, int, str, int | None]:
+    """Classify an upstream Gemini Live error into (status, ws_close_code, message, retry_after_s)."""
+    import re as _re_err
+
+    raw = f"{type(exc).__name__}: {exc}"
+    low = raw.lower()
+    status_code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+
+    retry_after_s: int | None = None
+    m_retry = _re_err.search(r"retry[\s_-]*(?:after|in)?[\s:=]*(\d+)\s*s?", low)
+    if m_retry:
+        try:
+            retry_after_s = max(1, min(120, int(m_retry.group(1))))
+        except ValueError:
+            retry_after_s = None
+
+    is_hard_quota = any(
+        tok in low
+        for tok in (
+            "limit: 0",
+            "daily limit",
+            "free tier quota",
+            "free_tier",
+            "quota exceeded",
+            "billing",
+            "exhausted your quota",
+            "quota_exhausted",
+        )
+    ) or (
+        "resource_exhausted" in low
+        and not any(tok in low for tok in ("per minute", "tpm", "rpm", "burst", "try again"))
+    ) or (
+        status_code == 1008 and any(tok in low for tok in ("quota", "billing", "exhausted"))
+    )
+    if is_hard_quota:
+        return (
+            "quota_exhausted",
+            4402,
+            "Free voice quota reached — continue in text chat.",
+            None,
+        )
+
+    is_rate_limited = (
+        status_code in (429, 1013)
+        or any(
+            tok in low
+            for tok in (
+                "429",
+                "rate limit",
+                "rate_limit",
+                "too many requests",
+                "tpm",
+                "per minute",
+                "1013",
+                "try again later",
+                "resource_exhausted",
+            )
+        )
+    )
+    if is_rate_limited:
+        return (
+            "rate_limited",
+            4429,
+            "Voice rate limit hit — cooling down briefly.",
+            retry_after_s or 15,
+        )
+
+    return ("error", status.WS_1011_INTERNAL_ERROR, str(exc), None)
+
+
+class _RollingTpmTracker:
+    """Tracks rolling 60-second Gemini Live token usage against the 65,000 TPM free ceiling."""
+
+    def __init__(self, *, limit: int = 65_000, window_seconds: float = 60.0) -> None:
+        self.limit = limit
+        self.window_seconds = window_seconds
+        self._samples: list[tuple[float, int]] = []
+        self._warned_this_window = False
+
+    def add(self, tokens: int, now: float | None = None) -> tuple[int, bool]:
+        import time as _t
+
+        ts = now if now is not None else _t.monotonic()
+        if tokens > 0:
+            self._samples.append((ts, int(tokens)))
+        cutoff = ts - self.window_seconds
+        self._samples = [(t, c) for t, c in self._samples if t >= cutoff]
+        total = sum(c for _, c in self._samples)
+        threshold = int(self.limit * 0.85)
+        should_warn = total >= threshold and not self._warned_this_window
+        if total >= threshold:
+            self._warned_this_window = True
+        elif total < int(self.limit * 0.65):
+            self._warned_this_window = False
+        return total, should_warn
+
+
+def _resolve_or_create_voice_conversation_sync(
+    user_id: int,
+    conversation_id: int | None,
+    *,
+    db_factory: Any = None,
+) -> int | None:
+    """Resolve an existing AIConversation or create one for Voice <-> Text continuity."""
+    from app.core.database import SessionLocal
+    from app.models.ai_conversation import AIConversation
+
+    factory = db_factory or SessionLocal
+    db = factory()
+    try:
+        if conversation_id:
+            existing = (
+                db.query(AIConversation)
+                .filter(AIConversation.id == conversation_id, AIConversation.user_id == user_id)
+                .first()
+            )
+            if existing is not None:
+                return int(existing.id)
+        conv = AIConversation(user_id=user_id, title="Voice conversation")
+        db.add(conv)
+        db.commit()
+        db.refresh(conv)
+        return int(conv.id)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("voice_conversation_init_skipped error=%s", type(exc).__name__)
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return None
+    finally:
+        db.close()
+
+
+def schedule_voice_chat_mirror(
+    conversation_id: int | None,
+    user_text: str,
+    assistant_text: str,
+    pending_tasks: set[asyncio.Task[Any]],
+    *,
+    db_factory: Any = None,
+) -> asyncio.Task[Any] | None:
+    """Mirror finalized Live voice turns into AIConversation/AIMessage asynchronously."""
+    u_clean = (user_text or "").strip()
+    a_clean = (assistant_text or "").strip()
+    if not conversation_id or (not u_clean and not a_clean):
+        return None
+
+    def _persist_sync() -> None:
+        from app.core.database import SessionLocal
+        from app.models.ai_conversation import AIConversation, AIMessage
+        from app.models.enums import AIRole
+
+        factory = db_factory or SessionLocal
+        db = factory()
+        try:
+            conv = db.query(AIConversation).filter(AIConversation.id == conversation_id).first()
+            if conv is None:
+                return
+            if u_clean:
+                if conv.title == "Voice conversation":
+                    conv.title = u_clean[:80]
+                db.add(
+                    AIMessage(
+                        conversation_id=conversation_id,
+                        role=AIRole.USER.value,
+                        content=u_clean,
+                        metadata_json={"source": "iris_voice_live"},
+                    )
+                )
+            if a_clean:
+                db.add(
+                    AIMessage(
+                        conversation_id=conversation_id,
+                        role=AIRole.ASSISTANT.value,
+                        content=a_clean,
+                        metadata_json={"source": "iris_voice_live"},
+                    )
+                )
+            db.commit()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("voice_chat_mirror_skipped error=%s", type(exc).__name__)
+            try:
+                db.rollback()
+            except Exception:
+                pass
+        finally:
+            db.close()
+
+    async def _runner() -> None:
+        await asyncio.to_thread(_persist_sync)
+
+    task = asyncio.create_task(_runner())
+    pending_tasks.add(task)
+    task.add_done_callback(pending_tasks.discard)
+    return task
+
+
+def schedule_voice_telemetry(
+    *,
+    model_name: str,
+    latency_ms: float,
+    tokens_in: int | None,
+    tokens_out: int | None,
+    tool_schema_count: int,
+    tpm_used: int,
+    pending_tasks: set[asyncio.Task[Any]],
+    db_factory: Any = None,
+) -> asyncio.Task[Any] | None:
+    """Record non-blocking voice_turn telemetry via TelemetryService."""
+
+    def _record_sync() -> None:
+        from app.core.database import SessionLocal
+        from app.services.telemetry import default_telemetry_service
+
+        factory = db_factory or SessionLocal
+        db = factory()
+        try:
+            default_telemetry_service.record_event(
+                db,
+                event_type="voice_turn",
+                name=model_name,
+                latency_ms=latency_ms,
+                success=True,
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+                tool_schema_count=tool_schema_count,
+                meta={"mode": "LIVE_WS", "tpm_used": tpm_used},
+            )
+        except Exception:
+            pass
+        finally:
+            db.close()
+
+    async def _runner() -> None:
+        await asyncio.to_thread(_record_sync)
+
+    task = asyncio.create_task(_runner())
+    pending_tasks.add(task)
+    task.add_done_callback(pending_tasks.discard)
+    return task
+
+
 def _build_live_connect_config(
     *,
     language: str,
@@ -353,8 +596,9 @@ def _build_live_connect_config(
     system_instruction: str,
     tools_list: list,
     model_name: str | None = None,
+    resumption_handle: str | None = None,
 ):
-    """Build Gemini Live config with Hybrid VAD, sliding-window compression, and session resumption."""
+    """Build Gemini Live config with Hybrid VAD, LOW thinking, 18k->9k compression, and session resumption."""
     from google.genai import types
 
     kwargs: dict = {
@@ -373,33 +617,50 @@ def _build_live_connect_config(
             "silence_duration_ms": 350,
             "prefix_padding_ms": 100,
         }
+        if hasattr(types, "StartSensitivity"):
+            aad_kwargs["start_of_speech_sensitivity"] = types.StartSensitivity.START_SENSITIVITY_HIGH
         if hasattr(types, "EndSensitivity"):
             aad_kwargs["end_of_speech_sensitivity"] = types.EndSensitivity.END_SENSITIVITY_HIGH
-        kwargs["realtime_input_config"] = types.RealtimeInputConfig(
-            automatic_activity_detection=types.AutomaticActivityDetection(**aad_kwargs)
-        )
+        rt_kwargs: dict = {
+            "automatic_activity_detection": types.AutomaticActivityDetection(**aad_kwargs),
+        }
+        if hasattr(types, "ActivityHandling"):
+            rt_kwargs["activity_handling"] = types.ActivityHandling.START_OF_ACTIVITY_INTERRUPTS
+        kwargs["realtime_input_config"] = types.RealtimeInputConfig(**rt_kwargs)
     if hasattr(types, "AudioTranscriptionConfig"):
         kwargs["output_audio_transcription"] = types.AudioTranscriptionConfig()
         kwargs["input_audio_transcription"] = types.AudioTranscriptionConfig()
     if hasattr(types, "ContextWindowCompressionConfig") and hasattr(types, "SlidingWindow"):
         kwargs["context_window_compression"] = types.ContextWindowCompressionConfig(
-            trigger_tokens=24_000,
-            sliding_window=types.SlidingWindow(target_tokens=12_000),
+            trigger_tokens=18_000,
+            sliding_window=types.SlidingWindow(target_tokens=9_000),
         )
     if hasattr(types, "SessionResumptionConfig"):
-        # Note: transparent=True and explicit_vad_signal=True are rejected by
-        # Gemini Developer API (AI Studio) and only supported on Vertex AI.
-        kwargs["session_resumption"] = types.SessionResumptionConfig()
-    # Keep thinking_config omitted by default for lowest TTFA and drop-in turn_complete stability;
-    # only attach thinking_level if explicitly configured via AI_LIVE_THINKING_LEVEL on gemini-4-live.
-    live_tl = (getattr(settings, "ai_live_thinking_level", "") or "").strip().lower()
+        # Note: transparent=True and explicit_vad_signal=True are Vertex-only; omit on AI Studio.
+        sr_kwargs = {"handle": resumption_handle} if resumption_handle else {}
+        kwargs["session_resumption"] = types.SessionResumptionConfig(**sr_kwargs)
+
+    # Default gemini-4-live to LOW thinking with include_thoughts=False for snappy TTFA + tool intelligence.
+    live_tl = (getattr(settings, "ai_live_thinking_level", "low") or "").strip().lower()
     if (
         live_tl
         and model_name
         and "gemini-4-live" in model_name.lower()
         and hasattr(types, "ThinkingConfig")
     ):
-        kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=live_tl)
+        tl_map = {}
+        if hasattr(types, "ThinkingLevel"):
+            tl_map = {
+                "minimal": types.ThinkingLevel.MINIMAL,
+                "low": types.ThinkingLevel.LOW,
+                "medium": types.ThinkingLevel.MEDIUM,
+                "high": types.ThinkingLevel.HIGH,
+            }
+        resolved_tl = tl_map.get(live_tl, live_tl.upper())
+        kwargs["thinking_config"] = types.ThinkingConfig(
+            thinking_level=resolved_tl,
+            include_thoughts=False,
+        )
     return types.LiveConnectConfig(**kwargs)
 
 
@@ -448,7 +709,9 @@ def _load_live_voice_context(*, force_refresh: bool = False) -> tuple[User | Non
             sit = build_situation(db, user)
             situation_text = render_situation(sit, detail="compact")
             pm = build_personal_model(db, user)
-            compact_pm = render_personal_model(pm, detail="compact", include_standing_profile=False)
+            compact_pm = render_personal_model(pm, detail="compact", include_standing_profile=False) or ""
+            if len(compact_pm) > 1200:
+                compact_pm = compact_pm[:1197].rstrip() + "..."
             brain_v2_context = ""
             try:
                 from app.agent.tools.brain import render_brain_v2_context_pack
@@ -465,7 +728,7 @@ def _load_live_voice_context(*, force_refresh: bool = False) -> tuple[User | Non
             try:
                 from app.computer.app_registry import get_top_apps_summary
 
-                top_apps = get_top_apps_summary(limit=25)
+                top_apps = get_top_apps_summary(limit=15)
                 if top_apps:
                     situation_text = f"{situation_text}\n{top_apps}".strip() if situation_text else top_apps
             except Exception:
@@ -521,17 +784,21 @@ async def voice_live_websocket(
         system_instruction = (
             f"{IRIS_CORE_PERSONA.format(user_name=user_name)}\n"
             f"Language: {language_label}. Always reply in clear, natural English (Indian English for en-IN); never switch languages unless asked.\n"
-            "Voice style: Speak naturally using contractions in 1-2 crisp sentences. Never read markdown, bullets, code symbols, or filler. Ground answers in the real context below.\n"
-            "Live Vision: You automatically receive a live snapshot of the user's Windows screen on each voice turn. Answer questions about what is on the screen directly and confidently—never claim you cannot see the screen. If the user says 'Watch my screen' or 'Stop watching', call set_screen_watch(enabled=True|False).\n"
+            "Voice style: Speak naturally using contractions in 1-2 crisp sentences. Never read markdown, bullets, UUIDs, code symbols, or filler. Ground answers in the real context below.\n"
+            "Spoken progress cues: For direct answers or instant tools (launch_app, resolve_pending_approval), reply immediately in 1-2 spoken sentences with zero preamble. "
+            "ONLY when calling a slower or multi-step tool (query_brain, get_today_overview, web_research, capture_and_explain_screen, execute_action_batch, dispatch_autonomous_task), "
+            "speak one 3-5 word progress cue (e.g. 'Checking your schedule...', 'Looking at your screen...') while the tool runs asynchronously.\n"
             "Tool rules:\n"
-            "- If the user asks to activate/enable/turn on or deactivate/exit/stop Handsfree Mode -> ALWAYS call set_handsfree_mode(enabled=True|False) and reply ONLY with the exact confirmation sentence returned.\n"
-            "- Single app launch (e.g. 'open YouTube', 'open Notepad', 'open VS Code') -> ALWAYS call launch_app(app_name) directly (<200ms). Prefer native installed apps/PWAs listed below over browser URLs.\n"
-            "- Deterministic multi-step open+type or open+snap sequences (e.g. 'open Notepad and type hello') -> ALWAYS call execute_action_batch(actions) in ONE tool call (launch_app -> wait_for_window -> focus_window -> type_text / hotkey) instead of slow multi-turn loops.\n"
-            "- Complex or open-ended Windows laptop/desktop/browser/file work -> call dispatch_autonomous_task(goal, context) immediately so it runs asynchronously without delaying speech.\n"
+            "- Today's schedule, pending tasks, reminders, or briefing -> call get_today_overview() in ONE call.\n"
+            "- Project plans, tech stacks, past decisions, or memory lookups -> call query_brain(query, project?). Saving/updating memory -> call curate_knowledge(title, summary, node_type, project?).\n"
+            "- Explaining what is currently on the Windows screen -> call capture_and_explain_screen(question) on demand.\n"
+            "- Single app launch (e.g. 'open YouTube', 'open Notepad', 'open VS Code') -> call launch_app(app_name) directly (<200ms). Prefer native installed apps/PWAs listed below over browser URLs.\n"
+            "- Deterministic multi-step open+type or open+snap sequences -> call execute_action_batch(actions) in ONE tool call.\n"
+            "- Complex or open-ended Windows laptop/desktop/browser/file work -> call dispatch_autonomous_task(goal, context) asynchronously.\n"
             "- [IRIS STATUS] approval prompts with approval_token -> ask verbal yes/no confirmation, then call resolve_pending_approval(approval_token, approved).\n"
-            "- Live web questions, latest news/docs, or reading a URL -> call web_research(mode='search'|'read_url', query=..., url=...).\n"
+            "- Live web questions or reading a URL -> call web_research(mode='search'|'read_url', query=..., url=...).\n"
             "- Setting, listing, snoozing, or completing reminders -> call manage_reminders(action=..., title=..., in_minutes=... | due_at=...).\n"
-            "- Phone apps, tasks, or general IRIS actions -> launch_mobile_app, manage_daily_tasks, or execute_iris_command.\n\n"
+            "- Creating, listing, or completing daily tasks -> call manage_daily_tasks(action=..., title=...).\n\n"
             f"{pm_text}\n\n"
             f"{situation_text}\n"
         )
@@ -541,379 +808,496 @@ async def voice_live_websocket(
 
         bridge = UnifiedVoiceBridge(SessionLocal, user, websocket)
         tools_list = bridge.get_live_tools(client)
+        tool_schema_count = len(tools_list[0].function_declarations) if tools_list and tools_list[0].function_declarations else 0
+
+        raw_conv_id = websocket.query_params.get("conversation_id")
+        requested_conv_id = int(raw_conv_id) if (raw_conv_id and raw_conv_id.isdigit()) else None
+        active_conversation_id = await asyncio.to_thread(
+            _resolve_or_create_voice_conversation_sync,
+            user.id,
+            requested_conv_id,
+        )
 
         from contextlib import AsyncExitStack
 
         model_chain = _resolve_live_model_chain()
-        async with AsyncExitStack() as stack:
-            session = None
-            model_name = model_chain[0]
-            gemini_connect_ms = 0.0
-            last_connect_exc: Exception | None = None
-            for idx, cand_model in enumerate(model_chain):
-                live_config = _build_live_connect_config(
-                    language=language,
-                    voice_name=voice_name,
-                    system_instruction=system_instruction,
-                    tools_list=tools_list,
-                    model_name=cand_model,
-                )
-                t_live_conn = _time.perf_counter()
-                try:
-                    session = await stack.enter_async_context(
-                        client.aio.live.connect(model=cand_model, config=live_config)
+        resumption_state: dict[str, Any] = {
+            "handle": None,
+            "go_away_requested": False,
+        }
+        tpm_tracker = _RollingTpmTracker(limit=65_000, window_seconds=60.0)
+        barge_in_state: dict[str, bool] = {"drop_stale_audio": False}
+        active_brain_tasks: set[asyncio.Task[Any]] = set()
+        ready_sent = False
+        turn_trace: dict[str, float | int | None] = {
+            "last_input_ts": None,
+            "first_chunk_ts": None,
+            "tool_call_ms": 0.0,
+            "pcm_bytes_out": 0,
+            "turn_num": 0,
+            "last_tokens_in": None,
+            "last_tokens_out": None,
+        }
+
+        while True:
+            resumption_state["go_away_requested"] = False
+            async with AsyncExitStack() as stack:
+                session = None
+                model_name = model_chain[0]
+                gemini_connect_ms = 0.0
+                last_connect_exc: Exception | None = None
+                for idx, cand_model in enumerate(model_chain):
+                    live_config = _build_live_connect_config(
+                        language=language,
+                        voice_name=voice_name,
+                        system_instruction=system_instruction,
+                        tools_list=tools_list,
+                        model_name=cand_model,
+                        resumption_handle=resumption_state.get("handle"),
                     )
-                    model_name = cand_model
-                    gemini_connect_ms = round((_time.perf_counter() - t_live_conn) * 1000.0, 1)
-                    break
-                except Exception as conn_exc:
-                    last_connect_exc = conn_exc
-                    if idx < len(model_chain) - 1:
-                        next_model = model_chain[idx + 1]
-                        logger.warning(
-                            "[VOICE_TRACE] mode=LIVE_WS event=live_model_failover from=%s to=%s reason=%s",
-                            cand_model,
-                            next_model,
-                            f"{type(conn_exc).__name__}: {conn_exc}",
+                    t_live_conn = _time.perf_counter()
+                    try:
+                        session = await stack.enter_async_context(
+                            client.aio.live.connect(model=cand_model, config=live_config)
                         )
-                        continue
-                    raise
-            if session is None:
-                raise last_connect_exc or RuntimeError("Failed to establish Gemini Live session.")
-            ws_connect_ms = round((_time.perf_counter() - ws_start_ts) * 1000.0, 1)
-            bridge.attach_live_session(session)
-            logger.info(
-                "[VOICE_TRACE] mode=LIVE_WS event=ready model=%s voice_name=%s context_load_ms=%s gemini_connect_ms=%s ws_connect_ms=%s input_rate=%s",
-                model_name,
-                voice_name,
-                context_load_ms,
-                gemini_connect_ms,
-                ws_connect_ms,
-                input_rate,
-            )
-            await websocket.send_json({
-                "type": "ready",
-                "model": model_name,
-                "voice": voice_name,
-                "language": language,
-                "sample_rate": 24000,
-                "input_rate": input_rate,
-                "engine": "LIVE",
-                "ws_connect_ms": ws_connect_ms,
-                "context_load_ms": context_load_ms,
-                "gemini_connect_ms": gemini_connect_ms,
-            })
-
-            turn_trace: dict[str, float | int | None] = {
-                "last_input_ts": None,
-                "first_chunk_ts": None,
-                "tool_call_ms": 0.0,
-                "pcm_bytes_out": 0,
-                "turn_num": 0,
-            }
-
-            vision_state: dict[str, Any] = {
-                "last_hash": None,
-                "last_sent_ts": 0.0,
-                "watch_task": None,
-            }
-
-            async def _maybe_send_live_vision_frame(
-                *,
-                max_dim: int = 1024,
-                quality: int = 72,
-                force_after_seconds: float = 15.0,
-                source: str = "on_turn",
-            ) -> bool:
-                from app.computer.screen_perception import capture_live_frame_jpeg
-
-                try:
-                    jpeg_bytes, frame_hash, meta = await asyncio.to_thread(
-                        capture_live_frame_jpeg,
-                        max_dim=max_dim,
-                        quality=quality,
-                    )
-                except Exception as exc:
-                    logger.debug("Smart vision capture skipped: %s", exc)
-                    return False
-
-                if not jpeg_bytes:
-                    return False
-
-                now_mono = _time.monotonic()
-                unchanged = (
-                    frame_hash
-                    and frame_hash == vision_state["last_hash"]
-                    and (now_mono - float(vision_state["last_sent_ts"] or 0.0)) <= force_after_seconds
-                )
-                if unchanged:
-                    return False
-
-                await session.send_realtime_input(
-                    video=types.Blob(data=jpeg_bytes, mime_type="image/jpeg")
-                )
-                vision_state["last_hash"] = frame_hash
-                vision_state["last_sent_ts"] = now_mono
-                logger.info(
-                    "[VOICE_TRACE] mode=LIVE_WS event=smart_vision source=%s vision_capture_ms=%s vision_frame_bytes=%s window=%s",
-                    source,
-                    meta.get("capture_ms"),
-                    len(jpeg_bytes),
-                    (meta.get("window_title") or "")[:60],
-                )
-                return True
-
-            async def _screen_watch_loop() -> None:
-                try:
-                    while True:
-                        await _maybe_send_live_vision_frame(
-                            max_dim=768,
-                            quality=65,
-                            force_after_seconds=15.0,
-                            source="screen_watch",
-                        )
-                        await asyncio.sleep(1.0)
-                except asyncio.CancelledError:
-                    return
-                except Exception as exc:
-                    logger.debug("Screen watch loop stopped: %s", exc)
-
-            async def _set_screen_watch(enabled: bool) -> None:
-                existing = vision_state.get("watch_task")
-                if not enabled:
-                    if existing is not None and not existing.done():
-                        existing.cancel()
-                        await asyncio.gather(existing, return_exceptions=True)
-                    vision_state["watch_task"] = None
-                    return
-                if existing is None or existing.done():
-                    vision_state["watch_task"] = asyncio.create_task(_screen_watch_loop())
-
-            bridge._screen_watch_callback = _set_screen_watch
-
-            async def client_to_gemini():
-                import json
-
-                while True:
-                    msg = await websocket.receive()
-                    if msg.get("type") == "websocket.disconnect":
-                        logger.info("[VOICE_TRACE] mode=LIVE_WS event=disconnect code=%s", msg.get("code"))
+                        model_name = cand_model
+                        gemini_connect_ms = round((_time.perf_counter() - t_live_conn) * 1000.0, 1)
                         break
-                    if "bytes" in msg and msg["bytes"]:
-                        turn_trace["last_input_ts"] = _time.perf_counter()
-                        # Raw 16-bit mono PCM chunk from microphone
-                        await session.send_realtime_input(
-                            audio=types.Blob(data=msg["bytes"], mime_type=f"audio/pcm;rate={input_rate}")
-                        )
-                    elif "text" in msg and msg["text"]:
-                        try:
-                            payload = json.loads(msg["text"])
-                        except Exception:
-                            payload = {"type": "text", "text": msg["text"]}
-                        p_type = payload.get("type", "text")
-                        if p_type == "audio":
-                            turn_trace["last_input_ts"] = _time.perf_counter()
-                            raw = base64.b64decode(payload.get("data", ""))
-                            rate = payload.get("rate", 24000)
-                            await session.send_realtime_input(
-                                audio=types.Blob(data=raw, mime_type=f"audio/pcm;rate={rate}")
+                    except Exception as conn_exc:
+                        last_connect_exc = conn_exc
+                        err_status, _, _, _ = _classify_live_error(conn_exc)
+                        if err_status in ("rate_limited", "quota_exhausted"):
+                            raise
+                        if idx < len(model_chain) - 1:
+                            next_model = model_chain[idx + 1]
+                            logger.warning(
+                                "[VOICE_TRACE] mode=LIVE_WS event=live_model_failover from=%s to=%s reason=%s",
+                                cand_model,
+                                next_model,
+                                f"{type(conn_exc).__name__}: {conn_exc}",
                             )
-                        elif p_type == "text":
-                            text = payload.get("text", "").strip()
-                            if text:
-                                turn_trace["last_input_ts"] = _time.perf_counter()
-                                turn_trace["first_chunk_ts"] = None
-                                turn_trace["tool_call_ms"] = 0.0
-                                turn_trace["pcm_bytes_out"] = 0
-                                await session.send_client_content(
-                                    turns=[types.Content(role="user", parts=[types.Part.from_text(text=text)])],
-                                    turn_complete=True,
-                                )
-                        elif p_type == "audio_stream_end":
-                            turn_trace["last_input_ts"] = _time.perf_counter()
-                            if getattr(settings, "ai_live_smart_vision", True):
-                                try:
-                                    await _maybe_send_live_vision_frame(
-                                        max_dim=1024,
-                                        quality=72,
-                                        force_after_seconds=15.0,
-                                        source="on_turn",
-                                    )
-                                except Exception as vision_exc:
-                                    logger.debug("Smart On-Turn Vision send failed: %s", vision_exc)
-                            try:
-                                await session.send_realtime_input(audio_stream_end=True)
-                            except Exception:
-                                await session.send_client_content(turns=[], turn_complete=True)
-                        elif p_type == "end_of_turn":
-                            turn_trace["last_input_ts"] = _time.perf_counter()
-                            await session.send_client_content(turns=[], turn_complete=True)
-                        elif p_type == "screen_capture_response":
-                            screen_perception_service.complete_capture_future(payload)
-                        elif p_type == "interrupt":
-                            # Signal explicit user activity start / barge-in to halt model audio generation
-                            try:
-                                await session.send_realtime_input(activity_start=types.ActivityStart())
-                            except Exception:
-                                pass
-                        elif p_type == "ping":
-                            await websocket.send_json({"type": "pong"})
+                            continue
+                        raise
+                if session is None:
+                    raise last_connect_exc or RuntimeError("Failed to establish Gemini Live session.")
+                ws_connect_ms = round((_time.perf_counter() - ws_start_ts) * 1000.0, 1)
+                bridge.attach_live_session(session)
+                logger.info(
+                    "[VOICE_TRACE] mode=LIVE_WS event=ready model=%s voice_name=%s context_load_ms=%s gemini_connect_ms=%s ws_connect_ms=%s input_rate=%s resumed=%s",
+                    model_name,
+                    voice_name,
+                    context_load_ms,
+                    gemini_connect_ms,
+                    ws_connect_ms,
+                    input_rate,
+                    bool(resumption_state.get("handle")),
+                )
+                if not ready_sent:
+                    ready_sent = True
+                    await websocket.send_json({
+                        "type": "ready",
+                        "model": model_name,
+                        "voice": voice_name,
+                        "language": language,
+                        "sample_rate": 24000,
+                        "input_rate": input_rate,
+                        "engine": "LIVE",
+                        "ws_connect_ms": ws_connect_ms,
+                        "context_load_ms": context_load_ms,
+                        "gemini_connect_ms": gemini_connect_ms,
+                        "conversation_id": active_conversation_id,
+                    })
 
-            active_tool_tasks: set[asyncio.Task] = set()
-            active_brain_tasks: set[asyncio.Task[Any]] = set()
-            turn_user_chunks: list[str] = []
-            turn_assistant_chunks: list[str] = []
-
-            async def _run_tool_and_respond(fc) -> None:
-                logger.info("Gemini Live tool call received: %s with args: %s", fc.name, fc.args)
-                t_tool = _time.perf_counter()
-                is_error = False
-                try:
-                    res_val = await bridge.dispatch_tool_call(fc.name, fc.args or {})
-                except Exception as err:
-                    is_error = True
-                    logger.exception("Error executing Live tool %s: %s", fc.name, err)
-                    res_val = f"Error executing {fc.name}: {err}"
-                tc_ms = round((_time.perf_counter() - t_tool) * 1000.0, 1)
-                turn_trace["tool_call_ms"] = float(turn_trace.get("tool_call_ms") or 0.0) + tc_ms
-                logger.info("[VOICE_TRACE] mode=LIVE_WS event=tool_call tool=%s tool_call_ms=%s", fc.name, tc_ms)
-
-                fr_kwargs: dict = {
-                    "name": fc.name,
-                    "id": fc.id,
-                    "response": res_val if isinstance(res_val, dict) else {"result": res_val},
+                vision_state: dict[str, Any] = {
+                    "last_hash": None,
+                    "last_sent_ts": 0.0,
+                    "watch_task": None,
                 }
-                if fc.name in bridge.NON_BLOCKING_TOOLS and hasattr(types, "FunctionResponseScheduling"):
-                    if is_error or (isinstance(res_val, str) and res_val.startswith("Error")):
-                        fr_kwargs["scheduling"] = types.FunctionResponseScheduling.INTERRUPT
-                    elif isinstance(res_val, dict) and res_val.get("silent"):
-                        fr_kwargs["scheduling"] = types.FunctionResponseScheduling.SILENT
-                    else:
-                        fr_kwargs["scheduling"] = types.FunctionResponseScheduling.WHEN_IDLE
-                try:
-                    await session.send_tool_response(function_responses=[types.FunctionResponse(**fr_kwargs)])
-                except Exception as e:
-                    logger.exception("Failed to send tool response to Gemini Live: %s", e)
 
-            async def gemini_to_client():
-                async for response in session.receive():
-                    if response.tool_call and response.tool_call.function_calls:
-                        for fc in response.tool_call.function_calls:
-                            task = asyncio.create_task(_run_tool_and_respond(fc))
-                            active_tool_tasks.add(task)
-                            task.add_done_callback(active_tool_tasks.discard)
+                async def _maybe_send_live_vision_frame(
+                    *,
+                    max_dim: int = 1024,
+                    quality: int = 72,
+                    force_after_seconds: float = 15.0,
+                    source: str = "on_turn",
+                ) -> bool:
+                    from app.computer.screen_perception import capture_live_frame_jpeg
 
-                    sc = response.server_content
-                    if sc and sc.model_turn:
-                        for part in sc.model_turn.parts:
-                            if part.inline_data and part.inline_data.data:
-                                if turn_trace["first_chunk_ts"] is None:
-                                    turn_trace["first_chunk_ts"] = _time.perf_counter()
-                                turn_trace["pcm_bytes_out"] = int(turn_trace.get("pcm_bytes_out") or 0) + len(part.inline_data.data)
-                                await websocket.send_bytes(part.inline_data.data)
-                            if getattr(part, "text", None):
-                                turn_assistant_chunks.append(part.text)
-                                await websocket.send_json({"type": "text", "text": part.text})
-                    if sc:
-                        interaction_status = getattr(sc, "interaction_status", None)
-                        if interaction_status is not None:
-                            status_val = getattr(interaction_status, "value", interaction_status)
-                            logger.debug(
-                                "[VOICE_TRACE] mode=LIVE_WS event=interaction_status model=%s status=%s",
-                                model_name,
-                                status_val,
-                            )
-                            await websocket.send_json({
-                                "type": "interaction_status",
-                                "status": str(status_val),
-                            })
-                        out_tr = getattr(sc, "output_transcription", None)
-                        if out_tr and getattr(out_tr, "text", None):
-                            turn_assistant_chunks.append(out_tr.text)
-                            await websocket.send_json({"type": "text", "text": out_tr.text})
-                        in_tr = getattr(sc, "input_transcription", None)
-                        if in_tr and getattr(in_tr, "text", None):
-                            turn_user_chunks.append(in_tr.text)
-                            await websocket.send_json({"type": "input_transcript", "text": in_tr.text})
-                    if sc and sc.turn_complete:
-                        now_ts = _time.perf_counter()
-                        turn_trace["turn_num"] = int(turn_trace.get("turn_num") or 0) + 1
-                        first_ts = turn_trace["first_chunk_ts"]
-                        last_in = turn_trace["last_input_ts"]
-                        ttfa_ms = round((first_ts - last_in) * 1000.0, 1) if (first_ts and last_in) else None
-                        stream_ms = round((now_ts - first_ts) * 1000.0, 1) if first_ts else None
-                        metrics = {
-                            "type": "latency_metrics",
-                            "mode": "LIVE_WS",
-                            "turn": turn_trace["turn_num"],
-                            "model": model_name,
-                            "voice_name": voice_name,
-                            "ws_connect_ms": ws_connect_ms,
-                            "context_load_ms": context_load_ms,
-                            "gemini_connect_ms": gemini_connect_ms,
-                            "audio_end_to_first_chunk_ms": ttfa_ms,
-                            "first_chunk_to_turn_complete_ms": stream_ms,
-                            "tool_call_ms": round(float(turn_trace.get("tool_call_ms") or 0.0), 1),
-                            "pcm_bytes_out": int(turn_trace.get("pcm_bytes_out") or 0),
-                        }
-                        logger.info(
-                            "[VOICE_TRACE] mode=LIVE_WS event=turn_complete turn=%s model=%s voice_name=%s audio_end_to_first_chunk_ms=%s first_chunk_to_turn_complete_ms=%s tool_call_ms=%s pcm_bytes_out=%s",
-                            metrics["turn"],
-                            model_name,
-                            voice_name,
-                            ttfa_ms,
-                            stream_ms,
-                            metrics["tool_call_ms"],
-                            metrics["pcm_bytes_out"],
+                    try:
+                        jpeg_bytes, frame_hash, meta = await asyncio.to_thread(
+                            capture_live_frame_jpeg,
+                            max_dim=max_dim,
+                            quality=quality,
                         )
-                        await websocket.send_json(metrics)
-                        await websocket.send_json({"type": "turn_complete"})
-                        # Non-blocking post-turn graph ingestion (0 ms added to audio/turn_complete)
-                        u_turn = " ".join(turn_user_chunks).strip()
-                        a_turn = " ".join(turn_assistant_chunks).strip()
-                        turn_user_chunks.clear()
-                        turn_assistant_chunks.clear()
-                        if u_turn or a_turn:
-                            schedule_voice_turn_ingest(u_turn, a_turn, active_brain_tasks)
-                        turn_trace["first_chunk_ts"] = None
-                        turn_trace["tool_call_ms"] = 0.0
-                        turn_trace["pcm_bytes_out"] = 0
-                    if sc and sc.interrupted:
-                        turn_trace["first_chunk_ts"] = None
-                        await websocket.send_json({"type": "interrupted"})
+                    except Exception as exc:
+                        logger.debug("Smart vision capture skipped: %s", exc)
+                        return False
 
-            t1 = asyncio.create_task(client_to_gemini())
-            t2 = asyncio.create_task(gemini_to_client())
-            try:
-                done, pending = await asyncio.wait([t1, t2], return_when=asyncio.FIRST_COMPLETED)
-                for task in pending:
-                    task.cancel()
-            finally:
-                watch_task = vision_state.get("watch_task")
-                if watch_task is not None and not watch_task.done():
-                    watch_task.cancel()
-                    await asyncio.gather(watch_task, return_exceptions=True)
-                vision_state["watch_task"] = None
-                for task in list(active_tool_tasks):
-                    task.cancel()
-                if active_tool_tasks:
-                    await asyncio.gather(*active_tool_tasks, return_exceptions=True)
-                if active_brain_tasks:
-                    await asyncio.gather(*list(active_brain_tasks), return_exceptions=True)
-                bridge.detach_live_session()
-    except WebSocketDisconnect as exc:
+                    if not jpeg_bytes:
+                        return False
+
+                    now_mono = _time.monotonic()
+                    unchanged = (
+                        frame_hash
+                        and frame_hash == vision_state["last_hash"]
+                        and (now_mono - float(vision_state["last_sent_ts"] or 0.0)) <= force_after_seconds
+                    )
+                    if unchanged:
+                        return False
+
+                    await session.send_realtime_input(
+                        video=types.Blob(data=jpeg_bytes, mime_type="image/jpeg")
+                    )
+                    vision_state["last_hash"] = frame_hash
+                    vision_state["last_sent_ts"] = now_mono
+                    logger.info(
+                        "[VOICE_TRACE] mode=LIVE_WS event=smart_vision source=%s vision_capture_ms=%s vision_frame_bytes=%s window=%s",
+                        source,
+                        meta.get("capture_ms"),
+                        len(jpeg_bytes),
+                        (meta.get("window_title") or "")[:60],
+                    )
+                    return True
+
+                async def _screen_watch_loop() -> None:
+                    try:
+                        while True:
+                            await _maybe_send_live_vision_frame(
+                                max_dim=768,
+                                quality=65,
+                                force_after_seconds=15.0,
+                                source="screen_watch",
+                            )
+                            await asyncio.sleep(1.0)
+                    except asyncio.CancelledError:
+                        return
+                    except Exception as exc:
+                        logger.debug("Screen watch loop stopped: %s", exc)
+
+                async def _set_screen_watch(enabled: bool) -> None:
+                    existing = vision_state.get("watch_task")
+                    if not enabled:
+                        if existing is not None and not existing.done():
+                            existing.cancel()
+                            await asyncio.gather(existing, return_exceptions=True)
+                        vision_state["watch_task"] = None
+                        return
+                    if existing is None or existing.done():
+                        vision_state["watch_task"] = asyncio.create_task(_screen_watch_loop())
+
+                bridge._screen_watch_callback = _set_screen_watch
+
+                async def client_to_gemini():
+                    import json
+
+                    while True:
+                        msg = await websocket.receive()
+                        if msg.get("type") == "websocket.disconnect":
+                            logger.info("[VOICE_TRACE] mode=LIVE_WS event=disconnect code=%s", msg.get("code"))
+                            break
+                        if "bytes" in msg and msg["bytes"]:
+                            turn_trace["last_input_ts"] = _time.perf_counter()
+                            # Raw 16-bit mono PCM chunk from microphone
+                            await session.send_realtime_input(
+                                audio=types.Blob(data=msg["bytes"], mime_type=f"audio/pcm;rate={input_rate}")
+                            )
+                        elif "text" in msg and msg["text"]:
+                            try:
+                                payload = json.loads(msg["text"])
+                            except Exception:
+                                payload = {"type": "text", "text": msg["text"]}
+                            p_type = payload.get("type", "text")
+                            if p_type == "audio":
+                                turn_trace["last_input_ts"] = _time.perf_counter()
+                                raw = base64.b64decode(payload.get("data", ""))
+                                rate = payload.get("rate", 24000)
+                                await session.send_realtime_input(
+                                    audio=types.Blob(data=raw, mime_type=f"audio/pcm;rate={rate}")
+                                )
+                            elif p_type == "text":
+                                text = payload.get("text", "").strip()
+                                if text:
+                                    barge_in_state["drop_stale_audio"] = False
+                                    turn_trace["last_input_ts"] = _time.perf_counter()
+                                    turn_trace["first_chunk_ts"] = None
+                                    turn_trace["tool_call_ms"] = 0.0
+                                    turn_trace["pcm_bytes_out"] = 0
+                                    await session.send_client_content(
+                                        turns=[types.Content(role="user", parts=[types.Part.from_text(text=text)])],
+                                        turn_complete=True,
+                                    )
+                            elif p_type == "audio_stream_end":
+                                barge_in_state["drop_stale_audio"] = False
+                                turn_trace["last_input_ts"] = _time.perf_counter()
+                                if getattr(settings, "ai_live_smart_vision", False):
+                                    try:
+                                        await _maybe_send_live_vision_frame(
+                                            max_dim=1024,
+                                            quality=72,
+                                            force_after_seconds=15.0,
+                                            source="on_turn",
+                                        )
+                                    except Exception as vision_exc:
+                                        logger.debug("Smart On-Turn Vision send failed: %s", vision_exc)
+                                try:
+                                    await session.send_realtime_input(audio_stream_end=True)
+                                except Exception:
+                                    await session.send_client_content(turns=[], turn_complete=True)
+                            elif p_type == "end_of_turn":
+                                barge_in_state["drop_stale_audio"] = False
+                                turn_trace["last_input_ts"] = _time.perf_counter()
+                                await session.send_client_content(turns=[], turn_complete=True)
+                            elif p_type == "screen_capture_response":
+                                screen_perception_service.complete_capture_future(payload)
+                            elif p_type == "interrupt":
+                                # Native START_OF_ACTIVITY_INTERRUPTS handles server barge-in while AAD is active.
+                                # Locally drop any in-flight stale audio chunks until server ack or next turn.
+                                barge_in_state["drop_stale_audio"] = True
+                            elif p_type == "ping":
+                                await websocket.send_json({"type": "pong"})
+
+                active_tool_tasks: set[asyncio.Task] = set()
+                turn_user_chunks: list[str] = []
+                turn_assistant_chunks: list[str] = []
+
+                async def _run_tool_and_respond(fc) -> None:
+                    logger.info("Gemini Live tool call received: %s with args: %s", fc.name, fc.args)
+                    t_tool = _time.perf_counter()
+                    is_error = False
+                    try:
+                        res_val = await bridge.dispatch_tool_call(fc.name, fc.args or {})
+                    except Exception as err:
+                        is_error = True
+                        logger.exception("Error executing Live tool %s: %s", fc.name, err)
+                        res_val = f"Error executing {fc.name}: {err}"
+                    tc_ms = round((_time.perf_counter() - t_tool) * 1000.0, 1)
+                    turn_trace["tool_call_ms"] = float(turn_trace.get("tool_call_ms") or 0.0) + tc_ms
+                    logger.info("[VOICE_TRACE] mode=LIVE_WS event=tool_call tool=%s tool_call_ms=%s", fc.name, tc_ms)
+
+                    fr_kwargs: dict = {
+                        "name": fc.name,
+                        "id": fc.id,
+                        "response": res_val if isinstance(res_val, dict) else {"result": res_val},
+                    }
+                    if fc.name in bridge.NON_BLOCKING_TOOLS and hasattr(types, "FunctionResponseScheduling"):
+                        if is_error or (isinstance(res_val, str) and res_val.startswith("Error")):
+                            fr_kwargs["scheduling"] = types.FunctionResponseScheduling.INTERRUPT
+                        elif isinstance(res_val, dict) and res_val.get("silent"):
+                            fr_kwargs["scheduling"] = types.FunctionResponseScheduling.SILENT
+                        else:
+                            fr_kwargs["scheduling"] = types.FunctionResponseScheduling.WHEN_IDLE
+                    try:
+                        await session.send_tool_response(function_responses=[types.FunctionResponse(**fr_kwargs)])
+                    except Exception as e:
+                        logger.exception("Failed to send tool response to Gemini Live: %s", e)
+
+                async def gemini_to_client():
+                    async for response in session.receive():
+                        # 1. Session resumption handle capture
+                        sru = getattr(response, "session_resumption_update", None)
+                        if sru is not None:
+                            new_handle = getattr(sru, "new_handle", None)
+                            if new_handle:
+                                resumption_state["handle"] = str(new_handle)
+
+                        # 2. Rolling 60-second TPM tracking from usage_metadata
+                        usage = getattr(response, "usage_metadata", None)
+                        if usage is not None:
+                            tok_in = getattr(usage, "prompt_token_count", None)
+                            tok_out = getattr(usage, "response_token_count", None)
+                            tok_total = getattr(usage, "total_token_count", None)
+                            if tok_total is None and (tok_in is not None or tok_out is not None):
+                                tok_total = int(tok_in or 0) + int(tok_out or 0)
+                            if tok_in is not None:
+                                turn_trace["last_tokens_in"] = int(tok_in)
+                            if tok_out is not None:
+                                turn_trace["last_tokens_out"] = int(tok_out)
+                            if tok_total:
+                                tpm_used, should_warn = tpm_tracker.add(int(tok_total))
+                                if should_warn:
+                                    await websocket.send_json({
+                                        "type": "voice_status",
+                                        "status": "tpm_warning",
+                                        "tpm_used": tpm_used,
+                                        "tpm_limit": tpm_tracker.limit,
+                                        "message": "Approaching free voice rate limit (85% TPM).",
+                                    })
+
+                        # 3. Transparent upstream rollover on go_away (15-min boundary)
+                        go_away = getattr(response, "go_away", None)
+                        if go_away is not None:
+                            logger.info(
+                                "[VOICE_TRACE] mode=LIVE_WS event=go_away has_handle=%s time_left=%s",
+                                bool(resumption_state.get("handle")),
+                                getattr(go_away, "time_left", None),
+                            )
+                            resumption_state["go_away_requested"] = True
+                            break
+
+                        if response.tool_call and response.tool_call.function_calls:
+                            for fc in response.tool_call.function_calls:
+                                task = asyncio.create_task(_run_tool_and_respond(fc))
+                                active_tool_tasks.add(task)
+                                task.add_done_callback(active_tool_tasks.discard)
+
+                        sc = response.server_content
+                        if sc and sc.model_turn:
+                            for part in sc.model_turn.parts:
+                                if part.inline_data and part.inline_data.data:
+                                    if barge_in_state["drop_stale_audio"]:
+                                        continue
+                                    if turn_trace["first_chunk_ts"] is None:
+                                        turn_trace["first_chunk_ts"] = _time.perf_counter()
+                                    turn_trace["pcm_bytes_out"] = int(turn_trace.get("pcm_bytes_out") or 0) + len(part.inline_data.data)
+                                    await websocket.send_bytes(part.inline_data.data)
+                                if getattr(part, "text", None):
+                                    turn_assistant_chunks.append(part.text)
+                                    await websocket.send_json({"type": "text", "text": part.text})
+                        if sc:
+                            interaction_status = getattr(sc, "interaction_status", None)
+                            if interaction_status is not None:
+                                status_val = getattr(interaction_status, "value", interaction_status)
+                                logger.debug(
+                                    "[VOICE_TRACE] mode=LIVE_WS event=interaction_status model=%s status=%s",
+                                    model_name,
+                                    status_val,
+                                )
+                                await websocket.send_json({
+                                    "type": "interaction_status",
+                                    "status": str(status_val),
+                                })
+                            out_tr = getattr(sc, "output_transcription", None)
+                            if out_tr and getattr(out_tr, "text", None):
+                                turn_assistant_chunks.append(out_tr.text)
+                                await websocket.send_json({"type": "text", "text": out_tr.text})
+                            in_tr = getattr(sc, "input_transcription", None)
+                            if in_tr and getattr(in_tr, "text", None):
+                                turn_user_chunks.append(in_tr.text)
+                                await websocket.send_json({"type": "input_transcript", "text": in_tr.text})
+                        if sc and sc.turn_complete:
+                            barge_in_state["drop_stale_audio"] = False
+                            now_ts = _time.perf_counter()
+                            turn_trace["turn_num"] = int(turn_trace.get("turn_num") or 0) + 1
+                            first_ts = turn_trace["first_chunk_ts"]
+                            last_in = turn_trace["last_input_ts"]
+                            ttfa_ms = round((first_ts - last_in) * 1000.0, 1) if (first_ts and last_in) else None
+                            stream_ms = round((now_ts - first_ts) * 1000.0, 1) if first_ts else None
+                            tpm_now, _ = tpm_tracker.add(0)
+                            metrics = {
+                                "type": "latency_metrics",
+                                "mode": "LIVE_WS",
+                                "turn": turn_trace["turn_num"],
+                                "model": model_name,
+                                "voice_name": voice_name,
+                                "ws_connect_ms": ws_connect_ms,
+                                "context_load_ms": context_load_ms,
+                                "gemini_connect_ms": gemini_connect_ms,
+                                "audio_end_to_first_chunk_ms": ttfa_ms,
+                                "first_chunk_to_turn_complete_ms": stream_ms,
+                                "tool_call_ms": round(float(turn_trace.get("tool_call_ms") or 0.0), 1),
+                                "pcm_bytes_out": int(turn_trace.get("pcm_bytes_out") or 0),
+                                "tpm_used": tpm_now,
+                                "tpm_limit": tpm_tracker.limit,
+                            }
+                            logger.info(
+                                "[VOICE_TRACE] mode=LIVE_WS event=turn_complete turn=%s model=%s voice_name=%s audio_end_to_first_chunk_ms=%s first_chunk_to_turn_complete_ms=%s tool_call_ms=%s pcm_bytes_out=%s tpm_used=%s",
+                                metrics["turn"],
+                                model_name,
+                                voice_name,
+                                ttfa_ms,
+                                stream_ms,
+                                metrics["tool_call_ms"],
+                                metrics["pcm_bytes_out"],
+                                tpm_now,
+                            )
+                            await websocket.send_json(metrics)
+                            await websocket.send_json({"type": "turn_complete"})
+                            # Non-blocking post-turn Brain v2 ingest, Voice<->Text mirror, and Telemetry
+                            u_turn = " ".join(turn_user_chunks).strip()
+                            a_turn = " ".join(turn_assistant_chunks).strip()
+                            turn_user_chunks.clear()
+                            turn_assistant_chunks.clear()
+                            if u_turn or a_turn:
+                                schedule_voice_turn_ingest(u_turn, a_turn, active_brain_tasks)
+                                schedule_voice_chat_mirror(
+                                    active_conversation_id, u_turn, a_turn, active_brain_tasks
+                                )
+                            schedule_voice_telemetry(
+                                model_name=model_name,
+                                latency_ms=float(ttfa_ms or 0.0),
+                                tokens_in=turn_trace.get("last_tokens_in"),
+                                tokens_out=turn_trace.get("last_tokens_out"),
+                                tool_schema_count=tool_schema_count,
+                                tpm_used=tpm_now,
+                                pending_tasks=active_brain_tasks,
+                            )
+                            turn_trace["first_chunk_ts"] = None
+                            turn_trace["tool_call_ms"] = 0.0
+                            turn_trace["pcm_bytes_out"] = 0
+                            turn_trace["last_tokens_in"] = None
+                            turn_trace["last_tokens_out"] = None
+                        if sc and sc.interrupted:
+                            barge_in_state["drop_stale_audio"] = False
+                            turn_trace["first_chunk_ts"] = None
+                            await websocket.send_json({"type": "interrupted"})
+
+                t1 = asyncio.create_task(client_to_gemini())
+                t2 = asyncio.create_task(gemini_to_client())
+                try:
+                    done, pending = await asyncio.wait([t1, t2], return_when=asyncio.FIRST_COMPLETED)
+                    for task in pending:
+                        task.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                    # V-01: Never swallow upstream 429/RESOURCE_EXHAUSTED exceptions from completed tasks
+                    for task in done:
+                        if task.cancelled():
+                            continue
+                        task_exc = task.exception()
+                        if task_exc is not None and not isinstance(task_exc, WebSocketDisconnect):
+                            raise task_exc
+                finally:
+                    watch_task = vision_state.get("watch_task")
+                    if watch_task is not None and not watch_task.done():
+                        watch_task.cancel()
+                        await asyncio.gather(watch_task, return_exceptions=True)
+                    vision_state["watch_task"] = None
+                    for task in list(active_tool_tasks):
+                        task.cancel()
+                    if active_tool_tasks:
+                        await asyncio.gather(*active_tool_tasks, return_exceptions=True)
+                    bridge.detach_live_session()
+
+            if resumption_state.get("go_away_requested") and resumption_state.get("handle"):
+                continue
+            break
+
+        if active_brain_tasks:
+            await asyncio.gather(*list(active_brain_tasks), return_exceptions=True)
+    except (WebSocketDisconnect, asyncio.CancelledError) as exc:
         logger.info(
             "[VOICE_TRACE] mode=LIVE_WS event=close reason=client_disconnect code=%s",
             getattr(exc, "code", None),
         )
     except Exception as exc:
+        err_status, close_code, user_msg, retry_after_s = _classify_live_error(exc)
         logger.warning(
-            "[VOICE_TRACE] mode=LIVE_WS event=error fallback_reason=%s",
+            "[VOICE_TRACE] mode=LIVE_WS event=error status=%s close_code=%s fallback_reason=%s",
+            err_status,
+            close_code,
             f"{type(exc).__name__}: {exc}",
         )
         try:
-            await websocket.send_json({"type": "error", "message": str(exc)})
-            await websocket.close(code=status.WS_1011_INTERNAL_ERROR)
+            if err_status in ("rate_limited", "quota_exhausted"):
+                await websocket.send_json({
+                    "type": "voice_status",
+                    "status": err_status,
+                    "retry_after_s": retry_after_s,
+                    "message": user_msg,
+                })
+            else:
+                await websocket.send_json({"type": "error", "message": user_msg})
+            await websocket.close(code=close_code)
         except Exception:
             pass
 

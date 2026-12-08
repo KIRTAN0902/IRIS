@@ -13,6 +13,14 @@ import { launchPhoneApp } from "@/lib/appLauncher";
 
 export type VoicePhase = "off" | "starting" | "listening" | "paused" | "transcribing" | "thinking" | "speaking";
 
+export type VoiceStatusKind = "rate_limited" | "quota_exhausted" | "tpm_warning";
+
+export interface VoiceNotice {
+  status: VoiceStatusKind;
+  message: string;
+  retryAfterS?: number | null;
+}
+
 export type HandsfreeOverlayState = "listening" | "speaking" | "executing" | "approval";
 
 export function showHandsfreeOverlay(): void {
@@ -134,10 +142,11 @@ function recognizerClass(): (new () => Recognizer) | null {
 }
 const canRecord = () => typeof MediaRecorder !== "undefined" && !!navigator.mediaDevices?.getUserMedia;
 
-function getVoiceLiveWsUrl(inputRate = LIVE_INPUT_SAMPLE_RATE): string {
+function getVoiceLiveWsUrl(inputRate = LIVE_INPUT_SAMPLE_RATE, conversationId?: number | null): string {
   const params = new URLSearchParams({ input_rate: String(inputRate) });
   const savedVoice = getSavedVoiceName();
   if (savedVoice) params.set("voice", savedVoice);
+  if (conversationId && conversationId > 0) params.set("conversation_id", String(conversationId));
   const qs = params.toString();
 
   const base = import.meta.env.VITE_API_URL?.replace(/\/+$/, "");
@@ -244,6 +253,8 @@ interface Session {
   lastSaid: string;
   /** The user started talking over IRIS's reply. */
   bargedIn: boolean;
+  /** True when backend halted Live WS due to free-tier quota or rate limit (never fall back to converse). */
+  quotaHalted?: boolean;
   /** Telemetry fields for [VOICE_TRACE] per-turn timing. */
   fallbackReason?: string | null;
   lastVadSilenceWaitMs?: number | null;
@@ -258,13 +269,18 @@ interface Session {
 
 export function useVoiceConversation(
   onUtterance: (text: string) => Promise<string | null>,
-  options?: { onHandsfreeActivated?: () => void },
+  options?: {
+    onHandsfreeActivated?: () => void;
+    conversationId?: number | null;
+    onConversationId?: (id: number) => void;
+  },
 ) {
   const [phase, setPhase] = useState<VoicePhase>("off");
   const [engineMode, setEngineMode] = useState<VoiceEngineMode>("IDLE");
   const [lastLatencyMs, setLastLatencyMs] = useState<number | null>(null);
   const [heard, setHeard] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
+  const [voiceNotice, setVoiceNotice] = useState<VoiceNotice | null>(null);
   /** What IRIS is saying right now (shown as a caption). */
   const [said, setSaid] = useState("");
   const session = useRef<Session | null>(null);
@@ -272,6 +288,25 @@ export function useVoiceConversation(
   onUtteranceRef.current = onUtterance;
   const onHandsfreeActivatedRef = useRef(options?.onHandsfreeActivated);
   onHandsfreeActivatedRef.current = options?.onHandsfreeActivated;
+  const conversationIdRef = useRef(options?.conversationId ?? null);
+  conversationIdRef.current = options?.conversationId ?? null;
+  const onConversationIdRef = useRef(options?.onConversationId);
+  onConversationIdRef.current = options?.onConversationId;
+
+  // Countdown timer for transient rate_limited banner
+  useEffect(() => {
+    if (!voiceNotice || voiceNotice.status !== "rate_limited" || !voiceNotice.retryAfterS || voiceNotice.retryAfterS <= 0) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setVoiceNotice((prev) => {
+        if (!prev || prev.status !== "rate_limited") return prev;
+        const next = Math.max(0, (prev.retryAfterS ?? 0) - 1);
+        return { ...prev, retryAfterS: next };
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [voiceNotice?.status, Boolean(voiceNotice?.retryAfterS && voiceNotice.retryAfterS > 0)]);
 
   const end = useCallback(() => {
     const s = session.current;
@@ -682,7 +717,7 @@ export function useVoiceConversation(
   const connectLive = (s: Session): Promise<boolean> =>
     new Promise<boolean>((resolve) => {
       let resolved = false;
-      const wsUrl = getVoiceLiveWsUrl();
+      const wsUrl = getVoiceLiveWsUrl(LIVE_INPUT_SAMPLE_RATE, conversationIdRef.current);
       let ws: WebSocket;
       try {
         ws = new WebSocket(wsUrl);
@@ -717,6 +752,9 @@ export function useVoiceConversation(
       let lastSpeechActiveTs = 0;
       let awaitingFirstAudio = false;
       let pendingHandsfreeEnter = false;
+      let interactionStatus: "IDLE" | "IN_PROGRESS" | "REQUIRES_ACTION" = "IDLE";
+      let turnCompleteAwaitingIdle = false;
+      let droppingStaleAudio = false;
       let latestMicChunkMs: number | null = null;
       let lastVadCutoffMs: number | null = null;
       let turnFirstAudioRxLatencyMs: number | null = null;
@@ -763,6 +801,7 @@ export function useVoiceConversation(
       };
 
       s.interrupt = () => {
+        droppingStaleAudio = true;
         stopPlayback();
         if (ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: "interrupt" }));
@@ -809,16 +848,20 @@ export function useVoiceConversation(
               s.level = rms;
               const speechGate = Math.max(0.018, s.floor * 2.4);
 
-              // Barge-in detection while IRIS is speaking
+              // V-09: Continuous AEC-cleaned PCM streaming during playback so Gemini's native
+              // START_OF_ACTIVITY_INTERRUPTS fires immediately, paired with a local barge-in flush.
               if (activeSources.length > 0) {
-                inSpeech = false;
-                silenceMs = 0;
-                preRollRing.length = 0;
-                if (rms > Math.max(0.08, s.floor * 4)) {
+                const echoGate = Math.max(0.035, s.floor * 2.8);
+                if (rms > echoGate) {
+                  ws.send(pcmBuffer);
                   loudMs += chunkMs;
-                  if (loudMs >= BARGE_IN_MS) {
+                  if (loudMs >= 180) {
                     s.bargedIn = true;
                     s.interrupt?.();
+                    inSpeech = true;
+                    silenceMs = 0;
+                    lastSpeechActiveTs = performance.now();
+                    awaitingFirstAudio = true;
                     loudMs = 0;
                   }
                 } else {
@@ -848,6 +891,7 @@ export function useVoiceConversation(
                       inSpeech = false;
                       lastVadCutoffMs = Math.round(silenceMs);
                       silenceMs = 0;
+                      droppingStaleAudio = false;
                       ws.send(JSON.stringify({ type: "audio_stream_end" }));
                     }
                   } else {
@@ -907,6 +951,9 @@ export function useVoiceConversation(
 
       ws.onmessage = (e) => {
         if (e.data instanceof ArrayBuffer) {
+          if (droppingStaleAudio) {
+            return;
+          }
           if (awaitingFirstAudio && lastSpeechActiveTs > 0) {
             const latency = Math.round(performance.now() - lastSpeechActiveTs);
             turnFirstAudioRxLatencyMs = latency;
@@ -922,6 +969,13 @@ export function useVoiceConversation(
           try {
             const data = JSON.parse(e.data);
             if (data.type === "ready") {
+              if (data.conversation_id) {
+                const cid = Number(data.conversation_id);
+                if (Number.isFinite(cid) && cid > 0) {
+                  conversationIdRef.current = cid;
+                  onConversationIdRef.current?.(cid);
+                }
+              }
               if (!resolved) {
                 resolved = true;
                 s.live = true;
@@ -973,11 +1027,63 @@ export function useVoiceConversation(
                   }
                 }
               })();
+            } else if (data.type === "session_meta" && data.conversation_id) {
+              const cid = Number(data.conversation_id);
+              if (Number.isFinite(cid) && cid > 0) {
+                conversationIdRef.current = cid;
+                onConversationIdRef.current?.(cid);
+              }
+            } else if (data.type === "voice_status") {
+              const st = String(data.status || "") as VoiceStatusKind;
+              const msg = String(data.message || "");
+              const retryAfterS = typeof data.retry_after_s === "number" ? data.retry_after_s : null;
+              if (st === "quota_exhausted" || st === "rate_limited") {
+                s.quotaHalted = true;
+                setVoiceNotice({
+                  status: st,
+                  message:
+                    msg ||
+                    (st === "quota_exhausted"
+                      ? "Free voice quota reached — continue in text chat."
+                      : "Voice rate limit hit — cooling down briefly."),
+                  retryAfterS,
+                });
+                stopPlayback();
+                if (!resolved) {
+                  resolved = true;
+                  resolve(false);
+                }
+                end();
+                return;
+              }
+              if (st === "tpm_warning") {
+                setVoiceNotice({
+                  status: "tpm_warning",
+                  message: msg || "Approaching free voice rate limit (85% TPM).",
+                  retryAfterS: null,
+                });
+              }
+            } else if (data.type === "interaction_status") {
+              const norm = String(data.status || "IDLE").toUpperCase();
+              if (norm === "IN_PROGRESS" || norm === "REQUIRES_ACTION") {
+                interactionStatus = norm;
+                if (activeSources.length === 0 && s.active) {
+                  setPhase("thinking");
+                }
+              } else {
+                interactionStatus = "IDLE";
+                if (turnCompleteAwaitingIdle && activeSources.length === 0 && s.active) {
+                  turnCompleteAwaitingIdle = false;
+                  setPhase("listening");
+                  setSaid("");
+                }
+              }
             } else if (data.type === "text") {
               setSaid((prev) => (prev ? prev + " " + data.text : data.text));
             } else if (data.type === "latency_metrics") {
               lastBackendMetrics = data;
             } else if (data.type === "turn_complete") {
+              droppingStaleAudio = false;
               const bm = lastBackendMetrics || {};
               const rxLatency = turnFirstAudioRxLatencyMs;
               const rxToPlay = turnRxToPlayMs;
@@ -1012,11 +1118,20 @@ export function useVoiceConversation(
                   return;
                 }
                 if (s.active) {
-                  setPhase("listening");
-                  setSaid("");
+                  // V-05: Keep UI in thinking phase if background tool/reasoning is still IN_PROGRESS
+                  if (interactionStatus !== "IDLE") {
+                    turnCompleteAwaitingIdle = true;
+                    setPhase("thinking");
+                  } else {
+                    turnCompleteAwaitingIdle = false;
+                    setPhase("listening");
+                    setSaid("");
+                  }
                 }
               }, delay);
             } else if (data.type === "interrupted") {
+              droppingStaleAudio = false;
+              turnCompleteAwaitingIdle = false;
               turnFirstAudioRxLatencyMs = null;
               turnRxToPlayMs = null;
               stopPlayback();
@@ -1044,6 +1159,33 @@ export function useVoiceConversation(
 
       ws.onclose = (ev) => {
         stopPlayback();
+        // V-02: Never fall back to converse() / Kokoro / browser TTS on quota exhaustion or rate limit
+        if (s.quotaHalted || ev.code === 4402 || ev.code === 4429) {
+          s.quotaHalted = true;
+          if (ev.code === 4402) {
+            setVoiceNotice((prev) =>
+              prev ?? {
+                status: "quota_exhausted",
+                message: "Free voice quota reached — continue in text chat.",
+                retryAfterS: null,
+              },
+            );
+          } else if (ev.code === 4429) {
+            setVoiceNotice((prev) =>
+              prev ?? {
+                status: "rate_limited",
+                message: "Voice rate limit hit — cooling down briefly.",
+                retryAfterS: 15,
+              },
+            );
+          }
+          if (!resolved) {
+            resolved = true;
+            resolve(false);
+          }
+          if (s.active) end();
+          return;
+        }
         if (!resolved) {
           s.fallbackReason = s.fallbackReason || `live_ws_closed_before_ready:code=${ev.code}`;
           resolved = true;
@@ -1149,6 +1291,7 @@ export function useVoiceConversation(
     };
     session.current = s;
     setNotice(null);
+    setVoiceNotice(null);
     setHeard(trimmedCmd);
     setPhase("starting");
 
@@ -1190,6 +1333,9 @@ export function useVoiceConversation(
           setHeard(trimmedCmd);
           s.ws.send(JSON.stringify({ type: "text", text: trimmedCmd }));
         }
+        return;
+      }
+      if (s.quotaHalted) {
         return;
       }
     }
@@ -1268,12 +1414,14 @@ export function useVoiceConversation(
     heard,
     said,
     notice,
+    voiceNotice,
     level,
     start,
     end,
     tap,
     captureScreen,
     dismissNotice: () => setNotice(null),
+    dismissVoiceNotice: () => setVoiceNotice(null),
   };
 }
 

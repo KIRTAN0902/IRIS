@@ -109,7 +109,7 @@ async def test_voice_bridge_set_handsfree_mode_emits_ws_control_event():
             sent.append(payload)
 
     bridge = UnifiedVoiceBridge(db_factory=lambda: None, user=None, client_ws=FakeWS())  # type: ignore[arg-type]
-    assert bridge.set_handsfree_mode in bridge.get_callable_tools()
+    assert hasattr(bridge, "set_handsfree_mode")
 
     res_on = await bridge.dispatch_tool_call("set_handsfree_mode", {"enabled": True})
     assert res_on["handsfree"] is True

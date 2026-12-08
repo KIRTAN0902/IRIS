@@ -371,9 +371,9 @@ def test_voice_bridge_marks_slow_tools_non_blocking():
     tools = bridge.get_live_tools()
     assert len(tools) == 1
     decls = {d.name: d for d in tools[0].function_declarations}
-    for slow_name in ("dispatch_autonomous_task", "execute_iris_command", "manage_daily_tasks", "inspect_current_screen"):
+    for slow_name in ("dispatch_autonomous_task", "execute_iris_command", "manage_daily_tasks", "capture_and_explain_screen", "query_brain", "get_today_overview"):
         assert decls[slow_name].behavior == types.Behavior.NON_BLOCKING
-    assert decls["set_handsfree_mode"].behavior != types.Behavior.NON_BLOCKING
+    assert decls["resolve_pending_approval"].behavior != types.Behavior.NON_BLOCKING
 
 
 @pytest.mark.asyncio
@@ -503,12 +503,12 @@ def test_live_model_chain_defaults_to_gemini_4_live_with_3_8_failover(monkeypatc
     fresh = Settings(_env_file=None)
     assert fresh.ai_live_model == "gemini-4-live"
     assert fresh.ai_live_fallback_models == "gemini-3.8-live"
-    assert fresh.ai_live_thinking_level == ""
+    assert fresh.ai_live_thinking_level == "low"
     assert is_paid_only_gemini_model("gemini-4-live") is False
 
     monkeypatch.setattr(settings, "ai_live_model", "gemini-4-live")
     monkeypatch.setattr(settings, "ai_live_fallback_models", "gemini-3.8-live")
-    monkeypatch.setattr(settings, "ai_live_thinking_level", "")
+    monkeypatch.setattr(settings, "ai_live_thinking_level", "low")
     assert _resolve_live_model_chain() == ["gemini-4-live", "gemini-3.8-live"]
 
     cfg = _build_live_connect_config(
@@ -518,7 +518,8 @@ def test_live_model_chain_defaults_to_gemini_4_live_with_3_8_failover(monkeypatc
         tools_list=[],
         model_name="gemini-4-live",
     )
-    assert getattr(cfg, "thinking_config", None) is None
+    assert getattr(cfg, "thinking_config", None) is not None
+    assert cfg.thinking_config.include_thoughts is False
 
 
 def test_live_websocket_fails_over_from_gemini_4_live_to_3_8_and_forwards_interaction_status(client, monkeypatch):

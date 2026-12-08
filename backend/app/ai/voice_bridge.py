@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from typing import Any, Callable
 import uuid
@@ -28,6 +29,67 @@ from app.services.screen_perception_service import screen_perception_service
 logger = logging.getLogger("iris.ai.voice_bridge")
 
 _windows_executor = WindowsDeviceExecutor()
+
+_UUID_RE = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
+_URL_RE = re.compile(r"https?://\S+")
+_MD_LINK_RE = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
+_MD_CODE_RE = re.compile(r"```[\s\S]*?```|`([^`]*)`")
+_ISO_TS_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}T(\d{2}:\d{2})(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?\b")
+
+
+def format_voice_tool_result(payload: Any, max_chars: int = 550) -> str:
+    """Convert any tool output into concise, spoken-ready plain text scrubbed of secrets & UUIDs."""
+    if payload is None:
+        return "Done."
+
+    def _flatten(obj: Any) -> str:
+        if isinstance(obj, str):
+            return obj
+        if isinstance(obj, (int, float, bool)):
+            return str(obj)
+        if isinstance(obj, list):
+            parts = [_flatten(item) for item in obj[:5]]
+            return "; ".join(p for p in parts if p)
+        if isinstance(obj, dict):
+            for key in ("spoken_summary", "summary", "message", "confirmation", "result", "error"):
+                val = obj.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+            pairs = []
+            for k, v in obj.items():
+                if k in {"id", "uuid", "task_id", "reminder_id", "episode_id", "handoff_id", "canonical_key", "url"}:
+                    continue
+                if v is None or v == "" or v == [] or v == {}:
+                    continue
+                flat_v = _flatten(v)
+                if flat_v:
+                    pairs.append(f"{k.replace('_', ' ')}: {flat_v}")
+            return "; ".join(pairs[:6]) if pairs else "Done."
+        return str(obj)
+
+    text = _flatten(payload)
+    text = _MD_CODE_RE.sub(lambda m: m.group(1) or " ", text)
+    text = _MD_LINK_RE.sub(r"\1", text)
+    text = _URL_RE.sub("", text)
+    text = _UUID_RE.sub("", text)
+    text = _ISO_TS_RE.sub(r"\1", text)
+    text = re.sub(r"[{}[\]*_~#`<>|]", " ", text)
+    text = re.sub(r"\s+", " ", text).strip(" ;,")
+
+    try:
+        from app.mcp.policy import ContextPolicyEngine
+
+        scrubbed, _ = ContextPolicyEngine().scrub_outbound_payload(text)
+        text = str(scrubbed).strip()
+    except Exception:
+        pass
+
+    if not text:
+        return "Done."
+    if len(text) <= max_chars:
+        return text
+    cut = text[: max(1, max_chars - 1)].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return f"{cut}." if cut else text[:max_chars]
 
 
 class UnifiedVoiceBridge:
@@ -54,6 +116,7 @@ class UnifiedVoiceBridge:
         self._loop_factory: Callable[..., AutonomousLaptopLoop] | None = None
         self._web_research_service: Any | None = None
         self._reminder_service: Any | None = None
+        self._vision_analyzer: Callable[[bytes, str], Any] | None = None
 
     def attach_live_session(self, session: Any) -> None:
         """Attach an active Gemini Live session for mid-session status and approval prompts."""
@@ -161,7 +224,7 @@ class UnifiedVoiceBridge:
 
         return await asyncio.to_thread(system_app_registry.launch_app, app_name)
 
-    async def execute_action_batch(self, actions: list[dict[str, Any]]) -> dict[str, Any]:
+    async def execute_action_batch(self, actions: list[dict[str, Any]]) -> str:
         """Execute a deterministic sequence of desktop steps (launch_app, wait_for_window, focus_window, type_text, hotkey, press_key, click, scroll, wait) in ONE tool call."""
         loop = (
             self._loop_factory(
@@ -174,7 +237,15 @@ class UnifiedVoiceBridge:
                 request_voice_approval=self.request_voice_approval,
             )
         )
-        return await loop.execute_action_batch(actions)
+        res = await loop.execute_action_batch(actions)
+        if isinstance(res, dict):
+            ok = res.get("success", res.get("status") == "done")
+            steps = res.get("steps_executed") or len(actions)
+            summary = res.get("spoken_summary") or res.get("summary") or (
+                f"Completed {steps} desktop action(s)." if ok else f"Desktop action failed: {res.get('error', 'unknown error')}."
+            )
+            return format_voice_tool_result(summary, max_chars=300)
+        return format_voice_tool_result(res, max_chars=300)
 
     async def set_screen_watch(self, enabled: bool) -> dict[str, Any]:
         """Start or stop continuous 1 FPS live screen watching during a Gemini Live voice session."""
@@ -199,7 +270,214 @@ class UnifiedVoiceBridge:
             ev.set()
         return {"status": "resolved", "approval_token": token, "approved": bool(approved)}
 
-    # --- Core Universal Capabilities -----------------------------------------
+    # --- Core Universal & Brain v2 Voice Capabilities ------------------------
+
+    async def get_today_overview(self) -> str:
+        """Get today's current schedule block, top pending tasks, upcoming reminders, and unread briefing in one fast call."""
+        def _run_sync() -> str:
+            from app.intelligence.situation import build_situation
+            from app.models.enums import TaskStatus
+            from app.models.task import Task
+            from app.services.reminders import default_reminder_service
+
+            parts: list[str] = []
+            with self.db_factory() as db:
+                try:
+                    sit = build_situation(db, self.user)
+                    cur_block = sit.get("current_block") or sit.get("active_block")
+                    if isinstance(cur_block, dict) and cur_block.get("title"):
+                        parts.append(f"Current block: {cur_block['title']}")
+                    next_block = sit.get("next_block")
+                    if isinstance(next_block, dict) and next_block.get("title"):
+                        start = next_block.get("start_time") or ""
+                        parts.append(f"Next: {next_block['title']}" + (f" at {start}" if start else ""))
+                except Exception:
+                    pass
+
+                try:
+                    open_tasks = (
+                        db.query(Task)
+                        .filter(
+                            Task.user_id == self.user.id,
+                            Task.status.in_([TaskStatus.TODO.value, TaskStatus.IN_PROGRESS.value]),
+                        )
+                        .order_by(Task.deadline.asc().nullslast(), Task.priority.desc())
+                        .limit(3)
+                        .all()
+                    )
+                    if open_tasks:
+                        t_list = ", ".join(t.title for t in open_tasks)
+                        parts.append(f"Top tasks: {t_list}")
+                    else:
+                        parts.append("No open tasks")
+                except Exception:
+                    pass
+
+                try:
+                    svc = self._reminder_service or default_reminder_service
+                    rems = svc.list_reminders(db)
+                    pending_rems = [r for r in (rems or []) if str(r.get("status", "")).lower() in ("pending", "snoozed", "active")][:2]
+                    if pending_rems:
+                        r_list = ", ".join(str(r.get("title") or "Reminder") for r in pending_rems)
+                        parts.append(f"Upcoming reminders: {r_list}")
+                except Exception:
+                    pass
+
+                try:
+                    from app.services.proactive_briefing import ProactiveBriefingService
+
+                    badge = ProactiveBriefingService().render_unread_nudge_badge(db)
+                    if badge:
+                        parts.append(badge.splitlines()[0][:100])
+                except Exception:
+                    pass
+
+            return format_voice_tool_result(". ".join(parts) if parts else "Your schedule and task list are clear.", max_chars=400)
+
+        return await asyncio.to_thread(_run_sync)
+
+    async def query_brain(self, query: str, project: str = "", include_sleeping: bool = True) -> str:
+        """Query IRIS Brain v2 for project plans, tech stacks, past decisions, preferences, or handoffs."""
+        def _run_sync() -> str:
+            from app.mcp.gateway import BrainGateway
+            from app.mcp.organizer import EmbeddingService, KnowledgeOrganizer
+            from app.mcp.policy import ContextPolicyEngine
+
+            policy = ContextPolicyEngine()
+            gateway = BrainGateway(
+                organizer=KnowledgeOrganizer(embedding_service=EmbeddingService(allow_remote=False)),
+                policy=policy,
+            )
+            with self.db_factory() as db:
+                res = gateway.query(
+                    db,
+                    query=(query or "").strip() or "active projects",
+                    project_key=(project or "").strip() or None,
+                    limit=5,
+                    hops=1,
+                    include_secrets=False,
+                    include_archived=False,
+                    include_sleeping=bool(include_sleeping),
+                    layer_scope="all",
+                ).to_dict()
+            nodes = res.get("nodes") or []
+            if not nodes:
+                return format_voice_tool_result(f"No Brain records matched {query}.", max_chars=240)
+            snippets = []
+            for n in nodes[:4]:
+                title = str(n.get("title") or "").strip()
+                summary = str(n.get("summary") or "").strip()
+                snippets.append(f"{title}: {summary[:100]}" if summary and summary.lower() != title.lower() else title)
+            return format_voice_tool_result("; ".join(snippets), max_chars=500)
+
+        return await asyncio.to_thread(_run_sync)
+
+    async def curate_knowledge(
+        self,
+        title: str,
+        summary: str,
+        node_type: str = "fact",
+        project: str = "",
+    ) -> str:
+        """Save or update a durable fact, decision, preference, or project note in IRIS Brain v2."""
+        def _run_sync() -> str:
+            from app.core.database import begin_immediate_write
+            from app.mcp.gateway import BrainGateway
+            from app.mcp.ingestion import IngestEnvelope
+            from app.mcp.organizer import EmbeddingService, KnowledgeOrganizer
+            from app.mcp.policy import ContextPolicyEngine
+
+            clean_title = (title or "").strip()[:120]
+            clean_summary = (summary or "").strip()[:400]
+            if not clean_title:
+                return "I need a title or fact to save to memory."
+            allowed_types = {"fact", "decision", "preference", "project", "note", "goal", "checkpoint"}
+            ntype = (node_type or "fact").strip().lower()
+            if ntype not in allowed_types:
+                ntype = "fact"
+
+            policy = ContextPolicyEngine()
+            gateway = BrainGateway(
+                organizer=KnowledgeOrganizer(embedding_service=EmbeddingService(allow_remote=False)),
+                policy=policy,
+            )
+            with self.db_factory() as db:
+                with begin_immediate_write(db):
+                    gateway.ingest(
+                        db,
+                        IngestEnvelope(
+                            source_type="iris_voice_curate",
+                            source_client="iris_voice",
+                            raw_content=f"{clean_title}: {clean_summary}",
+                            project_hint=(project or "").strip() or None,
+                            structured_nodes=[
+                                {
+                                    "node_type": ntype,
+                                    "title": clean_title,
+                                    "summary": clean_summary or clean_title,
+                                    "status": "active",
+                                    "importance": 0.75,
+                                }
+                            ],
+                            record_episode=True,
+                        ),
+                    )
+            return format_voice_tool_result(f"Saved to IRIS Brain: {clean_title}.", max_chars=240)
+
+        return await asyncio.to_thread(_run_sync)
+
+    async def capture_and_explain_screen(self, question: str = "What is currently on my screen?") -> str:
+        """Capture a single on-demand screenshot and explain what is on the Windows screen without burning Live video quota."""
+        from app.computer.screen_perception import capture_live_frame_jpeg
+        from app.core.config import settings
+
+        jpeg_bytes, _frame_hash, meta = await asyncio.to_thread(
+            capture_live_frame_jpeg,
+            max_dim=1280,
+            quality=75,
+        )
+        if not jpeg_bytes:
+            err = meta.get("error") if isinstance(meta, dict) else "Screen capture unavailable"
+            return format_voice_tool_result(f"Could not capture the screen: {err}.", max_chars=240)
+
+        prompt = (
+            f"Answer the user's question about this Windows desktop screenshot in 2-4 crisp, natural spoken sentences. "
+            f"No markdown, no bullet lists, no UUIDs. Active window: {meta.get('window_title', 'unknown')}. "
+            f"Question: {(question or 'What is on my screen?').strip()}"
+        )
+
+        if self._vision_analyzer is not None:
+            res = self._vision_analyzer(jpeg_bytes, prompt)
+            if asyncio.iscoroutine(res):
+                res = await res
+            return format_voice_tool_result(str(res), max_chars=520)
+
+        def _call_vision_sync() -> str:
+            from google.genai import types
+            from app.ai import voice as voice_mod
+
+            raw_model = (getattr(settings, "ai_vision_model", None) or "gemini-3.1-flash-lite").strip()
+            model_id = raw_model.split(":", 1)[1] if ":" in raw_model else raw_model
+            client = voice_mod.get_genai_client()
+            resp = client.models.generate_content(
+                model=model_id,
+                contents=[
+                    types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg"),
+                    prompt,
+                ],
+            )
+            return getattr(resp, "text", None) or "I captured your screen but could not extract a summary."
+
+        try:
+            text = await asyncio.to_thread(_call_vision_sync)
+            return format_voice_tool_result(text, max_chars=520)
+        except Exception as exc:
+            logger.warning("Out-of-band screen explanation failed: %s", exc)
+            win = (meta.get("window_title") or "your desktop") if isinstance(meta, dict) else "your desktop"
+            return format_voice_tool_result(
+                f"I see {win} is active, but the vision analyzer hit an error: {type(exc).__name__}.",
+                max_chars=260,
+            )
 
     async def execute_iris_command(self, command: str) -> str:
         """Execute any natural language request, complex query, or task through the unified P1 IRIS Supervisor."""
@@ -209,7 +487,7 @@ class UnifiedVoiceBridge:
                 user=self.user,
                 user_message=command,
             )
-            return response.message
+            return format_voice_tool_result(response.message, max_chars=550)
 
     async def open_application(
         self, app_name: str, target_device: str = "", arguments: str = ""
@@ -254,62 +532,65 @@ class UnifiedVoiceBridge:
                 return f"I couldn't open {clean_app} on your phone: {res.error}"
 
         # 2. Windows Laptop Execution via Dynamic Windows Engine
-        with self.db_factory() as db:
-            from app.services import mesh_relay_service as mrs
-            if not mrs.is_local_windows_host():
-                if not default_registry.is_device_online(DeviceType.WINDOWS_LAPTOP, db=db, user_id=str(self.user.id)):
-                    return "Your Windows laptop is currently offline or unreachable on the Sovereign Mesh."
+        def _run_win_open() -> str:
+            with self.db_factory() as db:
+                from app.services import mesh_relay_service as mrs
+                if not mrs.is_local_windows_host():
+                    if not default_registry.is_device_online(DeviceType.WINDOWS_LAPTOP, db=db, user_id=str(self.user.id)):
+                        return "Your Windows laptop is currently offline or unreachable on the Sovereign Mesh."
 
-            req = DeviceExecutionRequest(
-                target_device_id="laptop_windows",
-                target_device_type=DeviceType.WINDOWS_LAPTOP,
-                capability_id="windows.app.launch",
-                parameters={"app_name": clean_app, "argument": arguments},
-                correlation_id=self.correlation_id,
-            )
-            res = _windows_executor.execute(req)
-            if res.success:
-                data = res.data or {}
-                if "browser" in data:
-                    return f"Opened {clean_app.title()} in {data.get('browser')} at {data.get('url')} on your Windows laptop."
-                return f"Opened {data.get('app_name', clean_app.title())} on your Windows laptop."
-            return f"Could not open {clean_app} on your laptop: {res.error}"
+                req = DeviceExecutionRequest(
+                    target_device_id="laptop_windows",
+                    target_device_type=DeviceType.WINDOWS_LAPTOP,
+                    capability_id="windows.app.launch",
+                    parameters={"app_name": clean_app, "argument": arguments},
+                    correlation_id=self.correlation_id,
+                )
+                res = _windows_executor.execute(req)
+                if res.success:
+                    data = res.data or {}
+                    if "browser" in data:
+                        return f"Opened {clean_app.title()} in {data.get('browser')} at {data.get('url')} on your Windows laptop."
+                    return f"Opened {data.get('app_name', clean_app.title())} on your Windows laptop."
+                return f"Could not open {clean_app} on your laptop: {res.error}"
+
+        return await asyncio.to_thread(_run_win_open)
 
     async def get_battery_status(self, target_device: str = "") -> str:
         """Check the live battery percentage, charging state, and power telemetry of the laptop or phone."""
-        with self.db_factory() as db:
-            low = target_device.lower()
-            lines = []
+        low = target_device.lower()
+        lines = []
 
-            # Check Laptop Battery
-            if not target_device or any(k in low for k in ["laptop", "pc", "windows", "workstation"]):
-                req_win = DeviceExecutionRequest(
-                    target_device_id="laptop_windows",
-                    target_device_type=DeviceType.WINDOWS_LAPTOP,
-                    capability_id="windows.system.battery",
-                )
-                res_win = _windows_executor.execute(req_win)
-                if res_win.success and res_win.data:
-                    pct = res_win.data.get("battery_level_percent")
-                    chg = res_win.data.get("is_charging")
-                    state = "charging" if chg else "on battery"
-                    lines.append(f"Laptop battery is at {pct}% ({state})." if pct is not None else "Laptop is plugged into AC power.")
+        # Check Laptop Battery
+        if not target_device or any(k in low for k in ["laptop", "pc", "windows", "workstation"]):
+            req_win = DeviceExecutionRequest(
+                target_device_id="laptop_windows",
+                target_device_type=DeviceType.WINDOWS_LAPTOP,
+                capability_id="windows.system.battery",
+            )
+            res_win = await asyncio.to_thread(_windows_executor.execute, req_win)
+            if res_win.success and res_win.data:
+                pct = res_win.data.get("battery_level_percent")
+                chg = res_win.data.get("is_charging")
+                state = "charging" if chg else "on battery"
+                lines.append(f"Laptop battery is at {pct}% ({state})." if pct is not None else "Laptop is plugged into AC power.")
 
-            # Check Phone Battery
-            if not target_device or any(k in low for k in ["phone", "mobile", "android"]):
-                req_phone = DeviceExecutionRequest(
-                    target_device_id="phone_android",
-                    target_device_type=DeviceType.ANDROID_PHONE,
-                    capability_id="android.system.battery",
-                )
+        # Check Phone Battery
+        if not target_device or any(k in low for k in ["phone", "mobile", "android"]):
+            req_phone = DeviceExecutionRequest(
+                target_device_id="phone_android",
+                target_device_type=DeviceType.ANDROID_PHONE,
+                capability_id="android.system.battery",
+            )
+            with self.db_factory() as db:
                 res_phone = await android_device_executor.execute_async(req_phone, db=db, user_id=str(self.user.id))
-                if res_phone.success and res_phone.data:
-                    pct = res_phone.data.get("battery_level")
-                    chg = res_phone.data.get("is_charging")
-                    state = "charging" if chg else "on battery"
-                    lines.append(f"Phone battery is at {pct}% ({state})." if pct is not None else "Phone battery status is available.")
+            if res_phone.success and res_phone.data:
+                pct = res_phone.data.get("battery_level")
+                chg = res_phone.data.get("is_charging")
+                state = "charging" if chg else "on battery"
+                lines.append(f"Phone battery is at {pct}% ({state})." if pct is not None else "Phone battery status is available.")
 
-            return " ".join(lines) if lines else "Battery telemetry could not be retrieved."
+        return " ".join(lines) if lines else "Battery telemetry could not be retrieved."
 
     async def lock_workstation(self) -> str:
         """Immediately lock the Windows laptop workstation display for security and privacy."""
@@ -318,7 +599,7 @@ class UnifiedVoiceBridge:
             target_device_type=DeviceType.WINDOWS_LAPTOP,
             capability_id="windows.system.lock",
         )
-        res = _windows_executor.execute(req)
+        res = await asyncio.to_thread(_windows_executor.execute, req)
         return "Windows workstation locked." if res.success else f"Could not lock workstation: {res.error}"
 
     async def manage_daily_tasks(
@@ -330,54 +611,62 @@ class UnifiedVoiceBridge:
         estimated_minutes: int = 30,
     ) -> str:
         """Create, inspect, or complete tasks in IRIS core (action: 'create', 'list', 'complete')."""
-        with self.db_factory() as db:
-            act = action.lower().strip()
-            if act == "create":
-                if not title:
-                    return "Task title is required to create a task."
-                from app.models.enums import LifeArea, TaskPriority
-                from app.schemas.task import TaskCreate
-                from app.services import task_service
+        def _run_sync() -> str:
+            with self.db_factory() as db:
+                act = action.lower().strip()
+                if act == "create":
+                    if not title:
+                        return "Task title is required to create a task."
+                    from app.models.enums import LifeArea, TaskPriority
+                    from app.schemas.task import TaskCreate
+                    from app.services import task_service
 
-                t_in = TaskCreate(
-                    title=title,
-                    area=LifeArea.PERSONAL,
-                    priority=getattr(TaskPriority, priority.upper(), TaskPriority.MEDIUM),
-                    estimated_duration=estimated_minutes,
-                )
-                t = task_service.create_task(db, self.user.id, t_in)
-                return f"Created task #{t.id}: '{t.title}' with {t.priority.title()} priority."
+                    t_in = TaskCreate(
+                        title=title,
+                        area=LifeArea.PERSONAL,
+                        priority=getattr(TaskPriority, priority.upper(), TaskPriority.MEDIUM),
+                        estimated_duration=estimated_minutes,
+                    )
+                    t = task_service.create_task(db, self.user.id, t_in)
+                    safe_title = format_voice_tool_result(t.title, max_chars=140)
+                    return f"Created task #{t.id}: '{safe_title}' with {t.priority.title()} priority."
 
-            elif act in ("list", "get", "today"):
-                from app.models.enums import TaskStatus
-                from app.models.task import Task
+                elif act in ("list", "get", "today"):
+                    from app.models.enums import TaskStatus
+                    from app.models.task import Task
 
-                open_tasks = (
-                    db.query(Task)
-                    .filter(Task.user_id == self.user.id, Task.status.in_([TaskStatus.TODO.value, TaskStatus.IN_PROGRESS.value]))
-                    .order_by(Task.deadline.asc().nullslast(), Task.priority.desc())
-                    .all()
-                )
-                if not open_tasks:
-                    return "You have no open tasks scheduled for today."
-                task_items = [f"{t.title} ({t.priority.title()} priority)" for t in open_tasks[:5]]
-                return f"You have {len(open_tasks)} open task(s): " + "; ".join(task_items) + "."
+                    open_tasks = (
+                        db.query(Task)
+                        .filter(Task.user_id == self.user.id, Task.status.in_([TaskStatus.TODO.value, TaskStatus.IN_PROGRESS.value]))
+                        .order_by(Task.deadline.asc().nullslast(), Task.priority.desc())
+                        .all()
+                    )
+                    if not open_tasks:
+                        return "You have no open tasks scheduled for today."
+                    task_items = [f"{t.title} ({t.priority.title()} priority)" for t in open_tasks[:5]]
+                    return format_voice_tool_result(
+                        f"You have {len(open_tasks)} open task(s): " + "; ".join(task_items) + ".",
+                        max_chars=450,
+                    )
 
-            elif act in ("complete", "done", "finish"):
-                from app.models.task import Task
-                from app.services import task_service
+                elif act in ("complete", "done", "finish"):
+                    from app.models.task import Task
+                    from app.services import task_service
 
-                t = None
-                if task_id:
-                    t = db.query(Task).filter(Task.user_id == self.user.id, Task.id == task_id).first()
-                elif title:
-                    t = db.query(Task).filter(Task.user_id == self.user.id, Task.title.ilike(f"%{title}%")).first()
-                if not t:
-                    return f"Could not find a task matching '{title or task_id}'."
-                task_service.complete_task(db, self.user.id, t.id, None)
-                return f"Marked task #{t.id} '{t.title}' as completed."
+                    t = None
+                    if task_id:
+                        t = db.query(Task).filter(Task.user_id == self.user.id, Task.id == task_id).first()
+                    elif title:
+                        t = db.query(Task).filter(Task.user_id == self.user.id, Task.title.ilike(f"%{title}%")).first()
+                    if not t:
+                        return f"Could not find a task matching {title or task_id}."
+                    task_service.complete_task(db, self.user.id, t.id, None)
+                    safe_title = format_voice_tool_result(t.title, max_chars=140)
+                    return f"Marked task #{t.id} '{safe_title}' as completed."
 
-            return f"Unrecognized task action '{action}'."
+                return f"Unrecognized task action {action}."
+
+        return await asyncio.to_thread(_run_sync)
 
     async def inspect_current_screen(
         self, target_device: str = "", question: str = ""
@@ -466,16 +755,19 @@ class UnifiedVoiceBridge:
         """Mint a single-use Tier-2 secret approval ticket for an external AI client."""
         from app.agent.tools.brain import approve_secret_share_action
 
-        db = self.db_factory()
-        try:
-            return approve_secret_share_action(
-                db,
-                client_id=client_id,
-                scope_hint=scope_hint,
-                ttl_seconds=ttl_seconds,
-            )
-        finally:
-            db.close()
+        def _run_sync() -> dict[str, Any]:
+            db = self.db_factory()
+            try:
+                return approve_secret_share_action(
+                    db,
+                    client_id=client_id,
+                    scope_hint=scope_hint,
+                    ttl_seconds=ttl_seconds,
+                )
+            finally:
+                db.close()
+
+        return await asyncio.to_thread(_run_sync)
 
     async def ingest_clipboard_handoff(
         self,
@@ -486,16 +778,19 @@ class UnifiedVoiceBridge:
         """Capture current Windows clipboard text verbatim into IRIS Brain as a pending handoff."""
         from app.agent.tools.brain import ingest_clipboard_handoff_action
 
-        db = self.db_factory()
-        try:
-            return ingest_clipboard_handoff_action(
-                db,
-                project=project,
-                title=title,
-                target_client=target_client,
-            )
-        finally:
-            db.close()
+        def _run_sync() -> dict[str, Any]:
+            db = self.db_factory()
+            try:
+                return ingest_clipboard_handoff_action(
+                    db,
+                    project=project,
+                    title=title,
+                    target_client=target_client,
+                )
+            finally:
+                db.close()
+
+        return await asyncio.to_thread(_run_sync)
 
     async def web_research(
         self,
@@ -511,8 +806,28 @@ class UnifiedVoiceBridge:
         db = self.db_factory()
         try:
             if (mode or "search").strip().lower() == "read_url":
-                return await svc.read_url(url, db=db)
-            return await svc.search(query, max_results=max_results, db=db)
+                raw = await svc.read_url(url, db=db)
+                if isinstance(raw, dict):
+                    title = raw.get("title") or ""
+                    body = raw.get("excerpt") or raw.get("content") or raw.get("summary") or raw.get("error") or ""
+                    summary = format_voice_tool_result(f"{title}: {body}" if title else body, max_chars=520)
+                    return {"ok": bool(raw.get("ok", True)), "summary": summary}
+                return {"ok": True, "summary": format_voice_tool_result(raw, max_chars=520)}
+            raw = await svc.search(query, max_results=max_results, db=db)
+            if isinstance(raw, dict):
+                results = raw.get("results") or []
+                facts = []
+                for item in results[:3]:
+                    t = str(item.get("title") or "").strip()
+                    s = str(item.get("snippet") or item.get("summary") or "").strip()
+                    facts.append(f"{t}: {s[:110]}" if s else t)
+                summary = format_voice_tool_result("; ".join(facts) if facts else raw, max_chars=520)
+                return {
+                    "ok": bool(raw.get("ok", True)),
+                    "count": int(raw.get("count", len(results))),
+                    "summary": summary,
+                }
+            return {"ok": True, "count": 0, "summary": format_voice_tool_result(raw, max_chars=520)}
         finally:
             db.close()
 
@@ -538,7 +853,7 @@ class UnifiedVoiceBridge:
             db = self.db_factory()
             try:
                 if act == "create":
-                    return svc.create_reminder(
+                    res = svc.create_reminder(
                         db,
                         title=title,
                         due_at=due_at or None,
@@ -547,14 +862,38 @@ class UnifiedVoiceBridge:
                         recurrence=recurrence or "none",
                         project_slug=project_slug or None,
                     )
+                    when = f"in {in_minutes} minutes" if in_minutes > 0 else (res.get("due_at") or due_at or "soon")
+                    spoken = format_voice_tool_result(f"Reminder set: {res.get('title', title)} for {when}.", max_chars=240)
+                    return {
+                        "ok": True,
+                        "title": res.get("title", title),
+                        "timezone": res.get("timezone", "Asia/Kolkata"),
+                        "summary": spoken,
+                    }
                 if act == "snooze":
-                    return svc.snooze_reminder(db, reminder_id, minutes=minutes, until=due_at or None)
+                    svc.snooze_reminder(db, reminder_id, minutes=minutes, until=due_at or None)
+                    return {"ok": True, "summary": format_voice_tool_result(f"Snoozed reminder by {minutes} minutes.", max_chars=200)}
                 if act == "complete":
-                    return svc.complete_reminder(db, reminder_id)
+                    svc.complete_reminder(db, reminder_id)
+                    return {"ok": True, "summary": "Marked reminder as completed."}
                 if act == "cancel":
-                    return svc.cancel_reminder(db, reminder_id)
+                    svc.cancel_reminder(db, reminder_id)
+                    return {"ok": True, "summary": "Cancelled reminder."}
                 items = svc.list_reminders(db)
-                return {"reminders": items, "count": len(items)}
+                if not items:
+                    return {"ok": True, "count": 0, "summary": "You have no active reminders."}
+                spoken = [
+                    f"{r.get('title', 'Reminder')} ({r.get('status', 'pending')})"
+                    for r in items[:5]
+                ]
+                return {
+                    "ok": True,
+                    "count": len(items),
+                    "summary": format_voice_tool_result(
+                        f"You have {len(items)} reminder(s): " + "; ".join(spoken) + ".",
+                        max_chars=450,
+                    ),
+                }
             finally:
                 db.close()
 
@@ -563,37 +902,39 @@ class UnifiedVoiceBridge:
     # --- Tool Registration for LiveConnectConfig -----------------------------
 
     NON_BLOCKING_TOOLS: frozenset[str] = frozenset({
+        "get_today_overview",
+        "query_brain",
+        "curate_knowledge",
+        "capture_and_explain_screen",
+        "manage_daily_tasks",
+        "manage_reminders",
+        "web_research",
         "launch_app",
         "execute_action_batch",
-        "set_screen_watch",
         "dispatch_autonomous_task",
+        # Legacy aliases kept non-blocking if called
+        "set_screen_watch",
         "execute_iris_command",
-        "manage_daily_tasks",
         "inspect_current_screen",
         "approve_secret_share",
         "ingest_clipboard_handoff",
-        "web_research",
-        "manage_reminders",
     })
 
     def get_callable_tools(self) -> list[Callable[..., Any]]:
-        """Returns the list of typed functions to pass into Google GenAI LiveConnectConfig."""
+        """Returns the lean 12-tool set passed into Google GenAI LiveConnectConfig."""
         return [
-            self.set_handsfree_mode,
+            self.get_today_overview,
+            self.query_brain,
+            self.curate_knowledge,
+            self.capture_and_explain_screen,
+            self.manage_daily_tasks,
+            self.manage_reminders,
+            self.web_research,
             self.launch_app,
             self.execute_action_batch,
-            self.set_screen_watch,
             self.dispatch_autonomous_task,
-            self.resolve_pending_approval,
-            self.launch_mobile_app,
-            self.inspect_current_screen,
-            self.query_screen_followup,
-            self.manage_daily_tasks,
             self.execute_iris_command,
-            self.approve_secret_share,
-            self.ingest_clipboard_handoff,
-            self.web_research,
-            self.manage_reminders,
+            self.resolve_pending_approval,
         ]
 
     def get_live_tools(self, client: Any = None) -> list[Any]:
@@ -624,6 +965,10 @@ class UnifiedVoiceBridge:
 
         t0 = _time.perf_counter()
         tool_map: dict[str, Callable[..., Any]] = {
+            "get_today_overview": self.get_today_overview,
+            "query_brain": self.query_brain,
+            "curate_knowledge": self.curate_knowledge,
+            "capture_and_explain_screen": self.capture_and_explain_screen,
             "set_handsfree_mode": self.set_handsfree_mode,
             "launch_app": self.launch_app,
             "execute_action_batch": self.execute_action_batch,

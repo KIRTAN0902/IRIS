@@ -71,6 +71,7 @@ def test_smart_on_turn_vision_sends_ram_jpeg_before_audio_stream_end_and_skips_d
 
     app = create_app()
     with (
+        patch("app.api.routes.voice.settings.ai_live_smart_vision", True),
         patch("app.api.routes.voice.voice.is_live_enabled", return_value=True),
         patch("app.api.routes.voice.voice.get_genai_client", return_value=fake_client),
         patch("app.api.routes.voice._load_live_voice_context", return_value=(fake_user, "Kirtan", "", "")),
@@ -121,6 +122,7 @@ def test_set_screen_watch_starts_and_stops_cleanly_on_disconnect():
 
     app = create_app()
     with (
+        patch("app.api.routes.voice.settings.ai_live_smart_vision", True),
         patch("app.api.routes.voice.voice.is_live_enabled", return_value=True),
         patch("app.api.routes.voice.voice.get_genai_client", return_value=fake_client),
         patch("app.api.routes.voice._load_live_voice_context", return_value=(fake_user, "Kirtan", "", "")),

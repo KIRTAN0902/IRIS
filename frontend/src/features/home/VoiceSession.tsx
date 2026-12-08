@@ -401,8 +401,21 @@ export function VoiceSessionProvider({ children }: { children: ReactNode }) {
     void runHandsfreeLoop();
   }, [runHandsfreeLoop]);
 
+  const handleVoiceConversationId = useCallback(
+    (cid: number) => {
+      if (!cid || cid <= 0) return;
+      idRef.current = cid;
+      setConversationId(cid);
+      void queryClient.invalidateQueries({ queryKey: ["chat-conversations"] });
+      void queryClient.invalidateQueries({ queryKey: ["chat-conversation", cid] });
+    },
+    [queryClient],
+  );
+
   const voice = useVoiceConversation((text) => onUtteranceRef.current(text), {
     onHandsfreeActivated: enterHandsfreeFromLive,
+    conversationId,
+    onConversationId: handleVoiceConversationId,
   });
 
   const voiceStartRef = useRef(voice.start);

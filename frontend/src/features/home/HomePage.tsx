@@ -256,6 +256,14 @@ function Conversation({
   const voice = useVoiceSession();
   const talking = voice.phase !== "off";
 
+  // Auto-focus text composer when free voice quota is exhausted so Kirtan continues seamlessly
+  useEffect(() => {
+    if (voice.voiceNotice?.status === "quota_exhausted") {
+      const textarea = document.querySelector<HTMLTextAreaElement>("textarea");
+      textarea?.focus();
+    }
+  }, [voice.voiceNotice?.status]);
+
   // Auto-launch voice mode if launched from Android Assistant (?mode=voice or window.__IRIS_AUTO_VOICE__)
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -285,6 +293,44 @@ function Conversation({
 
   const composer = (
     <>
+      {voice.voiceNotice && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="mb-2 flex items-center justify-between gap-3 rounded-xl border border-ops-line bg-ops-panel/95 px-3.5 py-2 text-xs text-ink"
+        >
+          <span className="truncate">
+            {voice.voiceNotice.status === "rate_limited" &&
+            typeof voice.voiceNotice.retryAfterS === "number" &&
+            voice.voiceNotice.retryAfterS > 0
+              ? `Voice rate limit hit — cooling down (${voice.voiceNotice.retryAfterS}s)`
+              : voice.voiceNotice.message}
+          </span>
+          <div className="flex shrink-0 items-center gap-2">
+            {voice.voiceNotice.status === "rate_limited" && (
+              <button
+                type="button"
+                disabled={(voice.voiceNotice.retryAfterS ?? 0) > 0}
+                onClick={() => {
+                  voice.dismissVoiceNotice();
+                  void voice.start();
+                }}
+                className="rounded-md border border-ops-line-bright px-2 py-0.5 text-[11px] font-medium text-ink hover:bg-ops-elevated disabled:opacity-45"
+              >
+                Retry
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={voice.dismissVoiceNotice}
+              className="text-[11px] text-ink-faint hover:text-ink"
+              aria-label="Dismiss voice status"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
       <Composer
         value={input}
         onChange={(value) => { setInput(value); setSubmissionError(null); sendMsg.reset(); }}
@@ -297,7 +343,7 @@ function Conversation({
         imageError={imageError}
         submissionError={submissionError}
       />
-      {voice.notice && !talking && (
+      {voice.notice && !talking && !voice.voiceNotice && (
         <p className="mt-2 px-4 text-center text-[13px] text-ink-faint" role="status">
           {voice.notice}
         </p>
