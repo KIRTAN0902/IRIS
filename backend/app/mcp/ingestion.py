@@ -22,22 +22,61 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable
 
+import numpy as np
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.mcp.bridges import attach_bridges_for_text, ensure_self_anchor
+from app.mcp.invariants import (
+    HUB_ANCHOR_TYPES,
+    _detect_containment_cycle,
+    assert_graph_invariants,
+    capture_graph_stats,
+)
 from app.mcp.ontology import (
     IrisOntology,
     OntologyValidationError,
     OntologyValidator,
     get_default_ontology,
 )
-from app.mcp.organizer import EmbeddingService, KnowledgeOrganizer
+from app.mcp.organizer import EmbeddingService, KnowledgeOrganizer, _sync_node_fts
 from app.mcp.policy import ContextPolicyEngine
 from app.mcp.reconciler import RECONCILABLE_TYPES, reconcile_candidate
 from app.models.knowledge_brain import KBEdge, KBEpisode, KBNode
 from app.utils.datetime import utcnow
+
+COMPATIBLE_L1_SUPERSEDE_TYPES: frozenset[str] = frozenset(
+    {"fact", "decision", "preference", "priority", "knowledge"}
+)
+_TYPE_SPECIFICITY: dict[str, int] = {
+    "decision": 4,
+    "preference": 4,
+    "priority": 3,
+    "knowledge": 2,
+    "fact": 1,
+}
+_UPDATE_SUPERSEDE_MARKERS: tuple[str, ...] = (
+    "switched from",
+    "switch to",
+    "now using",
+    "now uses",
+    "replaced",
+    "instead of",
+    "migrated to",
+    "upgraded to",
+    "changed to",
+    "moved from",
+    "no longer",
+    "dropped",
+    "deprecated",
+    "rebranded",
+)
+_SHELF_NODE_TYPES: frozenset[str] = frozenset({"feature", "pillar", "topic"})
+_ANCHOR_HUB_TYPES: frozenset[str] = frozenset({"project", "domain", "self"})
+_NEGATION_TOKENS: frozenset[str] = frozenset(
+    {"not", "never", "no", "stop", "stopped", "disabled", "avoid", "drop", "dropped"}
+)
 
 _SKELETON_TYPES = ("goal", "project", "domain", "feature", "pillar", "topic", "priority", "person", "task")
 _STOPWORDS = frozenset(
@@ -101,6 +140,342 @@ def _subject_tokens(text_val: str) -> set[str]:
 def _derive_topic_key(title: str, summary: str) -> str:
     tokens = sorted(_subject_tokens(f"{title} {summary[:120]}"))
     return "-".join(tokens[:5]) if tokens else ""
+
+
+def _norm_title_text(val: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (val or "").lower()).strip()
+
+
+def _has_update_supersede_signal(text_val: str) -> bool:
+    low = (text_val or "").lower()
+    return any(marker in low for marker in _UPDATE_SUPERSEDE_MARKERS)
+
+
+def _texts_contradict(a_text: str, b_text: str) -> bool:
+    toks_a = set(re.findall(r"[a-z0-9]+", (a_text or "").lower()))
+    toks_b = set(re.findall(r"[a-z0-9]+", (b_text or "").lower()))
+    if bool(toks_a & _NEGATION_TOKENS) != bool(toks_b & _NEGATION_TOKENS):
+        return True
+    nums_a = set(re.findall(r"\b\d+(?:\.\d+)?\b", a_text or ""))
+    nums_b = set(re.findall(r"\b\d+(?:\.\d+)?\b", b_text or ""))
+    if nums_a and nums_b and nums_a != nums_b:
+        return True
+    return False
+
+
+def _cosine_blobs(blob_a: bytes | None, blob_b: bytes | None) -> float:
+    if not blob_a or not blob_b:
+        return -1.0
+    va = np.frombuffer(blob_a, dtype=np.float32)
+    vb = np.frombuffer(blob_b, dtype=np.float32)
+    if va.size == 0 or va.shape != vb.shape:
+        return -1.0
+    na = float(np.linalg.norm(va))
+    nb = float(np.linalg.norm(vb))
+    if na <= 0.0 or nb <= 0.0:
+        return -1.0
+    return float(np.dot(va, vb) / (na * nb))
+
+
+def _collect_hub_subtree_node_ids(db: Session, parent_node_id: str) -> set[str]:
+    """Collect active node IDs across the owning hub + depth-2 curated shelves (up to 2 hops)."""
+    parent = db.query(KBNode).filter(KBNode.id == parent_node_id).first()
+    if parent is None:
+        return set()
+
+    root_ids: set[str] = {parent.id}
+    # If parent is a shelf (feature/pillar/topic), climb 1 hop to include its owning hub.
+    if parent.node_type in _SHELF_NODE_TYPES:
+        up_edges = (
+            db.query(KBEdge)
+            .filter(
+                KBEdge.valid_to.is_(None),
+                KBEdge.relation_type != "SUPERSEDES",
+                or_(KBEdge.source_node_id == parent.id, KBEdge.target_node_id == parent.id),
+            )
+            .all()
+        )
+        up_ids = {
+            (e.target_node_id if e.source_node_id == parent.id else e.source_node_id)
+            for e in up_edges
+        }
+        if up_ids:
+            hubs = (
+                db.query(KBNode)
+                .filter(KBNode.id.in_(up_ids), KBNode.node_type.in_(_ANCHOR_HUB_TYPES))
+                .all()
+            )
+            for h in hubs:
+                root_ids.add(h.id)
+
+    # Hop 1 from owning hub(s)
+    hop1_edges = (
+        db.query(KBEdge)
+        .filter(
+            KBEdge.valid_to.is_(None),
+            KBEdge.relation_type != "SUPERSEDES",
+            or_(KBEdge.source_node_id.in_(root_ids), KBEdge.target_node_id.in_(root_ids)),
+        )
+        .all()
+    )
+    hop1_ids: set[str] = set()
+    for e in hop1_edges:
+        if e.source_node_id in root_ids:
+            hop1_ids.add(e.target_node_id)
+        if e.target_node_id in root_ids:
+            hop1_ids.add(e.source_node_id)
+    hop1_ids -= root_ids
+    if not hop1_ids:
+        return set()
+
+    # Hop 2 through curated shelf children (feature/pillar/topic)
+    shelf_ids = {
+        n.id
+        for n in db.query(KBNode)
+        .filter(
+            KBNode.id.in_(hop1_ids),
+            KBNode.node_type.in_(_SHELF_NODE_TYPES),
+            KBNode.status.notin_(("archived", "superseded")),
+        )
+        .all()
+    }
+    subtree_ids = set(hop1_ids)
+    if shelf_ids:
+        hop2_edges = (
+            db.query(KBEdge)
+            .filter(
+                KBEdge.valid_to.is_(None),
+                KBEdge.relation_type != "SUPERSEDES",
+                or_(KBEdge.source_node_id.in_(shelf_ids), KBEdge.target_node_id.in_(shelf_ids)),
+            )
+            .all()
+        )
+        for e in hop2_edges:
+            if e.source_node_id in shelf_ids:
+                subtree_ids.add(e.target_node_id)
+            if e.target_node_id in shelf_ids:
+                subtree_ids.add(e.source_node_id)
+
+    return subtree_ids - root_ids
+
+
+def _would_create_cycle(
+    db: Session,
+    source_node_id: str,
+    target_node_id: str,
+    relation_type: str,
+) -> bool:
+    """Return True if adding (source_node_id, target_node_id, relation_type) creates a containment cycle."""
+    active_nodes = (
+        db.query(KBNode.id)
+        .filter(KBNode.status.notin_(("archived", "superseded")))
+        .all()
+    )
+    active_ids = {str(r[0]) for r in active_nodes}
+    active_ids.add(source_node_id)
+    active_ids.add(target_node_id)
+    active_edges = list(db.query(KBEdge).filter(KBEdge.valid_to.is_(None)).all())
+    probe = KBEdge(
+        source_node_id=source_node_id,
+        target_node_id=target_node_id,
+        relation_type=relation_type,
+        weight=1.0,
+    )
+    active_edges.append(probe)
+    return _detect_containment_cycle(active_ids, active_edges)
+
+
+def _expire_node_active_edges(db: Session, node_id: str, *, now: datetime) -> int:
+    """Bi-temporally expire active non-SUPERSEDES edges incident to ``node_id`` (never db.delete)."""
+    active_edges = (
+        db.query(KBEdge)
+        .filter(
+            KBEdge.valid_to.is_(None),
+            KBEdge.relation_type != "SUPERSEDES",
+            or_(KBEdge.source_node_id == node_id, KBEdge.target_node_id == node_id),
+        )
+        .all()
+    )
+    for e in active_edges:
+        e.valid_to = now
+    return len(active_edges)
+
+
+def supersede_node(
+    db: Session,
+    old_key: str,
+    new_key: str,
+    *,
+    reason: str | None = None,
+    organizer: KnowledgeOrganizer | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Explicitly supersede ``old_key`` with ``new_key`` (e.g. project/entity rename or cross-type merge).
+
+    Re-links active child/associative/execution edges from ``old_node`` onto ``new_node``
+    (skipping exact duplicates and cycles, expiring old edges via ``valid_to = now``),
+    marks ``old_node.status = 'superseded'``, creates ``new_node --SUPERSEDES--> old_node``,
+    syncs FTS5, and validates via ``assert_graph_invariants``.
+    """
+    org = organizer or KnowledgeOrganizer(embedding_service=EmbeddingService(allow_remote=False))
+    validator = OntologyValidator(get_default_ontology())
+    ts = now or utcnow()
+
+    def _resolve(ref: str) -> KBNode | None:
+        clean = (ref or "").strip()
+        if not clean:
+            return None
+        return (
+            db.query(KBNode)
+            .filter(or_(KBNode.canonical_key == clean, KBNode.id == clean, KBNode.canonical_key == clean.lower()))
+            .first()
+        )
+
+    old_node = _resolve(old_key)
+    new_node = _resolve(new_key)
+    if old_node is None:
+        raise ValueError(f"Old node '{old_key}' not found.")
+    if new_node is None:
+        raise ValueError(f"New node '{new_key}' not found.")
+    if old_node.id == new_node.id:
+        raise ValueError("Cannot supersede a node with itself.")
+    if not validator.check_supersedes_acyclic(db, new_node.id, old_node.id):
+        raise ValueError(f"SUPERSEDES edge {new_node.canonical_key} -> {old_node.canonical_key} would create a cycle.")
+
+    before_stats = capture_graph_stats(db)
+    if old_node.node_type in HUB_ANCHOR_TYPES and new_node.node_type in HUB_ANCHOR_TYPES:
+        for l2_id, hubs in before_stats.l2_project_hub_map.items():
+            if old_node.id in hubs:
+                hubs.add(new_node.id)
+
+    active_edges = (
+        db.query(KBEdge)
+        .filter(
+            KBEdge.valid_to.is_(None),
+            KBEdge.relation_type != "SUPERSEDES",
+            or_(KBEdge.source_node_id == old_node.id, KBEdge.target_node_id == old_node.id),
+        )
+        .all()
+    )
+
+    edges_relinked = 0
+    edges_expired = 0
+    edges_skipped = 0
+
+    for edge in active_edges:
+        new_src = new_node.id if edge.source_node_id == old_node.id else edge.source_node_id
+        new_tgt = new_node.id if edge.target_node_id == old_node.id else edge.target_node_id
+        edge.valid_to = ts
+        edges_expired += 1
+
+        if new_src == new_tgt:
+            edges_skipped += 1
+            continue
+
+        dup = (
+            db.query(KBEdge)
+            .filter(
+                KBEdge.source_node_id == new_src,
+                KBEdge.target_node_id == new_tgt,
+                KBEdge.relation_type == edge.relation_type,
+                KBEdge.valid_to.is_(None),
+            )
+            .first()
+        )
+        if dup is not None:
+            dup.weight = max(float(dup.weight), float(edge.weight))
+            edges_skipped += 1
+            continue
+
+        if _would_create_cycle(db, new_src, new_tgt, edge.relation_type):
+            edges_skipped += 1
+            continue
+
+        meta: dict[str, Any] = {}
+        try:
+            meta = json.loads(edge.metadata_json or "{}")
+        except Exception:
+            meta = {}
+        meta["relinked_from"] = old_node.canonical_key
+        meta["relinked_at"] = ts.isoformat()
+
+        db.add(
+            KBEdge(
+                source_node_id=new_src,
+                target_node_id=new_tgt,
+                relation_type=edge.relation_type,
+                weight=edge.weight,
+                metadata_json=json.dumps(meta, default=str),
+                valid_from=ts,
+            )
+        )
+        db.flush()
+        edges_relinked += 1
+
+    # Merge old node title & aliases into new node so historical references still resolve
+    try:
+        old_aliases = json.loads(old_node.aliases_json or "[]")
+    except Exception:
+        old_aliases = []
+    try:
+        new_aliases = json.loads(new_node.aliases_json or "[]")
+    except Exception:
+        new_aliases = []
+    merged_aliases = list(dict.fromkeys([*new_aliases, old_node.title, *old_aliases]))
+    new_node.aliases_json = json.dumps([a for a in merged_aliases if a])
+    new_node.updated_at = ts
+
+    # Mark old node superseded with bi-temporal metadata
+    try:
+        old_attrs = json.loads(old_node.attributes_json or "{}")
+    except Exception:
+        old_attrs = {}
+    old_attrs["superseded_at"] = ts.isoformat()
+    old_attrs["superseded_by"] = new_node.canonical_key
+    if reason:
+        old_attrs["superseded_reason"] = reason
+    old_node.attributes_json = json.dumps(old_attrs, default=str)
+    old_node.status = "superseded"
+    old_node.importance = min(float(old_node.importance), 0.15)
+    old_node.updated_at = ts
+
+    # Create active SUPERSEDES edge: new_node --SUPERSEDES--> old_node
+    existing_sup = (
+        db.query(KBEdge)
+        .filter(
+            KBEdge.source_node_id == new_node.id,
+            KBEdge.target_node_id == old_node.id,
+            KBEdge.relation_type == "SUPERSEDES",
+            KBEdge.valid_to.is_(None),
+        )
+        .first()
+    )
+    if existing_sup is None:
+        org.link_nodes(
+            db,
+            new_node.id,
+            old_node.id,
+            "SUPERSEDES",
+            weight=1.0,
+            metadata={"superseded_at": ts.isoformat(), "reason": reason or ""},
+        )
+
+    db.flush()
+    _sync_node_fts(db, old_node)
+    _sync_node_fts(db, new_node)
+    assert_graph_invariants(db, before_stats)
+
+    return {
+        "ok": True,
+        "old_node_id": old_node.id,
+        "old_key": old_node.canonical_key,
+        "new_node_id": new_node.id,
+        "new_key": new_node.canonical_key,
+        "edges_expired": edges_expired,
+        "edges_relinked": edges_relinked,
+        "edges_skipped": edges_skipped,
+        "reason": reason,
+    }
 
 
 def _default_relation_for(child_type: str, parent_type: str) -> str:
@@ -467,7 +842,51 @@ class OntologyIngestionPipeline:
                     )
                     continue
 
-            if reconciled_node is None and not has_explicit_supersedes and parent_candidates:
+            pending_cross_supersede: KBNode | None = None
+            explicit_supersedes_key = str(spec.get("supersedes_key") or "").strip() or None
+
+            if (
+                reconciled_node is None
+                and not has_explicit_supersedes
+                and canonical_type in COMPATIBLE_L1_SUPERSEDE_TYPES
+                and (parent_candidates or explicit_supersedes_key)
+            ):
+                search_parents = parent_candidates or [None]
+                for pnode in search_parents:
+                    matched_old, _sim, is_sup = self._find_cross_type_subtree_match(
+                        db,
+                        parent_node_id=pnode.id if pnode is not None else None,
+                        node_type=canonical_type,
+                        title=title,
+                        summary=summary,
+                        topic_key=topic_key,
+                        supersedes_key=explicit_supersedes_key,
+                        supersedes_topic_key=spec.get("supersedes_topic_key"),
+                        cross_type_or_multihop_only=(explicit_supersedes_key is None),
+                    )
+                    if matched_old is not None:
+                        if is_sup:
+                            pending_cross_supersede = matched_old
+                        else:
+                            reconciled_node = self._merge_compatible_node(
+                                db,
+                                matched_old,
+                                incoming_type=canonical_type,
+                                title=title,
+                                summary=summary,
+                                attributes=attrs,
+                                source_client=envelope.source_client or "iris",
+                                timestamp=ts,
+                            )
+                            result.reconciliation_stats["merged"] += 1
+                        break
+
+            if (
+                reconciled_node is None
+                and pending_cross_supersede is None
+                and not has_explicit_supersedes
+                and parent_candidates
+            ):
                 if canonical_type in RECONCILABLE_TYPES:
                     for pnode in parent_candidates:
                         outcome = reconcile_candidate(
@@ -553,6 +972,18 @@ class OntologyIngestionPipeline:
                 if canonical_type in RECONCILABLE_TYPES:
                     result.reconciliation_stats["added"] += 1
 
+                if pending_cross_supersede is not None and pending_cross_supersede.id != node.id:
+                    if self.validator.check_supersedes_acyclic(db, node.id, pending_cross_supersede.id):
+                        self._apply_bitemporal_supersede(
+                            db,
+                            old_node=pending_cross_supersede,
+                            new_node=node,
+                            timestamp=ts,
+                            reason=spec.get("supersedes_reason") or "cross_type_semantic_update",
+                        )
+                        result.superseded_node_ids.append(pending_cross_supersede.id)
+                        result.edges_created += 1
+
             resolved_nodes[node.canonical_key] = node
             alias_key_map[node.canonical_key] = node
             alias_key_map[node.id] = node
@@ -618,6 +1049,13 @@ class OntologyIngestionPipeline:
                 continue
 
             valid, reason = self.validator.validate_edge(src_node.node_type, rel, tgt_node.node_type)
+            if (
+                not valid
+                and rel == "SUPERSEDES"
+                and src_node.node_type in COMPATIBLE_L1_SUPERSEDE_TYPES
+                and tgt_node.node_type in COMPATIBLE_L1_SUPERSEDE_TYPES
+            ):
+                valid, reason = True, ""
             if not valid:
                 result.rejected_edges.append({"edge": edge_spec, "reason": reason})
                 continue
@@ -628,7 +1066,13 @@ class OntologyIngestionPipeline:
                         {"edge": edge_spec, "reason": "SUPERSEDES edge would create a cycle."}
                     )
                     continue
-                self.organizer.supersede_node(db, tgt_node.id, src_node.id)
+                self._apply_bitemporal_supersede(
+                    db,
+                    old_node=tgt_node,
+                    new_node=src_node,
+                    timestamp=ts,
+                    reason=str(edge_spec.get("reason") or "explicit_supersedes"),
+                )
                 result.superseded_node_ids.append(tgt_node.id)
                 result.edges_created += 1
                 continue
@@ -661,11 +1105,26 @@ class OntologyIngestionPipeline:
             for n in list(resolved_nodes.values()):
                 if n.node_type in ("identity", "preference", "habit_pattern"):
                     self.organizer.link_nodes(db, n.id, self_node.id, "DEFINES", weight=1.0)
+                elif n.node_type == "goal":
+                    # Guarantee every goal is anchored to a project/domain hub or self:kirtan
+                    # so goal nodes and task--ADVANCES-->goal chains are never unreachable islands.
+                    if not self._has_active_hub_anchor(db, n.id):
+                        target = self._resolve_goal_anchor_hub(
+                            db,
+                            goal_node=n,
+                            project_nodes_in_turn=project_nodes_in_turn,
+                            matched_hubs=matched_hubs,
+                            self_node=self_node,
+                        )
+                        self.organizer.link_nodes(db, n.id, target.id, "TARGETS", weight=0.9)
                 elif n.node_type in execution_classes:
                     # Guarantee zero floating execution orphans
                     has_any_edge = (
                         db.query(KBEdge)
-                        .filter(or_(KBEdge.source_node_id == n.id, KBEdge.target_node_id == n.id))
+                        .filter(
+                            KBEdge.valid_to.is_(None),
+                            or_(KBEdge.source_node_id == n.id, KBEdge.target_node_id == n.id),
+                        )
                         .first()
                         is not None
                     )
@@ -695,6 +1154,313 @@ class OntologyIngestionPipeline:
             db.flush()
 
         return result
+
+    def _find_cross_type_subtree_match(
+        self,
+        db: Session,
+        *,
+        parent_node_id: str | None,
+        node_type: str,
+        title: str,
+        summary: str,
+        topic_key: str,
+        supersedes_key: str | None = None,
+        supersedes_topic_key: str | None = None,
+        cross_type_or_multihop_only: bool = False,
+    ) -> tuple[KBNode | None, float, bool]:
+        """Search owning hub subtree (up to 2 hops) across COMPATIBLE_L1_SUPERSEDE_TYPES.
+
+        Returns ``(matched_node, cosine_sim, is_supersede)``.
+        When ``cross_type_or_multihop_only=True``, leaves 1-hop same-type siblings to
+        ``reconcile_candidate`` so existing NOOP/MERGE/source-authority/in-place history
+        semantics remain 100% preserved.
+        """
+        if supersedes_key:
+            explicit = (
+                db.query(KBNode)
+                .filter(
+                    or_(KBNode.canonical_key == supersedes_key, KBNode.id == supersedes_key),
+                    KBNode.status.notin_(("archived", "superseded")),
+                )
+                .first()
+            )
+            if explicit is not None:
+                return explicit, 1.0, True
+
+        if not parent_node_id:
+            return None, 0.0, False
+
+        direct_sibling_ids: set[str] = set()
+        if cross_type_or_multihop_only:
+            direct_edges = (
+                db.query(KBEdge)
+                .filter(
+                    KBEdge.valid_to.is_(None),
+                    KBEdge.relation_type != "SUPERSEDES",
+                    or_(KBEdge.source_node_id == parent_node_id, KBEdge.target_node_id == parent_node_id),
+                )
+                .all()
+            )
+            direct_sibling_ids = {
+                (e.target_node_id if e.source_node_id == parent_node_id else e.source_node_id)
+                for e in direct_edges
+            }
+
+        subtree_ids = _collect_hub_subtree_node_ids(db, parent_node_id)
+        if not subtree_ids:
+            return None, 0.0, False
+
+        candidates = (
+            db.query(KBNode)
+            .filter(
+                KBNode.id.in_(subtree_ids),
+                KBNode.node_type.in_(COMPATIBLE_L1_SUPERSEDE_TYPES),
+                KBNode.status.notin_(("archived", "superseded")),
+            )
+            .all()
+        )
+        if not candidates:
+            return None, 0.0, False
+
+        incoming_text = f"{title} {summary}".strip()
+        norm_in_title = _norm_title_text(title)
+        in_tokens = _subject_tokens(incoming_text)
+        has_update_sig = _has_update_supersede_signal(incoming_text)
+        typed_blob = self.organizer.embeddings.embed_text(f"{node_type} {title} {summary}")
+        plain_blob = self.organizer.embeddings.embed_text(incoming_text)
+
+        best_node: KBNode | None = None
+        best_sim: float = -1.0
+        best_is_supersede = False
+
+        for old in candidates:
+            if cross_type_or_multihop_only and old.node_type == node_type and old.id in direct_sibling_ids:
+                continue
+            try:
+                old_attrs = json.loads(old.attributes_json or "{}")
+            except Exception:
+                old_attrs = {}
+            old_topic = str(old_attrs.get("topic_key") or "").strip().lower()
+            old_text = f"{old.title} {old.summary}".strip()
+
+            # Explicit supersedes_topic_key match
+            if supersedes_topic_key and old_topic and supersedes_topic_key.strip().lower() == old_topic:
+                return old, 1.0, True
+
+            old_plain_blob = self.organizer.embeddings.embed_text(old_text)
+            cos = max(
+                _cosine_blobs(typed_blob, old.embedding_blob),
+                _cosine_blobs(plain_blob, old_plain_blob),
+            )
+            norm_old_title = _norm_title_text(old.title)
+            exact_title = bool(norm_in_title and norm_in_title == norm_old_title)
+
+            old_tokens = _subject_tokens(old_text)
+            shared = in_tokens & old_tokens
+            overlap = len(shared) / max(1, min(len(in_tokens), len(old_tokens))) if (in_tokens and old_tokens) else 0.0
+
+            near_identical = exact_title or cos >= 0.88
+            update_match = has_update_sig and (
+                near_identical
+                or cos >= 0.55
+                or (overlap >= 0.5 and len(shared) >= 2)
+                or (topic_key and old_topic and topic_key == old_topic)
+            )
+
+            if not (near_identical or update_match):
+                continue
+
+            is_sup = False
+            if has_update_sig:
+                is_sup = True
+            elif _texts_contradict(incoming_text, old_text) and (
+                (old.summary or "").strip().lower() != (summary or "").strip().lower()
+            ):
+                is_sup = True
+
+            effective_score = 1.0 if exact_title else cos
+            if effective_score > best_sim:
+                best_sim = effective_score
+                best_node = old
+                best_is_supersede = is_sup
+
+        if best_node is None:
+            return None, 0.0, False
+        return best_node, best_sim, best_is_supersede
+
+    def _merge_compatible_node(
+        self,
+        db: Session,
+        existing: KBNode,
+        *,
+        incoming_type: str,
+        title: str,
+        summary: str,
+        attributes: dict[str, Any],
+        source_client: str,
+        timestamp: datetime,
+    ) -> KBNode:
+        """Merge an equivalent cross-type match in-place, preserving the higher-specificity type."""
+        if _TYPE_SPECIFICITY.get(incoming_type, 0) > _TYPE_SPECIFICITY.get(existing.node_type, 0):
+            existing.node_type = incoming_type
+
+        try:
+            attrs = json.loads(existing.attributes_json or "{}")
+        except Exception:
+            attrs = {}
+        sources = list(attrs.get("sources") or [])
+        for src in [existing.source_client, *(attributes.get("sources") or []), source_client]:
+            if src and src not in sources:
+                sources.append(src)
+        attrs["sources"] = sources
+        if attributes.get("episode_id") is not None:
+            ep_ids = list(attrs.get("episode_ids") or [])
+            if attributes["episode_id"] not in ep_ids:
+                ep_ids.append(attributes["episode_id"])
+            attrs["episode_ids"] = ep_ids
+        existing.attributes_json = json.dumps(attrs, default=str)
+
+        # Merge non-duplicate summary detail if incoming adds information
+        old_sum = (existing.summary or "").strip()
+        new_sum = (summary or "").strip()
+        if new_sum and new_sum.lower() not in old_sum.lower() and old_sum.lower() not in new_sum.lower():
+            existing.summary = f"{old_sum} {new_sum}".strip()
+        elif len(new_sum) > len(old_sum) and old_sum.lower() in new_sum.lower():
+            existing.summary = new_sum
+
+        try:
+            aliases = json.loads(existing.aliases_json or "[]")
+        except Exception:
+            aliases = []
+        if title and title != existing.title and title not in aliases:
+            aliases.append(title)
+            existing.aliases_json = json.dumps(aliases)
+
+        existing.updated_at = timestamp
+        existing.last_accessed_at = timestamp
+        embed_input = f"{existing.node_type} {existing.title} {existing.summary}"
+        existing.embedding_blob = self.organizer.embeddings.embed_text(embed_input)
+        existing.embedding_dim = self.organizer.embeddings.dim
+        db.flush()
+        _sync_node_fts(db, existing)
+        return existing
+
+    def _apply_bitemporal_supersede(
+        self,
+        db: Session,
+        *,
+        old_node: KBNode,
+        new_node: KBNode,
+        timestamp: datetime,
+        reason: str | None = None,
+    ) -> KBEdge:
+        """Bi-temporally supersede ``old_node`` with ``new_node`` without deleting any edges."""
+        try:
+            old_attrs = json.loads(old_node.attributes_json or "{}")
+        except Exception:
+            old_attrs = {}
+        old_attrs["superseded_at"] = timestamp.isoformat()
+        old_attrs["superseded_by"] = new_node.canonical_key
+        if reason:
+            old_attrs["superseded_reason"] = reason
+        old_node.attributes_json = json.dumps(old_attrs, default=str)
+        old_node.status = "superseded"
+        old_node.importance = min(float(old_node.importance), 0.15)
+        old_node.updated_at = timestamp
+
+        _expire_node_active_edges(db, old_node.id, now=timestamp)
+
+        edge = self.organizer.link_nodes(
+            db,
+            new_node.id,
+            old_node.id,
+            "SUPERSEDES",
+            weight=1.0,
+            metadata={"superseded_at": timestamp.isoformat(), "reason": reason or ""},
+        )
+        db.flush()
+        _sync_node_fts(db, old_node)
+        _sync_node_fts(db, new_node)
+        return edge
+
+    @staticmethod
+    def _has_active_hub_anchor(db: Session, node_id: str) -> bool:
+        """Return True if ``node_id`` has an active edge to a project, domain, or self hub."""
+        edges = (
+            db.query(KBEdge)
+            .filter(
+                KBEdge.valid_to.is_(None),
+                KBEdge.relation_type != "SUPERSEDES",
+                or_(KBEdge.source_node_id == node_id, KBEdge.target_node_id == node_id),
+            )
+            .all()
+        )
+        nbr_ids = {
+            (e.target_node_id if e.source_node_id == node_id else e.source_node_id)
+            for e in edges
+        }
+        if not nbr_ids:
+            return False
+        hub = (
+            db.query(KBNode.id)
+            .filter(
+                KBNode.id.in_(nbr_ids),
+                KBNode.node_type.in_(_ANCHOR_HUB_TYPES),
+                KBNode.status.notin_(("archived", "superseded")),
+            )
+            .first()
+        )
+        return hub is not None
+
+    @staticmethod
+    def _resolve_goal_anchor_hub(
+        db: Session,
+        *,
+        goal_node: KBNode,
+        project_nodes_in_turn: list[KBNode],
+        matched_hubs: dict[str, KBNode],
+        self_node: KBNode,
+    ) -> KBNode:
+        """Resolve owning project/domain hub for a goal node, falling back to self:kirtan."""
+        if project_nodes_in_turn:
+            return project_nodes_in_turn[0]
+        for h in matched_hubs.values():
+            if h.node_type in ("project", "domain") and h.status not in ("archived", "superseded"):
+                return h
+
+        try:
+            attrs = json.loads(goal_node.attributes_json or "{}")
+        except Exception:
+            attrs = {}
+
+        # Match explicit area / project_key / domain_key or goal title against active hubs
+        hints = [
+            str(attrs.get("project_key") or "").strip().lower(),
+            str(attrs.get("domain_key") or "").strip().lower(),
+            str(attrs.get("area") or "").strip().lower(),
+        ]
+        hay = f"{goal_node.title} {goal_node.summary or ''}".lower()
+        hubs = (
+            db.query(KBNode)
+            .filter(
+                KBNode.node_type.in_(("project", "domain")),
+                KBNode.status.notin_(("archived", "superseded")),
+            )
+            .all()
+        )
+        for hint in hints:
+            if not hint:
+                continue
+            for h in hubs:
+                if h.canonical_key.lower() == hint or h.canonical_key.lower().endswith(f":{hint}") or h.title.lower() == hint:
+                    return h
+
+        for h in hubs:
+            h_title = (h.title or "").strip().lower()
+            if len(h_title) >= 4 and re.search(rf"\b{re.escape(h_title)}\b", hay):
+                return h
+
+        return self_node
 
     def _find_functional_sibling(
         self,

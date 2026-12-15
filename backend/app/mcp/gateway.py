@@ -1011,6 +1011,12 @@ class BrainGateway:
                 ser["summary"] = str(scrubbed_summary)
             nodes_out.append(ser)
 
+        # Record usage salience touches safely (fails silently on read-only DBs)
+        if selected_pairs:
+            from app.mcp.salience import record_recalls
+
+            record_recalls(db, [node.id for node, _ in selected_pairs], now=now)
+
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         try:
             from app.services.telemetry import default_telemetry_service
@@ -1584,6 +1590,9 @@ class BrainGateway:
 
         hub_neighbors = self._collect_hub_neighbor_ids(db, targeted_hub_ids)
         now = utcnow()
+        from app.mcp.salience import compute_salience_boost, get_salience_map
+
+        salience_map = get_salience_map(db, list(qualified_ids))
         rrf_scores: dict[str, float] = {}
         for n in candidates:
             if n.id not in qualified_ids:
@@ -1599,6 +1608,15 @@ class BrainGateway:
             s_recency = math.exp(-age_days / 30.0)
             s_imp = max(0.0, min(1.0, float(n.importance)))
             score += 0.0015 * s_recency + 0.0015 * s_imp
+            sal = salience_map.get(n.id)
+            sal_boost = compute_salience_boost(
+                recall_count=sal["recall_count"] if sal else 0,
+                last_recalled_at=sal["last_recalled_at"] if sal else None,
+                confidence=sal["confidence"] if sal else 1.0,
+                updated_at=n.updated_at,
+                now=now,
+            )
+            score *= sal_boost
             if n.status == "superseded":
                 score *= 0.25
             rrf_scores[n.id] = score

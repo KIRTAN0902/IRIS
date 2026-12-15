@@ -129,6 +129,10 @@ class Settings(BaseSettings):
     ai_notification_model: str = "gemini:gemini-3.5-flash-lite"
     ai_vision_model: str = "gemini:gemini-3.1-flash-lite"
 
+    # --- Sleep-Time Memory Distillation (Opt-In) ---
+    enable_sleep_llm_distillation: bool = False
+    ai_sleep_distiller_model: str = "gemini-2.5-flash-lite"
+
     # --- Ephemeral Vision ---
     # Default to ultra-fast Gemini Flash Lite with resilient serial fallback on rate limits
     # and secondary fallback to NVIDIA NIM.

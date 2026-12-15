@@ -13,21 +13,197 @@ import json
 import re
 from collections import defaultdict
 from datetime import datetime, timedelta
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 from uuid import uuid4
 
 import numpy as np
+from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.core.database import begin_immediate_write
-from app.mcp.gateway import BRIDGE_TYPES, BrainGateway
-from app.mcp.ingestion import IngestEnvelope
+from app.mcp.bridges import ensure_self_anchor
+from app.mcp.gateway import BRIDGE_TYPES, BrainGateway, filter_layer1_noise
+from app.mcp.ingestion import COMPATIBLE_L1_SUPERSEDE_TYPES, IngestEnvelope
+from app.mcp.invariants import assert_graph_invariants, capture_graph_stats
 from app.mcp.ontology import get_default_ontology
 from app.mcp.organizer import EmbeddingService, KnowledgeOrganizer, _sync_node_fts
 from app.mcp.policy import ContextPolicyEngine
 from app.models.knowledge_brain import KBEdge, KBEpisode, KBNode
 from app.utils.datetime import utcnow
+
+_DISTILLATION_MIN_CONFIDENCE = 0.65
+_CHAT_SPEAKER_PREFIX_RE = re.compile(
+    r"^\s*(?:you\s+said|gemini\s+said|chatgpt\s+said|claude\s+said|assistant\s+said|user\s+said)\s*:\s*",
+    re.I,
+)
+
+
+class DistilledCandidate(BaseModel):
+    """Strict structured-JSON schema for a single sleep-time distilled knowledge candidate."""
+
+    title: str
+    summary: str
+    node_type: Literal["fact", "decision", "preference", "priority", "knowledge", "habit_pattern"]
+    project_or_domain: str | None = None
+    shelf_path: list[str] | None = None
+    supersedes_hint: str | None = None
+    confidence: float = Field(ge=0.0, le=1.0)
+
+
+class DistillationBatch(BaseModel):
+    """Strict structured-JSON container returned by sleep-time LLM distillation."""
+
+    items: list[DistilledCandidate] = Field(default_factory=list)
+
+
+def _strip_speaker_prefix(val: str) -> str:
+    cleaned = (val or "").strip()
+    while True:
+        nxt = _CHAT_SPEAKER_PREFIX_RE.sub("", cleaned).strip()
+        if nxt == cleaned:
+            break
+        cleaned = nxt
+    return cleaned
+
+
+def _resolve_existing_hub(db: Session, hint: str | None) -> KBNode | None:
+    """Resolve ``hint`` to an existing active/sleeping project or domain hub; never mint new hubs."""
+    raw = (hint or "").strip()
+    if not raw:
+        return None
+    low = raw.lower()
+    slug = re.sub(r"[^a-z0-9]+", "-", low).strip("-")
+    hubs = (
+        db.query(KBNode)
+        .filter(
+            KBNode.node_type.in_(("project", "domain")),
+            KBNode.status.notin_(("archived", "superseded")),
+        )
+        .all()
+    )
+    for h in hubs:
+        ck = (h.canonical_key or "").lower()
+        if ck == low or ck in (f"project:{slug}", f"domain:{slug}"):
+            return h
+        if (h.title or "").strip().lower() == low:
+            return h
+        try:
+            aliases = json.loads(h.aliases_json or "[]")
+        except Exception:
+            aliases = []
+        if any(str(a).strip().lower() == low for a in aliases if a):
+            return h
+    return None
+
+
+def verify_distilled_candidate(
+    db: Session,
+    candidate: DistilledCandidate,
+    *,
+    organizer: KnowledgeOrganizer | None = None,
+) -> tuple[bool, str, dict[str, Any] | None]:
+    """Deterministic verification gate for LLM-distilled sleep candidates.
+
+    Rejects low-confidence (<0.65) or noisy/ephemeral candidates, strips speaker prefixes,
+    and anchors verified items to an existing project/domain hub or ``self:kirtan``.
+    """
+    if float(candidate.confidence) < _DISTILLATION_MIN_CONFIDENCE:
+        return False, "low_confidence", None
+
+    clean_title = _strip_speaker_prefix(candidate.title)
+    clean_summary = _strip_speaker_prefix(candidate.summary)
+    if not clean_title or not clean_summary:
+        return False, "empty_after_strip", None
+
+    is_noise, noise_reason = filter_layer1_noise(
+        candidate.node_type,
+        clean_title,
+        clean_summary,
+        source_type="sleep_consolidation",
+    )
+    if is_noise:
+        return False, f"layer1_noise:{noise_reason}", None
+
+    hub = _resolve_existing_hub(db, candidate.project_or_domain)
+    if hub is not None:
+        parent_key = hub.canonical_key
+    else:
+        org = organizer or KnowledgeOrganizer(embedding_service=EmbeddingService(allow_remote=False))
+        self_node = ensure_self_anchor(db, org)
+        parent_key = self_node.canonical_key
+
+    spec: dict[str, Any] = {
+        "node_type": candidate.node_type,
+        "title": clean_title,
+        "summary": clean_summary,
+        "parent_key": parent_key,
+        "attributes": {
+            "distillation_confidence": float(candidate.confidence),
+            "distilled_by": "sleep_llm",
+        },
+    }
+    if candidate.shelf_path:
+        spec["shelf_path"] = list(candidate.shelf_path)
+    if candidate.supersedes_hint:
+        spec["supersedes_topic_key"] = candidate.supersedes_hint.strip().lower()
+    return True, "ok", spec
+
+
+def _invoke_sleep_llm_distiller(
+    raw_content: str,
+    *,
+    llm_distiller: Callable[[str], Any] | None,
+    policy: ContextPolicyEngine,
+) -> DistillationBatch | None:
+    """Invoke injectable or opt-in cheap JSON-mode distiller on a scrubbed copy of ``raw_content``."""
+    scrubbed_text, _ = policy.scrub_outbound_payload(raw_content)
+    if llm_distiller is not None:
+        try:
+            raw_out = llm_distiller(str(scrubbed_text))
+            if isinstance(raw_out, DistillationBatch):
+                return raw_out
+            if isinstance(raw_out, str):
+                return DistillationBatch.model_validate_json(raw_out)
+            if isinstance(raw_out, dict):
+                return DistillationBatch.model_validate(raw_out)
+            return None
+        except Exception:
+            return None
+
+    if not getattr(settings, "enable_sleep_llm_distillation", False):
+        return None
+
+    api_key = getattr(settings, "gemini_api_key", None) or getattr(settings, "ai_api_key", None)
+    if not api_key:
+        return None
+
+    try:
+        from google import genai
+        from google.genai import types
+
+        client = genai.Client(api_key=api_key)
+        prompt = (
+            "Extract durable Layer-1 personal/project knowledge items (fact, decision, preference, "
+            "priority, knowledge, habit_pattern) from the scrubbed note below. Skip chatter, "
+            "questions, and ephemeral status updates. Return strict JSON matching DistillationBatch.\n\n"
+            f"NOTE:\n{str(scrubbed_text)[:4000]}"
+        )
+        resp = client.models.generate_content(
+            model=getattr(settings, "ai_sleep_distiller_model", "gemini-2.5-flash-lite"),
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=DistillationBatch,
+                temperature=0.1,
+            ),
+        )
+        if getattr(resp, "text", None):
+            return DistillationBatch.model_validate_json(resp.text)
+    except Exception:
+        return None
+    return None
 
 _CREATE_RUNS_TABLE_SQL = text(
     """
@@ -141,6 +317,7 @@ class SleepTimeConsolidator:
         *,
         dry_run: bool = False,
         llm_extractor: Callable[..., Any] | None = None,
+        llm_distiller: Callable[[str], Any] | None = None,
         stale_completed_days: int = 30,
         stale_handoff_hours: int = 24,
         duplicate_cosine_threshold: float = 0.80,
@@ -206,15 +383,42 @@ class SleepTimeConsolidator:
             if ep.source_type == "codebase_scan" or not (ep.raw_content or "").strip():
                 continue
             stats["pass_a_distillation"]["episodes_scanned"] += 1
-            if llm_extractor is not None:
-                cands = llm_extractor(ep.raw_content) or []
-            else:
-                cands = self.organizer._heuristic_extract(ep.raw_content)
+            cands: list[dict[str, Any]] = []
+            used_distiller = False
+            if llm_distiller is not None or getattr(settings, "enable_sleep_llm_distillation", False):
+                batch = _invoke_sleep_llm_distiller(
+                    ep.raw_content,
+                    llm_distiller=llm_distiller,
+                    policy=self.policy,
+                )
+                if batch is not None:
+                    used_distiller = True
+                    for item in batch.items:
+                        ok, _reason, verified_spec = verify_distilled_candidate(
+                            db,
+                            item,
+                            organizer=self.organizer,
+                        )
+                        if ok and verified_spec is not None:
+                            cands.append(verified_spec)
+                        else:
+                            stats["pass_a_distillation"]["noise_filtered"] += 1
+
+            if not used_distiller:
+                if llm_extractor is not None:
+                    cands = llm_extractor(ep.raw_content) or []
+                else:
+                    cands = self.organizer._heuristic_extract(ep.raw_content)
             if not cands:
                 continue
             stats["pass_a_distillation"]["candidates_found"] += len(cands)
             if not dry_run:
                 with begin_immediate_write(db):
+                    before_a = capture_graph_stats(db)
+                    if not before_a.unreachable_ids and before_a.degree_zero_ids:
+                        # If self:kirtan did not exist yet prior to Pass A, pre-existing degree-0
+                        # orphans (which Pass B will self-heal next) must not trip Pass A's gate.
+                        before_a.unreachable_ids |= set(before_a.degree_zero_ids)
                     res = self.gateway.ingest(
                         db,
                         IngestEnvelope(
@@ -226,6 +430,7 @@ class SleepTimeConsolidator:
                             record_episode=False,
                         ),
                     )
+                    assert_graph_invariants(db, before_a)
                 stats["pass_a_distillation"]["nodes_added"] += int(res.reconciliation_stats.get("added", 0))
                 stats["pass_a_distillation"]["nodes_merged"] += int(res.reconciliation_stats.get("merged", 0))
                 stats["pass_a_distillation"]["noise_filtered"] += int(res.reconciliation_stats.get("filtered_noise", 0))
@@ -253,9 +458,9 @@ class SleepTimeConsolidator:
             degree[e.target_node_id] += 1
             src_n = node_by_id[e.source_node_id]
             tgt_n = node_by_id[e.target_node_id]
-            if tgt_n.node_type in ("project", "goal", "person", "self"):
+            if tgt_n.node_type in ("project", "domain", "goal", "person", "self"):
                 parent_hubs_by_node[src_n.id].add(tgt_n.id)
-            if src_n.node_type in ("project", "goal", "person", "self"):
+            if src_n.node_type in ("project", "domain", "goal", "person", "self"):
                 parent_hubs_by_node[tgt_n.id].add(src_n.id)
 
         orphans_to_archive = [
@@ -294,6 +499,7 @@ class SleepTimeConsolidator:
 
         if not dry_run and (orphans_to_archive or fts_missing_nodes or fts_extra_ids or drifted_nodes or dangling_edges):
             with begin_immediate_write(db):
+                before_b = capture_graph_stats(db)
                 for e in dangling_edges:
                     db.execute(text("DELETE FROM kb_edges WHERE id = :eid"), {"eid": e.id})
                 for n in orphans_to_archive:
@@ -308,6 +514,7 @@ class SleepTimeConsolidator:
                 for n, fixed_blob in drifted_nodes:
                     n.embedding_blob = fixed_blob
                     n.updated_at = started
+                assert_graph_invariants(db, before_b)
 
             repair_key = ("integrity_repair", json.dumps(sorted(n.id for n in orphans_to_archive)[:10]))
             if repair_key not in existing_alerts:
@@ -344,11 +551,13 @@ class SleepTimeConsolidator:
         stats["pass_c_stale_decay"]["completed_l2_archived"] = len(stale_l2_nodes)
         if not dry_run and stale_l2_nodes:
             with begin_immediate_write(db):
+                before_c = capture_graph_stats(db)
                 for n in stale_l2_nodes:
                     n.status = "archived"
                     n.updated_at = started
                     db.flush()
                     _sync_node_fts(db, n)
+                assert_graph_invariants(db, before_c)
 
         for ho in stale_handoffs:
             akey = ("stale_handoff", json.dumps([ho.id]))
@@ -367,7 +576,7 @@ class SleepTimeConsolidator:
             stats["pass_c_stale_decay"]["stale_handoffs_flagged"] += 1
 
         # ------------------------------------------------------------------
-        # Pass D: Contradiction & Near-Duplicate Detector (Layer 1 siblings)
+        # Pass D: Subtree-Wide Cross-Type Contradiction & Near-Duplicate Detector
         # ------------------------------------------------------------------
         l1_types = set(self.ontology.get_classes_by_layer("knowledge")) - BRIDGE_TYPES - {"self"}
         active_l1 = [
@@ -378,9 +587,32 @@ class SleepTimeConsolidator:
             and n not in orphans_to_archive
         ]
         vecs = {n.id: _norm_vec(n.embedding_blob)[0] for n in active_l1}
+
+        # Map nodes to owning project/domain/self hubs across depth-1 and depth-2 shelves
+        _hub_types = ("project", "domain", "goal", "person", "self")
+        _shelf_types = ("feature", "pillar", "topic")
+        shelf_to_hubs: dict[str, set[str]] = defaultdict(set)
+        node_to_shelves: dict[str, set[str]] = defaultdict(set)
+        for e in valid_active_edges:
+            if e.relation_type == "SUPERSEDES":
+                continue
+            src_n = node_by_id[e.source_node_id]
+            tgt_n = node_by_id[e.target_node_id]
+            if src_n.node_type in _shelf_types and tgt_n.node_type in _hub_types:
+                shelf_to_hubs[src_n.id].add(tgt_n.id)
+            if tgt_n.node_type in _shelf_types and src_n.node_type in _hub_types:
+                shelf_to_hubs[tgt_n.id].add(src_n.id)
+            if src_n.node_type in _shelf_types and tgt_n.node_type in l1_types:
+                node_to_shelves[tgt_n.id].add(src_n.id)
+            if tgt_n.node_type in _shelf_types and src_n.node_type in l1_types:
+                node_to_shelves[src_n.id].add(tgt_n.id)
+
         hub_children: dict[str, list[KBNode]] = defaultdict(list)
         for n in active_l1:
-            for pid in parent_hubs_by_node.get(n.id, set()):
+            owning_hubs = set(parent_hubs_by_node.get(n.id, set()))
+            for sid in node_to_shelves.get(n.id, set()):
+                owning_hubs.update(shelf_to_hubs.get(sid, set()))
+            for pid in owning_hubs:
                 hub_children[pid].append(n)
 
         seen_pairs: set[tuple[str, str]] = set()
@@ -388,15 +620,26 @@ class SleepTimeConsolidator:
             for i in range(len(children)):
                 for j in range(i + 1, len(children)):
                     a, b = children[i], children[j]
-                    if a.node_type != b.node_type:
+                    if a.id == b.id:
+                        continue
+                    same_type = a.node_type == b.node_type
+                    cross_compatible = (
+                        a.node_type in COMPATIBLE_L1_SUPERSEDE_TYPES
+                        and b.node_type in COMPATIBLE_L1_SUPERSEDE_TYPES
+                    )
+                    if not (same_type or cross_compatible):
                         continue
                     pair = (min(a.id, b.id), max(a.id, b.id))
                     if pair in seen_pairs:
                         continue
                     va, vb = vecs.get(a.id), vecs.get(b.id)
-                    if va is None or vb is None or va.shape != vb.shape:
-                        continue
-                    sim = float(np.dot(va, vb))
+                    sim = float(np.dot(va, vb)) if (va is not None and vb is not None and va.shape == vb.shape) else -1.0
+                    if not same_type and sim < duplicate_cosine_threshold:
+                        # Compare type-agnostic text embeddings so cross-type duplicates aren't missed
+                        pva, _ = _norm_vec(self.organizer.embeddings.embed_text(f"{a.title} {a.summary}"))
+                        pvb, _ = _norm_vec(self.organizer.embeddings.embed_text(f"{b.title} {b.summary}"))
+                        if pva is not None and pvb is not None and pva.shape == pvb.shape:
+                            sim = max(sim, float(np.dot(pva, pvb)))
                     if sim >= duplicate_cosine_threshold:
                         seen_pairs.add(pair)
                         kind = "contradiction" if _looks_contradictory(a, b) else "duplicate_candidate"
@@ -406,11 +649,12 @@ class SleepTimeConsolidator:
                         existing_alerts.add(akey)
                         ta, _ = self.policy.scrub_outbound_payload((a.title or "")[:80])
                         tb, _ = self.policy.scrub_outbound_payload((b.title or "")[:80])
+                        type_label = a.node_type if same_type else f"{a.node_type}/{b.node_type}"
                         pending_alerts.append(
                             {
                                 "kind": kind,
                                 "node_ids": list(pair),
-                                "summary": f"Potential {kind} ({a.node_type}, cosine={sim:.2f}): '{ta}' vs '{tb}'",
+                                "summary": f"Potential {kind} ({type_label}, cosine={sim:.2f}): '{ta}' vs '{tb}'",
                             }
                         )
                         if kind == "contradiction":
@@ -421,7 +665,6 @@ class SleepTimeConsolidator:
         # ------------------------------------------------------------------
         # Pass E: Librarian Advisory (crowded hubs & redundant chains)
         # ------------------------------------------------------------------
-        from app.mcp.invariants import assert_graph_invariants, capture_graph_stats
         from app.mcp.librarian import LibrarianOrchestrator
 
         librarian = LibrarianOrchestrator(organizer=self.organizer)

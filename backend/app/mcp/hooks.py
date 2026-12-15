@@ -100,6 +100,8 @@ def sync_task_to_brain(db: Session, task, *, event_type: str = "task_updated") -
             structured_edges.append({"source_key": "task", "target_key": "proj", "relation_type": "PART_OF"})
         if goal_name:
             structured_edges.append({"source_key": "task", "target_key": "goal", "relation_type": "ADVANCES"})
+            if project_name:
+                structured_edges.append({"source_key": "goal", "target_key": "proj", "relation_type": "TARGETS"})
 
         # Update HabitPattern on task completion
         if event_type == "task_completed" or norm_status == "completed":
@@ -158,8 +160,16 @@ def sync_task_to_brain(db: Session, task, *, event_type: str = "task_updated") -
 
 
 def sync_goal_to_brain(db: Session, goal, *, event_type: str = "goal_updated") -> None:  # noqa: ANN001
-    """Link/update an IRIS ``goals`` row via BrainGateway."""
+    """Link/update an IRIS ``goals`` row via BrainGateway, anchored to a hub or self:kirtan."""
     try:
+        project_hint = None
+        if getattr(goal, "project_id", None) is not None:
+            from app.models.project import Project
+
+            proj = db.query(Project).filter(Project.id == goal.project_id).first()
+            if proj is not None:
+                project_hint = proj.name
+
         with begin_immediate_write(db):
             _hook_gateway.ingest(
                 db,
@@ -167,8 +177,10 @@ def sync_goal_to_brain(db: Session, goal, *, event_type: str = "goal_updated") -
                     source_type="goal_event",
                     source_client="iris",
                     raw_content=f"[{event_type}] {goal.name}",
+                    project_hint=project_hint,
                     structured_nodes=[
                         {
+                            "temp_id": "goal",
                             "node_type": "goal",
                             "title": goal.name,
                             "summary": goal.description or goal.name,
