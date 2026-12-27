@@ -1,18 +1,24 @@
-import { lazy, Suspense } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import {
   Calendar,
   CheckCircle2,
   Compass,
   CreditCard,
   Dumbbell,
+  Flame,
   FolderGit2,
   ListTodo,
+  Pencil,
   Play,
+  Plus,
   Repeat,
   BookOpen,
+  Trash2,
 } from "lucide-react";
 import {
   useCheckHabit,
+  useDeleteHabit,
   useHabits,
   useSituation,
   useCompleteTask,
@@ -21,20 +27,73 @@ import {
 } from "@/hooks/queries";
 import { useFocusStore } from "@/stores";
 import { useLensStore } from "@/stores/lensStore";
+import { RoutineDialog } from "@/features/home/RoutineDialog";
 import { cn } from "@/lib/format";
+import type { HabitOut } from "@/types/api";
 
 // Sub-pages for direct tabs
 const TasksPage = lazy(() => import("@/features/tasks/TasksPage").then((m) => ({ default: m.TasksPage })));
 const SchedulePage = lazy(() => import("@/features/schedule/SchedulePage").then((m) => ({ default: m.SchedulePage })));
 const ProjectsPage = lazy(() => import("@/features/projects/ProjectsPage").then((m) => ({ default: m.ProjectsPage })));
 const FinancePage = lazy(() => import("@/features/finance/FinancePage").then((m) => ({ default: m.FinancePage })));
-const WorkoutsPage = lazy(() => import("@/features/gym/WorkoutsPage").then((m) => ({ default: m.WorkoutsPage })));
+const FitnessPage = lazy(() => import("@/features/fitness/FitnessPage").then((m) => ({ default: m.FitnessPage })));
 const DiaryPage = lazy(() => import("@/features/diary/DiaryPage").then((m) => ({ default: m.DiaryPage })));
-const TodayPage = lazy(() => import("@/features/today/TodayPage").then((m) => ({ default: m.TodayPage })));
+
+type HorizonTabKey =
+  | "overview"
+  | "priorities"
+  | "schedule"
+  | "routines"
+  | "projects"
+  | "finance"
+  | "fitness"
+  | "diary";
+
+const VALID_HORIZON_TABS: readonly HorizonTabKey[] = [
+  "overview",
+  "priorities",
+  "schedule",
+  "routines",
+  "projects",
+  "finance",
+  "fitness",
+  "diary",
+];
+
+function HorizonTabFallback() {
+  return (
+    <div className="mx-auto max-w-6xl space-y-4 py-2" aria-busy="true">
+      <div className="h-8 w-48 rounded-lg bg-ops-raised/80 animate-pulse" />
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div className="h-32 rounded-2xl border border-ops-line bg-ops-panel/80 animate-pulse md:col-span-2" />
+        <div className="h-32 rounded-2xl border border-ops-line bg-ops-panel/80 animate-pulse" />
+      </div>
+      <div className="h-48 rounded-2xl border border-ops-line bg-ops-panel/80 animate-pulse" />
+      <p className="text-xs text-ink-faint">Loading Horizon view…</p>
+    </div>
+  );
+}
 
 export function HorizonLens() {
+  const [params, setParams] = useSearchParams();
   const horizonTab = useLensStore((s) => s.horizonTab);
   const setHorizonTab = useLensStore((s) => s.setHorizonTab);
+
+  // Sync URL ?tab=... -> Zustand store on mount and browser back/forward navigation
+  useEffect(() => {
+    const raw = params.get("tab") as HorizonTabKey | null;
+    if (raw && VALID_HORIZON_TABS.includes(raw) && raw !== horizonTab) {
+      setHorizonTab(raw);
+    }
+  }, [params, horizonTab, setHorizonTab]);
+
+  const selectTab = (tab: HorizonTabKey) => {
+    setHorizonTab(tab);
+    const next = new URLSearchParams(params);
+    next.set("lens", "horizon");
+    next.set("tab", tab);
+    setParams(next, { replace: true });
+  };
 
   return (
     <div className="flex h-[calc(100vh-3.5rem)] w-full flex-col overflow-hidden">
@@ -43,49 +102,49 @@ export function HorizonLens() {
         <div className="flex items-center gap-1 overflow-x-auto scrollbar-none py-1">
           <TabButton
             active={horizonTab === "overview"}
-            onClick={() => setHorizonTab("overview")}
+            onClick={() => selectTab("overview")}
             label="Overview"
             icon={Compass}
           />
           <TabButton
             active={horizonTab === "priorities"}
-            onClick={() => setHorizonTab("priorities")}
+            onClick={() => selectTab("priorities")}
             label="Priorities"
             icon={ListTodo}
           />
           <TabButton
             active={horizonTab === "schedule"}
-            onClick={() => setHorizonTab("schedule")}
+            onClick={() => selectTab("schedule")}
             label="Schedule"
             icon={Calendar}
           />
           <TabButton
             active={horizonTab === "routines"}
-            onClick={() => setHorizonTab("routines")}
+            onClick={() => selectTab("routines")}
             label="Routines"
             icon={Repeat}
           />
           <TabButton
             active={horizonTab === "projects"}
-            onClick={() => setHorizonTab("projects")}
+            onClick={() => selectTab("projects")}
             label="Projects"
             icon={FolderGit2}
           />
           <TabButton
             active={horizonTab === "finance"}
-            onClick={() => setHorizonTab("finance")}
+            onClick={() => selectTab("finance")}
             label="Finance"
             icon={CreditCard}
           />
           <TabButton
             active={horizonTab === "fitness"}
-            onClick={() => setHorizonTab("fitness")}
+            onClick={() => selectTab("fitness")}
             label="Fitness"
             icon={Dumbbell}
           />
           <TabButton
             active={horizonTab === "diary"}
-            onClick={() => setHorizonTab("diary")}
+            onClick={() => selectTab("diary")}
             label="Diary"
             icon={BookOpen}
           />
@@ -94,14 +153,14 @@ export function HorizonLens() {
 
       {/* 2. Content Canvas */}
       <div className="flex-1 overflow-y-auto p-4 md:p-6">
-        <Suspense fallback={<div className="text-xs text-ink-faint animate-pulse">Loading Horizon view…</div>}>
-          {horizonTab === "overview" && <HorizonOverview onSelectTab={setHorizonTab} />}
+        <Suspense fallback={<HorizonTabFallback />}>
+          {horizonTab === "overview" && <HorizonOverview onSelectTab={selectTab} />}
           {horizonTab === "priorities" && <TasksPage />}
           {horizonTab === "schedule" && <SchedulePage />}
-          {horizonTab === "routines" && <TodayPage />}
+          {horizonTab === "routines" && <RoutinesManagerView />}
           {horizonTab === "projects" && <ProjectsPage />}
           {horizonTab === "finance" && <FinancePage />}
-          {horizonTab === "fitness" && <WorkoutsPage />}
+          {horizonTab === "fitness" && <FitnessPage />}
           {horizonTab === "diary" && <DiaryPage />}
         </Suspense>
       </div>
@@ -232,10 +291,12 @@ function HorizonOverview({
               Routines Cadence
             </span>
             <h3 className="text-2xl font-bold text-ink mt-1">
-              {habitsTotal ? Math.round((habitsDone / habitsTotal) * 100) : 100}%
+              {habitsTotal ? `${Math.round((habitsDone / habitsTotal) * 100)}%` : "0%"}
             </h3>
             <p className="text-xs text-ink-dim mt-0.5">
-              {habitsDone} of {habitsTotal} routines completed today
+              {habitsTotal === 0
+                ? "0 of 0 scheduled today"
+                : `${habitsDone} of ${habitsTotal} routines completed today`}
             </p>
           </div>
 
@@ -243,7 +304,7 @@ function HorizonOverview({
             <div className="h-2 w-full rounded-full bg-ops-raised overflow-hidden">
               <div
                 className="h-full rounded-full bg-emerald-500 transition-all duration-300"
-                style={{ width: `${habitsTotal ? (habitsDone / habitsTotal) * 100 : 100}%` }}
+                style={{ width: `${habitsTotal ? (habitsDone / habitsTotal) * 100 : 0}%` }}
               />
             </div>
             <button
@@ -372,6 +433,160 @@ function HorizonOverview({
           )}
         </section>
       </div>
+    </div>
+  );
+}
+
+function RoutinesManagerView() {
+  const habits = useHabits();
+  const checkHabit = useCheckHabit();
+  const deleteHabit = useDeleteHabit();
+  const [dialogOpen, setDialogOpen] = useState(false);
+  const [editingHabit, setEditingHabit] = useState<HabitOut | null>(null);
+
+  const list = habits.data ?? [];
+  const scheduledToday = list.filter((h) => h.active && h.scheduled_today);
+  const doneToday = scheduledToday.filter((h) => h.done_today).length;
+
+  const openNew = () => {
+    setEditingHabit(null);
+    setDialogOpen(true);
+  };
+
+  const openEdit = (habit: HabitOut) => {
+    setEditingHabit(habit);
+    setDialogOpen(true);
+  };
+
+  return (
+    <div className="mx-auto max-w-5xl space-y-6 pb-12">
+      <header className="flex flex-wrap items-center justify-between gap-4 border-b border-ops-line/80 pb-4">
+        <div className="flex items-center gap-2.5">
+          <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-emerald-500/25 bg-emerald-500/10 text-emerald-500">
+            <Repeat size={18} />
+          </div>
+          <div>
+            <h1 className="text-2xl font-bold tracking-tight text-ink">Routines &amp; Habits</h1>
+            <p className="text-xs text-ink-dim">
+              {scheduledToday.length === 0
+                ? `${list.length} total routine${list.length === 1 ? "" : "s"} · 0 of 0 scheduled today`
+                : `${doneToday} of ${scheduledToday.length} scheduled today completed · ${list.length} total`}
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={openNew}
+          className="inline-flex items-center gap-1.5 rounded-xl bg-ai px-3.5 py-2 text-xs font-semibold text-white shadow-xs hover:bg-ai/90 transition cursor-pointer"
+        >
+          <Plus size={14} />
+          New Routine
+        </button>
+      </header>
+
+      {habits.isLoading ? (
+        <div className="space-y-2.5">
+          {[0, 1, 2].map((i) => (
+            <div key={i} className="h-16 rounded-2xl border border-ops-line bg-ops-panel animate-pulse" />
+          ))}
+        </div>
+      ) : list.length === 0 ? (
+        <div className="rounded-2xl border border-dashed border-ops-line-bright bg-ops-panel/60 p-10 text-center space-y-3">
+          <Repeat size={26} className="mx-auto text-emerald-500/70" />
+          <div>
+            <p className="text-sm font-semibold text-ink">No routines created yet</p>
+            <p className="mt-0.5 text-xs text-ink-dim">
+              Track daily habits, morning/evening rituals, gym splits, or reading streaks here.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={openNew}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-ai px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-ai/90 transition cursor-pointer"
+          >
+            <Plus size={13} />
+            Create Your First Routine
+          </button>
+        </div>
+      ) : (
+        <div className="space-y-2.5">
+          {list.map((h) => (
+            <div
+              key={h.id}
+              className="flex items-center justify-between gap-3 rounded-2xl border border-ops-line bg-ops-panel p-4 shadow-2xs hover:border-ops-line-bright transition"
+            >
+              <div className="flex items-center gap-3 min-w-0 flex-1">
+                <button
+                  type="button"
+                  onClick={() => checkHabit.mutate({ id: h.id, done: !h.done_today })}
+                  aria-label={h.done_today ? `Uncheck ${h.name}` : `Complete ${h.name}`}
+                  className={cn(
+                    "flex h-6 w-6 shrink-0 items-center justify-center rounded-md border transition cursor-pointer",
+                    h.done_today
+                      ? "border-emerald-500 bg-emerald-500 text-white"
+                      : "border-ops-line-bright text-transparent hover:border-emerald-500 hover:text-emerald-500",
+                  )}
+                >
+                  <CheckCircle2 size={14} />
+                </button>
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span
+                      className={cn(
+                        "text-sm font-semibold truncate",
+                        h.done_today ? "line-through text-ink-faint" : "text-ink",
+                      )}
+                    >
+                      {h.name}
+                    </span>
+                    {!h.active && (
+                      <span className="rounded-full border border-ops-line bg-ops-raised px-2 py-0.5 text-[10px] font-medium text-ink-faint">
+                        Paused
+                      </span>
+                    )}
+                    {h.streak > 0 && (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/10 px-2 py-0.5 text-[10.5px] font-semibold text-amber-500">
+                        <Flame size={11} />
+                        {h.streak}d streak
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-0.5 text-xs text-ink-faint truncate">
+                    {h.days_of_week}
+                    {h.time ? ` · ${h.time}` : ""}
+                    {h.duration_min ? ` · ${h.duration_min}m` : ""}
+                    {h.description ? ` · ${h.description}` : ""}
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => openEdit(h)}
+                  aria-label={`Edit ${h.name}`}
+                  className="rounded-lg p-1.5 text-ink-faint hover:bg-ops-raised hover:text-ink transition cursor-pointer"
+                >
+                  <Pencil size={14} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (window.confirm(`Delete routine "${h.name}"?`)) {
+                      deleteHabit.mutate(h.id);
+                    }
+                  }}
+                  aria-label={`Delete ${h.name}`}
+                  className="rounded-lg p-1.5 text-ink-faint hover:bg-critical/10 hover:text-critical transition cursor-pointer"
+                >
+                  <Trash2 size={14} />
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <RoutineDialog open={dialogOpen} onOpenChange={setDialogOpen} habit={editingHabit} />
     </div>
   );
 }

@@ -48,6 +48,16 @@ export const qk = {
   diary: (filters?: Record<string, unknown>) => ["diary-entries", filters] as const,
   diarySummary: () => ["diary-summary"] as const,
 
+  // --- Native IRIS Fitness v2 ---
+  fitness: () => ["fitness"] as const,
+  fitnessToday: () => ["fitness", "today"] as const,
+  fitnessRoutines: (activeOnly = false) => ["fitness", "routines", { activeOnly }] as const,
+  fitnessExercises: (params?: Record<string, unknown>) => ["fitness", "exercises", params ?? {}] as const,
+  fitnessMuscleMap: (windowDays = 7) => ["fitness", "muscle-map", windowDays] as const,
+  fitnessOverview: (days = 365) => ["fitness", "overview", days] as const,
+  fitnessBodyWeight: (limit = 180) => ["fitness", "body-weight", limit] as const,
+  fitnessSessions: (params?: Record<string, unknown>) => ["fitness", "sessions", params ?? {}] as const,
+
   // --- IRIS Knowledge System ---
   knowledgeHealth: () => ["knowledge-health"] as const,
   knowledgeOverview: () => ["knowledge-overview"] as const,

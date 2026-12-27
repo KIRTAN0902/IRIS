@@ -41,6 +41,8 @@ dist/
 # Data & Mesh Vault
 data/
 backend/data/
+!backend/app/data/
+!backend/app/data/exercise_catalog.json
 
 # Binaries & Tunnels
 cloudflared.exe

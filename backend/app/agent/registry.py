@@ -149,8 +149,20 @@ _DOMAIN_TOOLPACKS: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
         ("log_transaction", "log_transactions", "get_finances", "create_budget", "create_bill", "get_savings_goals"),
     ),
     (
-        re.compile(r"\b(?:habit|habits|streak|routine|gym|workout|workouts|exercise|yoga)\b", re.I),
-        ("get_habits", "log_habit", "create_habit", "get_workouts", "log_workout"),
+        re.compile(
+            r"\b(?:habit|habits|streak|routine|routines|gym|workout|workouts|exercise|exercises|yoga|fitness|lift|lifting|bench|squat|deadlift|muscle|muscles|fatigue|deload|progression|body\s*weight|bodyweight|plank|cardio|mobility|sets?|reps?)\b",
+            re.I,
+        ),
+        (
+            "get_habits",
+            "log_habit",
+            "get_workouts",
+            "get_fitness_today",
+            "quick_log_workout",
+            "get_fitness_analytics",
+            "manage_fitness_routine",
+            "log_body_weight",
+        ),
     ),
     (
         re.compile(r"\b(?:diary|journal|note|notes|idea|ideas|reflection|vault)\b", re.I),

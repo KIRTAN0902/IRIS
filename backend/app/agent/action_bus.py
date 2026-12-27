@@ -143,17 +143,38 @@ _DOMAIN_ACTION_MAP: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {
     ("habits", "check"): ("check_routine", {}),
     ("habits", "log"): ("check_routine", {}),
     ("habits", "complete"): ("check_routine", {}),
-    # Workouts
+    # Workouts & Fitness v2
     ("workouts", "list"): ("get_workouts", {}),
     ("workouts", "get"): ("get_workouts", {}),
     ("workouts", "save"): ("save_workout", {}),
     ("workouts", "create"): ("save_workout", {}),
-    ("workouts", "log"): ("save_workout", {}),
+    ("workouts", "log"): ("quick_log_workout", {}),
+    ("workouts", "quick_log"): ("quick_log_workout", {}),
+    ("workouts", "today"): ("get_fitness_today", {}),
+    ("workouts", "analytics"): ("get_fitness_analytics", {}),
+    ("workouts", "muscle_map"): ("get_fitness_analytics", {}),
+    ("workouts", "routines"): ("manage_fitness_routine", {"action": "list"}),
+    ("workouts", "create_routine"): ("manage_fitness_routine", {"action": "create"}),
+    ("workouts", "update_routine"): ("manage_fitness_routine", {"action": "update"}),
+    ("workouts", "delete_routine"): ("manage_fitness_routine", {"action": "delete"}),
+    ("workouts", "body_weight"): ("log_body_weight", {}),
+    ("workouts", "log_weight"): ("log_body_weight", {}),
     ("workouts", "update"): ("update_workout", {}),
     ("workouts", "delete"): ("delete_workout", {}),
     ("workouts", "check"): ("check_exercises", {}),
     ("workouts", "check_exercises"): ("check_exercises", {}),
     ("workouts", "update_exercise"): ("update_exercise", {}),
+    ("fitness", "today"): ("get_fitness_today", {}),
+    ("fitness", "quick_log"): ("quick_log_workout", {}),
+    ("fitness", "log"): ("quick_log_workout", {}),
+    ("fitness", "analytics"): ("get_fitness_analytics", {}),
+    ("fitness", "muscle_map"): ("get_fitness_analytics", {}),
+    ("fitness", "routines"): ("manage_fitness_routine", {"action": "list"}),
+    ("fitness", "create_routine"): ("manage_fitness_routine", {"action": "create"}),
+    ("fitness", "update_routine"): ("manage_fitness_routine", {"action": "update"}),
+    ("fitness", "delete_routine"): ("manage_fitness_routine", {"action": "delete"}),
+    ("fitness", "body_weight"): ("log_body_weight", {}),
+    ("fitness", "log_weight"): ("log_body_weight", {}),
     # Gmail / Email
     ("gmail", "unread"): ("list_unread_emails", {}),
     ("gmail", "list_unread"): ("list_unread_emails", {}),
@@ -477,6 +498,10 @@ class UnifiedActionBus:
         mutated = bool(tool_result.success and tool.mutates_state)
         if mutated:
             affected = domains_for_tool(resolved_name)
+            if resolved_name in {"quick_log_workout", "manage_fitness_routine", "log_body_weight"} or domain.strip().lower() in {"workouts", "fitness"}:
+                for extra in ("workouts", "fitness"):
+                    if extra not in affected:
+                        affected.append(extra)
             if not affected and domain:
                 affected = [domain.strip().lower()]
             if affected:

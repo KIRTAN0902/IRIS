@@ -49,7 +49,17 @@ from app.models.task import Task
 from app.models.time_block import TimeBlock
 from app.models.user import User
 from app.models.ui_workspace import UIWorkspaceConfig, UIChangeProposal
-from app.models.workout import Workout, WorkoutExercise, WorkoutLog
+from app.models.workout import (
+    FitnessBodyMetric,
+    FitnessExercise,
+    FitnessRoutine,
+    FitnessRoutineExercise,
+    FitnessSession,
+    FitnessSet,
+    Workout,
+    WorkoutExercise,
+    WorkoutLog,
+)
 
 __all__ = [
     "AIConversation",
@@ -109,6 +119,12 @@ __all__ = [
     "User",
     "UIWorkspaceConfig",
     "UIChangeProposal",
+    "FitnessBodyMetric",
+    "FitnessExercise",
+    "FitnessRoutine",
+    "FitnessRoutineExercise",
+    "FitnessSession",
+    "FitnessSet",
     "Workout",
     "WorkoutExercise",
     "WorkoutLog",

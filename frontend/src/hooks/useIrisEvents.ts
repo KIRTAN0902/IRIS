@@ -1,7 +1,13 @@
 import { useEffect } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQueryClient, type QueryKey } from "@tanstack/react-query";
-import { getWsAuthProtocols } from "@/api/client";
+import {
+  getWsAuthProtocols,
+  isAuthRequired,
+  isDesktopShell,
+  markAuthRequired,
+  subscribeAuthState,
+} from "@/api/client";
 import { useLensStore, type IrisLens } from "@/stores/lensStore";
 
 interface IrisDesktopNavBridge {
@@ -142,7 +148,19 @@ function queryKeysForDomain(domain: string, conversationId?: number | null): Que
     case "habits":
       return [["habits"], ["assistant"], ["intelligence-today"]];
     case "workouts":
-      return [["workouts"], ["habits"], ["assistant"]];
+    case "fitness":
+      return [
+        ["fitness"],
+        ["fitness", "today"],
+        ["fitness", "routines"],
+        ["fitness", "muscle-map"],
+        ["fitness", "overview"],
+        ["fitness", "body-weight"],
+        ["fitness", "sessions"],
+        ["workouts"],
+        ["habits"],
+        ["assistant"],
+      ];
     case "brain":
     case "memory":
       return [
@@ -218,9 +236,15 @@ export function useIrisEvents(): void {
 
     const connect = async () => {
       if (!active) return;
+      if (isAuthRequired() && !isDesktopShell()) return;
       try {
         const authProtocols = await getWsAuthProtocols();
         if (!active) return;
+        // In plain browser mode without a token, wait until owner unlocks via AuthUnlockModal
+        if (!authProtocols && !isDesktopShell()) {
+          markAuthRequired(false);
+          return;
+        }
         const url = getIrisEventsWsUrl();
         ws = authProtocols ? new WebSocket(url, authProtocols) : new WebSocket(url);
 
@@ -332,7 +356,11 @@ export function useIrisEvents(): void {
         ws.onclose = (ev) => {
           ws = null;
           if (!active) return;
-          scheduleReconnect(ev.code === 4401 ? 15_000 : undefined);
+          if (ev.code === 4401) {
+            markAuthRequired(true);
+            return;
+          }
+          scheduleReconnect();
         };
 
         ws.onerror = () => {
@@ -349,8 +377,22 @@ export function useIrisEvents(): void {
 
     void connect();
 
+    // Automatically reconnect as soon as the user unlocks a browser session
+    const unsubscribeAuth = subscribeAuthState(() => {
+      if (!active) return;
+      if (!isAuthRequired() && !ws) {
+        backoffMs = 1000;
+        if (retryTimer) {
+          clearTimeout(retryTimer);
+          retryTimer = null;
+        }
+        void connect();
+      }
+    });
+
     return () => {
       active = false;
+      unsubscribeAuth();
       if (retryTimer) clearTimeout(retryTimer);
       for (const t of pendingTimers.values()) clearTimeout(t);
       pendingTimers.clear();
