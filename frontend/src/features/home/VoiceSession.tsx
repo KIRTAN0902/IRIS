@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { useLocation } from "react-router-dom";
+import { getWsAuthProtocols } from "@/api/client";
 import { chatApi, voiceApi, type WakeWordStatus } from "@/api/endpoints";
 import { useQueryClient } from "@tanstack/react-query";
 import {
@@ -412,10 +413,25 @@ export function VoiceSessionProvider({ children }: { children: ReactNode }) {
     [queryClient],
   );
 
+  const handleVoiceTurnComplete = useCallback(
+    (cid: number | null) => {
+      const targetId = cid && cid > 0 ? cid : idRef.current;
+      void queryClient.invalidateQueries({ queryKey: ["chat-conversations"] });
+      if (targetId && targetId > 0) {
+        void queryClient.invalidateQueries({ queryKey: ["chat-conversation", targetId] });
+        window.setTimeout(() => {
+          void queryClient.invalidateQueries({ queryKey: ["chat-conversation", targetId] });
+        }, 450);
+      }
+    },
+    [queryClient],
+  );
+
   const voice = useVoiceConversation((text) => onUtteranceRef.current(text), {
     onHandsfreeActivated: enterHandsfreeFromLive,
     conversationId,
     onConversationId: handleVoiceConversationId,
+    onTurnComplete: handleVoiceTurnComplete,
   });
 
   const voiceStartRef = useRef(voice.start);
@@ -535,10 +551,14 @@ export function VoiceSessionProvider({ children }: { children: ReactNode }) {
       }
     };
 
-    const connectWs = () => {
+    const connectWs = async () => {
       if (!active || typeof WebSocket === "undefined") return;
       try {
-        ws = new WebSocket(getWakeWordEventsWsUrl());
+        const authProtocols = await getWsAuthProtocols();
+        if (!active) return;
+        ws = authProtocols
+          ? new WebSocket(getWakeWordEventsWsUrl(), authProtocols)
+          : new WebSocket(getWakeWordEventsWsUrl());
         ws.onmessage = (ev) => {
           try {
             const msg = JSON.parse(String(ev.data)) as {

@@ -190,6 +190,11 @@ async def send_message(
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         finally:
             images_to_process.clear()
+        from app.services.event_bus import emit_state_changed
+        from app.services.live_session_registry import live_session_registry
+
+        await live_session_registry.inject_text_turn(conversation_id, prompt, msg_out.content)
+        emit_state_changed(["chat"], conversation_id=conversation_id, source="text_chat", summary=prompt[:120])
         return msg_out
 
     # Phase 7.3: Intercept explicit `/memory <instruction>` slash commands directly
@@ -234,6 +239,16 @@ async def send_message(
         db.add(a_msg)
         db.commit()
         db.refresh(a_msg)
+        from app.services.event_bus import emit_state_changed
+        from app.services.live_session_registry import live_session_registry
+
+        await live_session_registry.inject_text_turn(conv.id, payload.content.strip(), a_msg.content)
+        emit_state_changed(
+            ["chat", "brain", "memory"],
+            conversation_id=conv.id,
+            source="memory_cmd",
+            summary=a_msg.content[:160],
+        )
         return ChatMessageOut(
             id=a_msg.id,
             conversation_id=conv.id,
@@ -257,6 +272,16 @@ async def send_message(
         conversation_id=conversation_id,
         voice=payload.voice,
         defer_memory=payload.defer_memory,
+    )
+    from app.services.event_bus import emit_state_changed
+    from app.services.live_session_registry import live_session_registry
+
+    await live_session_registry.inject_text_turn(conversation_id, payload.content, msg_out.content)
+    emit_state_changed(
+        ["chat"],
+        conversation_id=conversation_id,
+        source="text_chat",
+        summary=(payload.content or "")[:120],
     )
     return msg_out
 

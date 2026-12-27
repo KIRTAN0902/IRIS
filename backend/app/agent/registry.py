@@ -100,6 +100,13 @@ _CORE_LLM_TOOL_NAMES: tuple[str, ...] = (
 
 _DOMAIN_TOOLPACKS: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
     (
+        re.compile(
+            r"\b(?:navigate|go\s+to|switch\s+to|open|show|view|lens|drawer|observatory|3d\s+brain|brain\s+ui|context\s+deck|history\s+drawer|settings\s+overlay)\b",
+            re.I,
+        ),
+        ("navigate_iris_ui",),
+    ),
+    (
         re.compile(r"\b(?:email|emails|gmail|inbox|mail|unread|draft|send\s+mail)\b", re.I),
         ("list_unread_emails", "search_emails", "get_email_details", "create_email_draft", "send_email"),
     ),
@@ -269,6 +276,8 @@ class ToolRegistry:
         db: Session,
         user: User,
         parameters: dict[str, Any] | None = None,
+        *,
+        emit_event: bool = True,
     ) -> ToolResult:
         tool = self.get(name)
         if not tool:
@@ -278,7 +287,45 @@ class ToolRegistry:
                 error=f"Tool '{name}' is not registered in the system.",
                 summary=f"Attempted to call unrecognized tool '{name}'.",
             )
-        return await tool.execute(db, user, **(parameters or {}))
+        params_model = getattr(tool, "params_model", None)
+        if getattr(tool, "parameters_schema", None) is None and params_model is not None:
+            try:
+                validated = params_model.model_validate(parameters or {})
+                result = await tool.run(db, user, validated)
+            except Exception as exc:
+                result = ToolResult(
+                    tool_name=name,
+                    success=False,
+                    error=f"Tool execution failed: {type(exc).__name__}: {exc}",
+                    summary=f"Failed to execute {name}.",
+                )
+        else:
+            result = await tool.execute(db, user, **(parameters or {}))
+        try:
+            from app.core.egress_safety import egress_redact
+
+            if result.summary:
+                result.summary = egress_redact(result.summary)
+            if result.error:
+                result.error = egress_redact(result.error)
+            if result.data is not None:
+                result.data = egress_redact(result.data)
+        except Exception:
+            pass
+        if emit_event and result.success and tool.mutates_state:
+            try:
+                from app.services.event_bus import domains_for_tool, emit_state_changed
+
+                affected = domains_for_tool(name)
+                if affected:
+                    emit_state_changed(
+                        affected,
+                        source="text_chat",
+                        summary=str(result.summary or name)[:200],
+                    )
+            except Exception:
+                pass
+        return result
 
 
 def create_default_registry() -> ToolRegistry:
@@ -408,6 +455,12 @@ def create_default_registry() -> ToolRegistry:
     from app.agent.tools.connectors import connector_tools
 
     for tool in connector_tools():
+        registry.register(tool)
+
+    # Unified Interface Pass 2 Self-Navigation (`navigate_iris_ui`)
+    from app.agent.tools.navigation import navigation_tools
+
+    for tool in navigation_tools():
         registry.register(tool)
 
     return registry

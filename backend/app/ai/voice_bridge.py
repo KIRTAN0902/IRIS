@@ -84,6 +84,13 @@ def format_voice_tool_result(payload: Any, max_chars: int = 550) -> str:
     except Exception:
         pass
 
+    try:
+        from app.core.egress_safety import egress_redact
+
+        text = str(egress_redact(text)).strip()
+    except Exception:
+        pass
+
     if not text:
         return "Done."
     if len(text) <= max_chars:
@@ -103,6 +110,7 @@ class UnifiedVoiceBridge:
         correlation_id: str = "",
         live_session: Any | None = None,
         silent_mode: bool = False,
+        active_conversation_id: int | None = None,
     ) -> None:
         self.db_factory = db_factory
         self.user = user
@@ -110,6 +118,7 @@ class UnifiedVoiceBridge:
         self.correlation_id = correlation_id or f"voice_corr_{int(time.time() * 1000)}"
         self._live_session = live_session
         self.silent_mode = bool(silent_mode)
+        self.active_conversation_id = active_conversation_id
         self._live_send_lock = asyncio.Lock()
         self._pending_approvals: dict[str, dict[str, Any]] = {}
         self._autonomous_tasks: dict[str, asyncio.Task[Any]] = {}
@@ -117,6 +126,10 @@ class UnifiedVoiceBridge:
         self._web_research_service: Any | None = None
         self._reminder_service: Any | None = None
         self._vision_analyzer: Callable[[bytes, str], Any] | None = None
+
+    def set_conversation_id(self, conversation_id: int | None) -> None:
+        """Bind the active conversation thread ID so voice tools and fallbacks share thread state."""
+        self.active_conversation_id = int(conversation_id) if conversation_id else None
 
     def attach_live_session(self, session: Any) -> None:
         """Attach an active Gemini Live session for mid-session status and approval prompts."""
@@ -169,10 +182,31 @@ class UnifiedVoiceBridge:
         approval_token: str,
         timeout_seconds: float = 120.0,
     ) -> bool:
-        """Pause autonomous execution until the user verbally approves/declines the token."""
+        """Pause autonomous execution until approved/declined via voice OR clickable Studio UI card."""
+        from app.services.approval_broker import approval_broker
+
         event = asyncio.Event()
         entry: dict[str, Any] = {"event": event, "approved": False, "prompt": prompt}
         self._pending_approvals[approval_token] = entry
+
+        def _resolve_from_broker(approved: bool) -> dict[str, Any]:
+            entry["approved"] = bool(approved)
+            event.set()
+            return {
+                "approved": bool(approved),
+                "summary": f"{'Approved' if approved else 'Rejected'} desktop action: {prompt[:160]}",
+            }
+
+        approval_broker.register_approval(
+            kind="desktop_class_cd",
+            summary=prompt,
+            approval_id=approval_token,
+            conversation_id=self.active_conversation_id,
+            expires_in_s=timeout_seconds,
+            source="voice_live",
+            resolver=_resolve_from_broker,
+        )
+
         await self.voice_notify(
             f"Approval required (token: {approval_token}). {prompt} "
             "Ask the user for verbal yes or no confirmation and then call resolve_pending_approval."
@@ -182,6 +216,12 @@ class UnifiedVoiceBridge:
             return bool(entry.get("approved", False))
         except TimeoutError:
             logger.warning("Timed out waiting for voice approval token %s", approval_token)
+            approval_broker.mark_resolved_external(
+                approval_token,
+                approved=False,
+                resolved_via="voice",
+                summary="Approval request timed out.",
+            )
             return False
         finally:
             self._pending_approvals.pop(approval_token, None)
@@ -258,10 +298,48 @@ class UnifiedVoiceBridge:
             "message": "Live screen watch started at 1 FPS." if flag else "Live screen watch stopped.",
         }
 
-    async def resolve_pending_approval(self, approval_token: str, approved: bool) -> dict[str, Any]:
-        """Resolve a paused Class C/D approval request from the user's spoken confirmation."""
+    async def resolve_pending_approval(
+        self,
+        approval_token: str = "",
+        approved: bool = True,
+    ) -> dict[str, Any]:
+        """Resolve any pending approval (desktop Class C/D, /memory archive plan, or coworker) from voice."""
+        from app.services.approval_broker import approval_broker
+
         token = (approval_token or "").strip()
+
+        def _open_and_resolve_sync():
+            with self.db_factory() as db:
+                return asyncio.run(
+                    approval_broker.resolve_approval(
+                        token or None,
+                        approved=bool(approved),
+                        resolved_via="voice",
+                        db=db,
+                        conversation_id=self.active_conversation_id,
+                    )
+                )
+
+        broker_res = await asyncio.to_thread(_open_and_resolve_sync)
+        if broker_res.get("status") != "not_found":
+            resolved_id = str(broker_res.get("approval_id") or token)
+            # Clean up local entry if present
+            local_entry = self._pending_approvals.get(resolved_id)
+            if local_entry is not None:
+                local_entry["approved"] = bool(approved)
+                ev = local_entry.get("event")
+                if isinstance(ev, asyncio.Event):
+                    ev.set()
+            return {
+                "status": broker_res.get("status", "resolved"),
+                "approval_token": resolved_id,
+                "approved": bool(approved),
+            }
+
+        # Fallback for direct unit-test entries placed in self._pending_approvals
         entry = self._pending_approvals.get(token)
+        if not entry and not token and self._pending_approvals:
+            token, entry = next(reversed(self._pending_approvals.items()))
         if not entry:
             return {"status": "not_found", "approval_token": token, "approved": False}
         entry["approved"] = bool(approved)
@@ -378,39 +456,32 @@ class UnifiedVoiceBridge:
 
     async def query_brain(self, query: str, project: str = "", include_sleeping: bool = True) -> str:
         """Query IRIS Brain v2 for project plans, tech stacks, past decisions, preferences, or handoffs."""
-        def _run_sync() -> str:
-            from app.mcp.gateway import BrainGateway
-            from app.mcp.organizer import EmbeddingService, KnowledgeOrganizer
-            from app.mcp.policy import ContextPolicyEngine
+        from app.agent.action_bus import default_action_bus
 
-            policy = ContextPolicyEngine()
-            gateway = BrainGateway(
-                organizer=KnowledgeOrganizer(embedding_service=EmbeddingService(allow_remote=False)),
-                policy=policy,
-            )
-            with self.db_factory() as db:
-                res = gateway.query(
-                    db,
-                    query=(query or "").strip() or "active projects",
-                    project_key=(project or "").strip() or None,
-                    limit=5,
-                    hops=1,
-                    include_secrets=False,
-                    include_archived=False,
-                    include_sleeping=bool(include_sleeping),
-                    layer_scope="all",
-                ).to_dict()
-            nodes = res.get("nodes") or []
-            if not nodes:
-                return format_voice_tool_result(f"No Brain records matched {query}.", max_chars=240)
-            snippets = []
-            for n in nodes[:4]:
-                title = str(n.get("title") or "").strip()
-                summary = str(n.get("summary") or "").strip()
-                snippets.append(f"{title}: {summary[:100]}" if summary and summary.lower() != title.lower() else title)
-            return format_voice_tool_result("; ".join(snippets), max_chars=500)
-
-        return await asyncio.to_thread(_run_sync)
+        res = await default_action_bus.execute(
+            user=self.user,
+            domain="brain",
+            action="query",
+            params={
+                "query": (query or "").strip() or "active projects",
+                "project": (project or "").strip() or None,
+                "limit": 5,
+                "include_sleeping": bool(include_sleeping),
+            },
+            db_factory=self.db_factory,
+            source="voice_live",
+            conversation_id=self.active_conversation_id,
+            spoken_mode=True,
+        )
+        nodes = (res.data or {}).get("nodes") if isinstance(res.data, dict) else []
+        if not nodes:
+            return format_voice_tool_result(f"No Brain records matched {query}.", max_chars=240)
+        snippets = []
+        for n in nodes[:4]:
+            title = str(n.get("title") or "").strip()
+            summary = str(n.get("summary") or "").strip()
+            snippets.append(f"{title}: {summary[:100]}" if summary and summary.lower() != title.lower() else title)
+        return format_voice_tool_result("; ".join(snippets), max_chars=500)
 
     async def curate_knowledge(
         self,
@@ -426,6 +497,7 @@ class UnifiedVoiceBridge:
             from app.mcp.ingestion import IngestEnvelope
             from app.mcp.organizer import EmbeddingService, KnowledgeOrganizer
             from app.mcp.policy import ContextPolicyEngine
+            from app.services.event_bus import emit_state_changed
 
             clean_title = (title or "").strip()[:120]
             clean_summary = (summary or "").strip()[:400]
@@ -462,13 +534,25 @@ class UnifiedVoiceBridge:
                             record_episode=True,
                         ),
                     )
-            return format_voice_tool_result(f"Saved to IRIS Brain: {clean_title}.", max_chars=240)
+            spoken = format_voice_tool_result(f"Saved to IRIS Brain: {clean_title}.", max_chars=240)
+            emit_state_changed(
+                ["brain", "memory"],
+                source="voice_live",
+                conversation_id=self.active_conversation_id,
+                summary=spoken,
+            )
+            return spoken
 
         return await asyncio.to_thread(_run_sync)
 
     async def capture_and_explain_screen(self, question: str = "What is currently on my screen?") -> str:
         """Capture a single on-demand screenshot and explain what is on the Windows screen without burning Live video quota."""
         from app.computer.screen_perception import capture_live_frame_jpeg
+        from app.computer.security import (
+            SENSITIVE_VISION_REFUSAL,
+            analyze_image_with_local_ollama,
+            check_sensitive_window,
+        )
         from app.core.config import settings
 
         jpeg_bytes, _frame_hash, meta = await asyncio.to_thread(
@@ -480,11 +564,25 @@ class UnifiedVoiceBridge:
             err = meta.get("error") if isinstance(meta, dict) else "Screen capture unavailable"
             return format_voice_tool_result(f"Could not capture the screen: {err}.", max_chars=240)
 
+        win_title = str(meta.get("window_title") or "") if isinstance(meta, dict) else ""
+        proc_name = str(meta.get("process_name") or "") if isinstance(meta, dict) else ""
         prompt = (
             f"Answer the user's question about this Windows desktop screenshot in 2-4 crisp, natural spoken sentences. "
-            f"No markdown, no bullet lists, no UUIDs. Active window: {meta.get('window_title', 'unknown')}. "
+            f"No markdown, no bullet lists, no UUIDs. Active window: {win_title or 'unknown'}. "
             f"Question: {(question or 'What is on my screen?').strip()}"
         )
+
+        # Sensitive Window Vision Guard: NEVER upload sensitive windows to cloud vision.
+        is_sensitive, reason = check_sensitive_window(win_title, proc_name)
+        if is_sensitive:
+            logger.warning(
+                "Sensitive window detected for screen vision (reason=%s); blocking cloud upload.",
+                reason,
+            )
+            local_text = await asyncio.to_thread(analyze_image_with_local_ollama, jpeg_bytes, prompt)
+            if local_text:
+                return format_voice_tool_result(local_text, max_chars=520)
+            return SENSITIVE_VISION_REFUSAL
 
         if self._vision_analyzer is not None:
             res = self._vision_analyzer(jpeg_bytes, prompt)
@@ -519,6 +617,59 @@ class UnifiedVoiceBridge:
                 max_chars=260,
             )
 
+    async def run_iris_action(
+        self,
+        domain: str,
+        action: str,
+        params_json: str = "{}",
+    ) -> str:
+        """Execute any IRIS domain tool directly via UnifiedActionBus with zero extra LLM calls.
+
+        Supports domains: tasks, goals, projects, reminders, schedule, finance, diary,
+        habits, workouts, gmail, drive, brain (set_status/update/preview_archive),
+        web (search/read_url/ingest_link), device (launch_app/battery/lock), startup, focus, ui.
+        """
+        from app.agent.action_bus import default_action_bus
+
+        res = await default_action_bus.execute(
+            user=self.user,
+            domain=domain,
+            action=action,
+            params=params_json,
+            db_factory=self.db_factory,
+            source="voice_live",
+            conversation_id=self.active_conversation_id,
+            spoken_mode=True,
+        )
+        return res.spoken_text
+
+    async def navigate_iris_ui(
+        self,
+        destination: str,
+        tab: str = "",
+        focus: str = "",
+    ) -> str:
+        """Navigate the live IRIS UI to any lens, tab, route, drawer, or 3D Brain Observatory."""
+        from app.agent.action_bus import default_action_bus
+
+        res = await default_action_bus.execute(
+            user=self.user,
+            domain="ui",
+            action="navigate",
+            params={
+                "destination": destination,
+                "tab": tab or None,
+                "conversation_id": self.active_conversation_id,
+                "focus": focus or None,
+                "source": "voice_live",
+            },
+            db_factory=self.db_factory,
+            source="voice_live",
+            conversation_id=self.active_conversation_id,
+            spoken_mode=True,
+        )
+        return res.spoken_text
+
     async def execute_iris_command(self, command: str) -> str:
         """Execute any natural language request, complex query, or task through the unified P1 IRIS Supervisor."""
         with self.db_factory() as db:
@@ -526,6 +677,8 @@ class UnifiedVoiceBridge:
                 db=db,
                 user=self.user,
                 user_message=command,
+                conversation_id=self.active_conversation_id,
+                voice=True,
             )
             return format_voice_tool_result(response.message, max_chars=550)
 
@@ -650,63 +803,89 @@ class UnifiedVoiceBridge:
         priority: str = "MEDIUM",
         estimated_minutes: int = 30,
     ) -> str:
-        """Create, inspect, or complete tasks in IRIS core (action: 'create', 'list', 'complete')."""
-        def _run_sync() -> str:
-            with self.db_factory() as db:
-                act = action.lower().strip()
-                if act == "create":
-                    if not title:
-                        return "Task title is required to create a task."
-                    from app.models.enums import LifeArea, TaskPriority
-                    from app.schemas.task import TaskCreate
-                    from app.services import task_service
+        """Create, inspect, or complete tasks in IRIS core via UnifiedActionBus (action: 'create', 'list', 'complete')."""
+        from app.agent.action_bus import default_action_bus
 
-                    t_in = TaskCreate(
-                        title=title,
-                        area=LifeArea.PERSONAL,
-                        priority=getattr(TaskPriority, priority.upper(), TaskPriority.MEDIUM),
-                        estimated_duration=estimated_minutes,
-                    )
-                    t = task_service.create_task(db, self.user.id, t_in)
-                    safe_title = format_voice_tool_result(t.title, max_chars=140)
-                    return f"Created task #{t.id}: '{safe_title}' with {t.priority.title()} priority."
+        act = (action or "list").lower().strip()
+        if act == "create":
+            if not (title or "").strip():
+                return "Task title is required to create a task."
+            res = await default_action_bus.execute(
+                user=self.user,
+                domain="tasks",
+                action="create",
+                params={
+                    "title": title.strip(),
+                    "area": "PERSONAL",
+                    "priority": (priority or "MEDIUM").upper(),
+                    "estimated_duration": int(estimated_minutes or 30),
+                },
+                db_factory=self.db_factory,
+                source="voice_live",
+                conversation_id=self.active_conversation_id,
+                spoken_mode=True,
+            )
+            if res.ok and isinstance(res.data, dict):
+                tid = res.data.get("id") or res.data.get("task_id")
+                t_title = format_voice_tool_result(res.data.get("title") or title.strip(), max_chars=140)
+                t_prio = str(res.data.get("priority") or priority or "MEDIUM").title()
+                if tid is not None:
+                    return f"Created task #{tid}: '{t_title}' with {t_prio} priority."
+            return res.spoken_text
 
-                elif act in ("list", "get", "today"):
-                    from app.models.enums import TaskStatus
+        if act in ("list", "get", "today"):
+            res = await default_action_bus.execute(
+                user=self.user,
+                domain="tasks",
+                action="list",
+                params={"open_only": True, "limit": 10},
+                db_factory=self.db_factory,
+                source="voice_live",
+                conversation_id=self.active_conversation_id,
+                spoken_mode=True,
+            )
+            rows = res.data if isinstance(res.data, list) else (res.data or {}).get("tasks", []) if isinstance(res.data, dict) else []
+            if not rows:
+                return "You have no open tasks scheduled for today."
+            items = [f"{r.get('title', 'Task')} ({str(r.get('priority', 'medium')).title()} priority)" for r in rows[:5]]
+            return format_voice_tool_result(
+                f"You have {len(rows)} open task(s): " + "; ".join(items) + ".",
+                max_chars=450,
+            )
+
+        if act in ("complete", "done", "finish"):
+            resolved_id = int(task_id or 0)
+            if not resolved_id and (title or "").strip():
+                def _find_task_id() -> int:
                     from app.models.task import Task
 
-                    open_tasks = (
-                        db.query(Task)
-                        .filter(Task.user_id == self.user.id, Task.status.in_([TaskStatus.TODO.value, TaskStatus.IN_PROGRESS.value]))
-                        .order_by(Task.deadline.asc().nullslast(), Task.priority.desc())
-                        .all()
-                    )
-                    if not open_tasks:
-                        return "You have no open tasks scheduled for today."
-                    task_items = [f"{t.title} ({t.priority.title()} priority)" for t in open_tasks[:5]]
-                    return format_voice_tool_result(
-                        f"You have {len(open_tasks)} open task(s): " + "; ".join(task_items) + ".",
-                        max_chars=450,
-                    )
+                    with self.db_factory() as db:
+                        t = db.query(Task).filter(Task.user_id == self.user.id, Task.title.ilike(f"%{title.strip()}%")).first()
+                        return int(t.id) if t else 0
 
-                elif act in ("complete", "done", "finish"):
-                    from app.models.task import Task
-                    from app.services import task_service
+                resolved_id = await asyncio.to_thread(_find_task_id)
+            if not resolved_id:
+                return f"Could not find a task matching {title or task_id}."
+            res = await default_action_bus.execute(
+                user=self.user,
+                domain="tasks",
+                action="complete",
+                params={"task_id": resolved_id},
+                db_factory=self.db_factory,
+                source="voice_live",
+                conversation_id=self.active_conversation_id,
+                spoken_mode=True,
+            )
+            if res.ok:
+                t_title = (
+                    format_voice_tool_result(res.data.get("title"), max_chars=140)
+                    if isinstance(res.data, dict) and res.data.get("title")
+                    else format_voice_tool_result(title or str(resolved_id), max_chars=140)
+                )
+                return f"Marked task #{resolved_id} '{t_title}' as completed."
+            return res.spoken_text
 
-                    t = None
-                    if task_id:
-                        t = db.query(Task).filter(Task.user_id == self.user.id, Task.id == task_id).first()
-                    elif title:
-                        t = db.query(Task).filter(Task.user_id == self.user.id, Task.title.ilike(f"%{title}%")).first()
-                    if not t:
-                        return f"Could not find a task matching {title or task_id}."
-                    task_service.complete_task(db, self.user.id, t.id, None)
-                    safe_title = format_voice_tool_result(t.title, max_chars=140)
-                    return f"Marked task #{t.id} '{safe_title}' as completed."
-
-                return f"Unrecognized task action {action}."
-
-        return await asyncio.to_thread(_run_sync)
+        return f"Unrecognized task action {action}."
 
     async def inspect_current_screen(
         self, target_device: str = "", question: str = ""
@@ -839,37 +1018,52 @@ class UnifiedVoiceBridge:
         url: str = "",
         max_results: int = 5,
     ) -> dict[str, Any]:
-        """Search the live web (mode='search') or read a public webpage (mode='read_url') safely."""
-        from app.services.web_research import default_web_research_service
+        """Search the live web (mode='search') or read a public webpage (mode='read_url') via UnifiedActionBus."""
+        from app.agent.action_bus import UnifiedActionBus, default_action_bus
+        from app.agent.registry import ToolRegistry
+        from app.agent.tools.connectors import WebResearchTool
 
-        svc = self._web_research_service or default_web_research_service
-        db = self.db_factory()
-        try:
-            if (mode or "search").strip().lower() == "read_url":
-                raw = await svc.read_url(url, db=db)
-                if isinstance(raw, dict):
-                    title = raw.get("title") or ""
-                    body = raw.get("excerpt") or raw.get("content") or raw.get("summary") or raw.get("error") or ""
-                    summary = format_voice_tool_result(f"{title}: {body}" if title else body, max_chars=520)
-                    return {"ok": bool(raw.get("ok", True)), "summary": summary}
-                return {"ok": True, "summary": format_voice_tool_result(raw, max_chars=520)}
-            raw = await svc.search(query, max_results=max_results, db=db)
-            if isinstance(raw, dict):
-                results = raw.get("results") or []
-                facts = []
-                for item in results[:3]:
-                    t = str(item.get("title") or "").strip()
-                    s = str(item.get("snippet") or item.get("summary") or "").strip()
-                    facts.append(f"{t}: {s[:110]}" if s else t)
-                summary = format_voice_tool_result("; ".join(facts) if facts else raw, max_chars=520)
-                return {
-                    "ok": bool(raw.get("ok", True)),
-                    "count": int(raw.get("count", len(results))),
-                    "summary": summary,
-                }
-            return {"ok": True, "count": 0, "summary": format_voice_tool_result(raw, max_chars=520)}
-        finally:
-            db.close()
+        clean_mode = (mode or "search").strip().lower()
+        bus = default_action_bus
+        if self._web_research_service is not None:
+            scoped = ToolRegistry()
+            scoped.register(WebResearchTool(service=self._web_research_service))
+            bus = UnifiedActionBus(registry=scoped)
+
+        res = await bus.execute(
+            user=self.user,
+            domain="web",
+            action="read_url" if clean_mode == "read_url" else "search",
+            params={
+                "mode": "read_url" if clean_mode == "read_url" else "search",
+                "query": query or None,
+                "url": url or None,
+                "max_results": int(max_results or 5),
+            },
+            db_factory=self.db_factory,
+            source="voice_live",
+            conversation_id=self.active_conversation_id,
+            spoken_mode=True,
+        )
+        raw = res.data if isinstance(res.data, dict) else {}
+        if clean_mode == "read_url":
+            title = raw.get("title") or ""
+            body = raw.get("excerpt") or raw.get("content") or raw.get("summary") or res.error or res.summary or ""
+            summary = format_voice_tool_result(f"{title}: {body}" if title else body, max_chars=520)
+            return {"ok": bool(res.ok), "summary": summary}
+
+        results = raw.get("results") or []
+        facts = []
+        for item in results[:3]:
+            t = str(item.get("title") or "").strip()
+            s = str(item.get("snippet") or item.get("summary") or "").strip()
+            facts.append(f"{t}: {s[:110]}" if s else t)
+        summary = format_voice_tool_result("; ".join(facts) if facts else (res.spoken_text or res.summary), max_chars=520)
+        return {
+            "ok": bool(res.ok),
+            "count": int(raw.get("count", len(results))),
+            "summary": summary,
+        }
 
     async def manage_reminders(
         self,
@@ -883,61 +1077,65 @@ class UnifiedVoiceBridge:
         notes: str = "",
         project_slug: str = "",
     ) -> dict[str, Any]:
-        """Create, list, snooze, complete, or cancel timezone-aware reminders (Asia/Kolkata default)."""
-        from app.services.reminders import default_reminder_service
+        """Create, list, snooze, complete, or cancel timezone-aware reminders via UnifiedActionBus."""
+        from app.agent.action_bus import UnifiedActionBus, default_action_bus
+        from app.agent.registry import ToolRegistry
+        from app.agent.tools.connectors import ManageRemindersTool
 
-        svc = self._reminder_service or default_reminder_service
         act = (action or "list").strip().lower()
+        bus = default_action_bus
+        if self._reminder_service is not None:
+            scoped = ToolRegistry()
+            scoped.register(ManageRemindersTool(service=self._reminder_service))
+            bus = UnifiedActionBus(registry=scoped)
 
-        def _run_sync() -> dict[str, Any]:
-            db = self.db_factory()
-            try:
-                if act == "create":
-                    res = svc.create_reminder(
-                        db,
-                        title=title,
-                        due_at=due_at or None,
-                        in_minutes=in_minutes if in_minutes > 0 else None,
-                        notes=notes,
-                        recurrence=recurrence or "none",
-                        project_slug=project_slug or None,
-                    )
-                    when = f"in {in_minutes} minutes" if in_minutes > 0 else (res.get("due_at") or due_at or "soon")
-                    spoken = format_voice_tool_result(f"Reminder set: {res.get('title', title)} for {when}.", max_chars=240)
-                    return {
-                        "ok": True,
-                        "title": res.get("title", title),
-                        "timezone": res.get("timezone", "Asia/Kolkata"),
-                        "summary": spoken,
-                    }
-                if act == "snooze":
-                    svc.snooze_reminder(db, reminder_id, minutes=minutes, until=due_at or None)
-                    return {"ok": True, "summary": format_voice_tool_result(f"Snoozed reminder by {minutes} minutes.", max_chars=200)}
-                if act == "complete":
-                    svc.complete_reminder(db, reminder_id)
-                    return {"ok": True, "summary": "Marked reminder as completed."}
-                if act == "cancel":
-                    svc.cancel_reminder(db, reminder_id)
-                    return {"ok": True, "summary": "Cancelled reminder."}
-                items = svc.list_reminders(db)
-                if not items:
-                    return {"ok": True, "count": 0, "summary": "You have no active reminders."}
-                spoken = [
-                    f"{r.get('title', 'Reminder')} ({r.get('status', 'pending')})"
-                    for r in items[:5]
-                ]
-                return {
-                    "ok": True,
-                    "count": len(items),
-                    "summary": format_voice_tool_result(
-                        f"You have {len(items)} reminder(s): " + "; ".join(spoken) + ".",
-                        max_chars=450,
-                    ),
-                }
-            finally:
-                db.close()
+        params: dict[str, Any] = {
+            "action": act if act in {"create", "list", "snooze", "complete", "cancel"} else "list",
+            "title": title or None,
+            "due_at": due_at or None,
+            "in_minutes": int(in_minutes) if in_minutes and int(in_minutes) > 0 else None,
+            "reminder_id": reminder_id or None,
+            "notes": notes or "",
+            "recurrence": recurrence or "none",
+            "project_slug": project_slug or None,
+        }
+        if act == "snooze" and not params["in_minutes"]:
+            params["in_minutes"] = int(minutes or 15)
 
-        return await asyncio.to_thread(_run_sync)
+        res = await bus.execute(
+            user=self.user,
+            domain="reminders",
+            action=params["action"],
+            params=params,
+            db_factory=self.db_factory,
+            source="voice_live",
+            conversation_id=self.active_conversation_id,
+            spoken_mode=True,
+        )
+        raw = res.data if isinstance(res.data, dict) else {}
+        if act == "create":
+            when = f"in {in_minutes} minutes" if in_minutes > 0 else (raw.get("due_at") or due_at or "soon")
+            spoken = format_voice_tool_result(f"Reminder set: {raw.get('title', title)} for {when}.", max_chars=240)
+            return {
+                "ok": bool(res.ok),
+                "title": raw.get("title", title),
+                "timezone": raw.get("timezone", "Asia/Kolkata"),
+                "summary": spoken,
+            }
+        if act == "list":
+            items = raw.get("reminders") if isinstance(raw.get("reminders"), list) else (res.data if isinstance(res.data, list) else [])
+            if not items:
+                return {"ok": bool(res.ok), "count": 0, "summary": "You have no active reminders."}
+            spoken = [f"{r.get('title', 'Reminder')} ({r.get('status', 'pending')})" for r in items[:5]]
+            return {
+                "ok": bool(res.ok),
+                "count": len(items),
+                "summary": format_voice_tool_result(
+                    f"You have {len(items)} reminder(s): " + "; ".join(spoken) + ".",
+                    max_chars=450,
+                ),
+            }
+        return {"ok": bool(res.ok), "summary": res.spoken_text}
 
     # --- Tool Registration for LiveConnectConfig -----------------------------
 
@@ -949,6 +1147,8 @@ class UnifiedVoiceBridge:
         "manage_daily_tasks",
         "manage_reminders",
         "web_research",
+        "run_iris_action",
+        "navigate_iris_ui",
         "launch_app",
         "execute_action_batch",
         "dispatch_autonomous_task",
@@ -970,8 +1170,8 @@ class UnifiedVoiceBridge:
             self.manage_daily_tasks,
             self.manage_reminders,
             self.web_research,
-            self.launch_app,
-            self.execute_action_batch,
+            self.run_iris_action,
+            self.navigate_iris_ui,
             self.dispatch_autonomous_task,
             self.execute_iris_command,
             self.resolve_pending_approval,
@@ -1009,6 +1209,8 @@ class UnifiedVoiceBridge:
             "query_brain": self.query_brain,
             "curate_knowledge": self.curate_knowledge,
             "capture_and_explain_screen": self.capture_and_explain_screen,
+            "run_iris_action": self.run_iris_action,
+            "navigate_iris_ui": self.navigate_iris_ui,
             "set_handsfree_mode": self.set_handsfree_mode,
             "launch_app": self.launch_app,
             "execute_action_batch": self.execute_action_batch,

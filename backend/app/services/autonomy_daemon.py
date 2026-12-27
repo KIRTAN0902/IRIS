@@ -133,6 +133,27 @@ def run_autonomy_tick_sync(
     except Exception as exc:  # noqa: BLE001
         logger.warning("autonomy_reminders_skipped error=%s", type(exc).__name__)
 
+    try:
+        from app.services.event_bus import emit_state_changed
+
+        changed_domains: list[str] = []
+        if summary.get("consolidation"):
+            changed_domains.extend(["brain", "memory"])
+        if summary.get("briefing"):
+            changed_domains.extend(["briefings", "brain"])
+        if summary.get("nudges"):
+            changed_domains.append("nudges")
+        if summary.get("reminders"):
+            changed_domains.extend(["reminders", "schedule"])
+        if changed_domains:
+            emit_state_changed(
+                changed_domains,
+                source="autonomy",
+                summary="Background autonomy maintenance updated IRIS state.",
+            )
+    except Exception:
+        pass
+
     return summary
 
 

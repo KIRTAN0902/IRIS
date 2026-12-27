@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ApiError } from "@/api/client";
+import { ApiError, getWsAuthProtocols } from "@/api/client";
 import { voiceApi, type VoiceStatus } from "@/api/endpoints";
 import { launchPhoneApp } from "@/lib/appLauncher";
 import { playMicReady, playQuotaNotice, playToolPulse } from "@/features/home/earcons";
@@ -20,6 +20,14 @@ export interface VoiceNotice {
   status: VoiceStatusKind;
   message: string;
   retryAfterS?: number | null;
+}
+
+export interface LiveToolEvent {
+  callId: string;
+  tool: string;
+  status: "start" | "done";
+  ok?: boolean;
+  summary?: string;
 }
 
 export type HandsfreeOverlayState = "listening" | "speaking" | "executing" | "approval";
@@ -277,6 +285,7 @@ export function useVoiceConversation(
     onHandsfreeActivated?: () => void;
     conversationId?: number | null;
     onConversationId?: (id: number) => void;
+    onTurnComplete?: (conversationId: number | null) => void;
   },
 ) {
   const [phase, setPhase] = useState<VoicePhase>("off");
@@ -287,6 +296,7 @@ export function useVoiceConversation(
   const [voiceNotice, setVoiceNotice] = useState<VoiceNotice | null>(null);
   /** What IRIS is saying right now (shown as a caption). */
   const [said, setSaid] = useState("");
+  const [liveTools, setLiveTools] = useState<LiveToolEvent[]>([]);
   const session = useRef<Session | null>(null);
   const onUtteranceRef = useRef(onUtterance);
   onUtteranceRef.current = onUtterance;
@@ -296,6 +306,8 @@ export function useVoiceConversation(
   conversationIdRef.current = options?.conversationId ?? null;
   const onConversationIdRef = useRef(options?.onConversationId);
   onConversationIdRef.current = options?.onConversationId;
+  const onTurnCompleteRef = useRef(options?.onTurnComplete);
+  onTurnCompleteRef.current = options?.onTurnComplete;
 
   // Countdown timer for transient rate_limited banner
   useEffect(() => {
@@ -340,6 +352,9 @@ export function useVoiceConversation(
     session.current = null;
     setPhase("off");
     setEngineMode("IDLE");
+    setHeard("");
+    setSaid("");
+    setLiveTools([]);
   }, []);
 
   useEffect(() => {
@@ -720,13 +735,14 @@ export function useVoiceConversation(
 
   // --- full-duplex live websocket ------------------------------------------------
 
-  const connectLive = (s: Session): Promise<boolean> =>
-    new Promise<boolean>((resolve) => {
+  const connectLive = async (s: Session): Promise<boolean> => {
+    const authProtocols = await getWsAuthProtocols();
+    return new Promise<boolean>((resolve) => {
       let resolved = false;
       const wsUrl = getVoiceLiveWsUrl(LIVE_INPUT_SAMPLE_RATE, conversationIdRef.current);
       let ws: WebSocket;
       try {
-        ws = new WebSocket(wsUrl);
+        ws = authProtocols ? new WebSocket(wsUrl, authProtocols) : new WebSocket(wsUrl);
       } catch {
         return resolve(false);
       }
@@ -760,7 +776,9 @@ export function useVoiceConversation(
           } else {
             turnCompleteAwaitingIdle = false;
             setPhase("listening");
+            setHeard("");
             setSaid("");
+            setLiveTools([]);
           }
         }
       };
@@ -991,7 +1009,9 @@ export function useVoiceConversation(
                       } else if (turnCompleteAwaitingIdle && interactionStatus === "IDLE" && s.active) {
                         turnCompleteAwaitingIdle = false;
                         setPhase("listening");
+                        setHeard("");
                         setSaid("");
+                        setLiveTools([]);
                       } else if (s.active && interactionStatus !== "IDLE") {
                         setPhase("thinking");
                       }
@@ -1097,6 +1117,22 @@ export function useVoiceConversation(
               }
             } else if (data.type === "input_transcript" && data.text) {
               setHeard((prev) => (prev ? `${prev} ${data.text}`.trim() : String(data.text)));
+            } else if (data.type === "tool_event" && data.tool) {
+              const callId = String(data.call_id || `${data.tool}_${Date.now()}`);
+              const status: "start" | "done" = data.status === "done" ? "done" : "start";
+              const toolName = String(data.tool);
+              const ok = typeof data.ok === "boolean" ? data.ok : undefined;
+              const summary = typeof data.summary === "string" ? data.summary : undefined;
+              setLiveTools((prev) => {
+                const idx = prev.findIndex((item) => item.callId === callId);
+                const nextItem: LiveToolEvent = { callId, tool: toolName, status, ok, summary };
+                if (idx >= 0) {
+                  const copy = [...prev];
+                  copy[idx] = { ...copy[idx], ...nextItem };
+                  return copy;
+                }
+                return [...prev, nextItem];
+              });
             } else if (data.type === "launch_mobile_app" && data.app) {
               void launchPhoneApp(data.app);
             } else if (data.type === "request_screen_capture") {
@@ -1184,7 +1220,9 @@ export function useVoiceConversation(
                 if (turnCompleteAwaitingIdle && !isPlaybackActive() && s.active) {
                   turnCompleteAwaitingIdle = false;
                   setPhase("listening");
+                  setHeard("");
                   setSaid("");
+                  setLiveTools([]);
                 }
               }
             } else if (data.type === "text") {
@@ -1193,6 +1231,7 @@ export function useVoiceConversation(
               lastBackendMetrics = data;
             } else if (data.type === "turn_complete") {
               droppingStaleAudio = false;
+              onTurnCompleteRef.current?.(conversationIdRef.current);
               const bm = lastBackendMetrics || {};
               const rxLatency = turnFirstAudioRxLatencyMs;
               const rxToPlay = turnRxToPlayMs;
@@ -1320,6 +1359,7 @@ export function useVoiceConversation(
         }
       };
     });
+  };
 
   // --- the conversation loop ------------------------------------------------------
 
@@ -1524,12 +1564,19 @@ export function useVoiceConversation(
     }
   }, []);
 
+  const isLiveTurnActive =
+    phase !== "off" && Boolean(heard.trim() || said.trim() || liveTools.length > 0);
+
   return {
     phase,
     engineMode,
     lastLatencyMs,
     heard,
     said,
+    liveUserText: heard,
+    liveAssistantText: said,
+    liveTools,
+    isLiveTurnActive,
     notice,
     voiceNotice,
     level,

@@ -275,6 +275,7 @@ class MemoryCommandEngine:
         raw_instruction: str,
         *,
         source_client: str = "iris_chat",
+        conversation_id: int | None = None,
         llm_planner_fn: Callable[[str, list[dict[str, Any]]], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Parse and execute (or preview for confirmation) a `/memory` instruction."""
@@ -295,7 +296,7 @@ class MemoryCommandEngine:
 
         # 1. Removal / Termination / Archive -> ALWAYS preview & require confirmation first
         if subcmd in ("remove", "archive", "delete") or any(k in low for k in _REMOVAL_KEYWORDS):
-            return self._plan_removal(db, raw_instruction, body)
+            return self._plan_removal(db, raw_instruction, body, conversation_id=conversation_id)
 
         # 2. Switch / Replace / In-Place Update -> Execute immediately with history + undo token
         for pat in _SWITCH_PATTERNS:
@@ -343,7 +344,12 @@ class MemoryCommandEngine:
             )
             plan = llm_planner_fn(str(scrubbed_inst), cands.get("nodes") or [])
             if isinstance(plan, dict) and plan.get("intent") == "archive":
-                return self._plan_removal(db, raw_instruction, str(plan.get("topic") or body))
+                return self._plan_removal(
+                    db,
+                    raw_instruction,
+                    str(plan.get("topic") or body),
+                    conversation_id=conversation_id,
+                )
 
         # 5. General knowledge update / add through Phase 7.2 3-stage reconciliation gate
         return self._execute_add_or_reconcile(
@@ -357,7 +363,14 @@ class MemoryCommandEngine:
     # Handlers
     # ------------------------------------------------------------------
 
-    def _plan_removal(self, db: Session, raw_instruction: str, body: str) -> dict[str, Any]:
+    def _plan_removal(
+        self,
+        db: Session,
+        raw_instruction: str,
+        body: str,
+        *,
+        conversation_id: int | None = None,
+    ) -> dict[str, Any]:
         """Match Layer 1 + Layer 2 nodes related to the removal topic without mutating SQLite."""
         tokens = [
             t.lower()
@@ -481,15 +494,31 @@ class MemoryCommandEngine:
             },
         )
 
+        summary_text = (
+            f"Found {len(proposed_actions)} node(s) related to '{topic_query}'. "
+            "Review and confirm which items to soft-archive (reversible via Undo)."
+        )
+        try:
+            from app.services.approval_broker import approval_broker
+
+            approval_broker.register_approval(
+                kind="memory_plan",
+                summary=summary_text,
+                approval_id=plan_id,
+                conversation_id=conversation_id,
+                proposed_actions=proposed_actions,
+                expires_in_s=_PLAN_TTL_SECONDS,
+                source="memory_cmd",
+            )
+        except Exception:
+            pass
+
         return {
             "ok": True,
             "state": "confirmation_required",
             "plan_id": plan_id,
             "instruction": raw_instruction,
-            "summary": (
-                f"Found {len(proposed_actions)} node(s) related to '{topic_query}'. "
-                "Review and confirm which items to soft-archive (reversible via Undo)."
-            ),
+            "summary": summary_text,
             "proposed_actions": proposed_actions,
             "changes": [],
             "undo_token": None,

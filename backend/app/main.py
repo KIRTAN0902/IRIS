@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import time
 from contextlib import asynccontextmanager
 from uuid import uuid4
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import settings
@@ -158,7 +159,36 @@ async def lifespan(app: FastAPI):
         pass
 
 
+def _extract_host_without_port(raw_host: str) -> str:
+    host = (raw_host or "").strip().lower()
+    if not host:
+        return ""
+    if host.startswith("["):
+        end = host.find("]")
+        return host[: end + 1] if end != -1 else host
+    return host.split(":", 1)[0]
+
+
+_UPLOAD_ENDPOINT_MARKERS: tuple[str, ...] = (
+    "/transcribe",
+    "/voice/",
+    "/vision/",
+    "/upload",
+    "/audio",
+    "/capture",
+    "/ingest",
+)
+
+
+def _is_upload_endpoint(path: str) -> bool:
+    low = (path or "").lower()
+    return any(marker in low for marker in _UPLOAD_ENDPOINT_MARKERS)
+
+
 def create_app() -> FastAPI:
+    if not settings.is_development and not (os.getenv("PYTEST_CURRENT_TEST") or os.getenv("TESTING") == "1"):
+        settings.validate_security_posture(strict=True)
+
     app = FastAPI(
         title="IRIS API",
         description=(
@@ -170,17 +200,30 @@ def create_app() -> FastAPI:
         ),
         version="0.1.0",
         lifespan=lifespan,
-        docs_url="/docs",
-        redoc_url="/redoc",
+        docs_url="/docs" if settings.is_development else None,
+        redoc_url="/redoc" if settings.is_development else None,
+        openapi_url="/openapi.json" if settings.is_development else None,
     )
 
     cors_origins = list(settings.cors_origins)
-    # Capacitor's bundled Android WebView uses https://localhost as its origin.
-    # Allow only the app-local origins needed to call the configured API host.
-    for app_origin in ["https://localhost", "capacitor://localhost"]:
+    # App-local origins for Capacitor WebView and Electron desktop renderer.
+    for app_origin in ["https://localhost", "capacitor://localhost", "iris://app"]:
         if app_origin not in cors_origins:
             cors_origins.append(app_origin)
-    _extension_origin_regex = r"^(chrome|edge)-extension://[a-z0-9-]+$"
+
+    # Pin browser extensions strictly by explicit ALLOWED_EXTENSION_IDS env var.
+    ext_ids = settings.parsed_allowed_extension_ids
+    if ext_ids:
+        for ext_id in ext_ids:
+            for scheme in ("chrome-extension", "edge-extension"):
+                ext_origin = f"{scheme}://{ext_id}"
+                if ext_origin not in cors_origins:
+                    cors_origins.append(ext_origin)
+    else:
+        logging.getLogger("iris.security").info(
+            "ALLOWED_EXTENSION_IDS is unset; browser extension CORS origins are disabled."
+        )
+
     if settings.is_development:
         for dev_origin in [
             "http://localhost:5173",
@@ -190,25 +233,118 @@ def create_app() -> FastAPI:
         ]:
             if dev_origin not in cors_origins:
                 cors_origins.append(dev_origin)
-        app.add_middleware(
-            CORSMiddleware,
-            allow_origins=cors_origins,
-            allow_origin_regex=_extension_origin_regex,
-            allow_credentials=True,
-            allow_methods=["*"],
-            allow_headers=["*"],
-        )
-    elif cors_origins:
-        app.add_middleware(
-            CORSMiddleware,
-            allow_origins=cors_origins,
-            allow_origin_regex=_extension_origin_regex,
-            allow_credentials=True,
-            allow_methods=["*"],
-            allow_headers=["*"],
-        )
+
+    allowed_origins_set = set(cors_origins)
+    allowed_hosts_set = {"127.0.0.1", "localhost", "[::1]", "::1"}
+    allowed_hosts_set.update(settings.parsed_allowed_hosts)
+    for env_host_key in ("VERCEL_URL", "RENDER_EXTERNAL_HOSTNAME"):
+        env_host = (os.getenv(env_host_key) or "").strip().lower()
+        if env_host:
+            allowed_hosts_set.add(_extract_host_without_port(env_host))
+    if os.getenv("PYTEST_CURRENT_TEST") or os.getenv("TESTING") == "1":
+        allowed_hosts_set.add("testserver")
 
     register_exception_handlers(app)
+
+    from fastapi.responses import JSONResponse
+    from app.core.security import (
+        SESSION_COOKIE_NAME,
+        create_session_token,
+        is_public_http_path,
+        verify_http_request,
+        verify_owner_token,
+    )
+
+    @app.middleware("http")
+    async def auth_and_csrf_guard(request, call_next):
+        path = request.url.path
+        method = request.method.upper()
+
+        # 1. DNS-rebinding Host header validation
+        raw_host = request.headers.get("host", "")
+        host_only = _extract_host_without_port(raw_host)
+        if host_only and host_only not in allowed_hosts_set:
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "detail": "Forbidden host header.",
+                    "error": {"code": "FORBIDDEN_HOST", "message": "Host header is not allowed."},
+                },
+            )
+
+        # 2. Allow CORS preflight OPTIONS through to CORSMiddleware
+        if method == "OPTIONS":
+            return await call_next(request)
+
+        # 3. Localhost CSRF defense on mutating HTTP requests
+        if method in {"POST", "PUT", "PATCH", "DELETE"}:
+            origin = (request.headers.get("origin") or "").strip()
+            if origin and origin not in allowed_origins_set:
+                return JSONResponse(
+                    status_code=403,
+                    content={
+                        "detail": "Cross-origin mutating request rejected.",
+                        "error": {"code": "CSRF_ORIGIN_FORBIDDEN", "message": "Untrusted origin rejected."},
+                    },
+                )
+            content_type = (request.headers.get("content-type") or "").strip().lower()
+            media_type = content_type.split(";", 1)[0].strip() if content_type else ""
+            if media_type:
+                if media_type == "application/json":
+                    pass
+                elif _is_upload_endpoint(path) and (
+                    media_type == "multipart/form-data"
+                    or media_type == "application/octet-stream"
+                    or media_type.startswith("audio/")
+                    or media_type.startswith("image/")
+                ):
+                    pass
+                else:
+                    return JSONResponse(
+                        status_code=415,
+                        content={
+                            "detail": f"Unsupported Content-Type '{media_type}' for mutating request.",
+                            "error": {
+                                "code": "UNSUPPORTED_MEDIA_TYPE",
+                                "message": "Mutating requests must use application/json.",
+                            },
+                        },
+                    )
+
+        # 4. Core HTTP Authentication (constant-time Bearer or signed session cookie)
+        if not is_public_http_path(path) and not verify_http_request(request):
+            return JSONResponse(
+                status_code=401,
+                content={
+                    "detail": "Authentication required.",
+                    "error": {"code": "UNAUTHORIZED", "message": "Authentication required."},
+                },
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        response = await call_next(request)
+
+        # 4b. Lightweight real-time UI state invalidation on successful mutating REST calls
+        if method in {"POST", "PUT", "PATCH", "DELETE"} and 200 <= response.status_code < 300:
+            try:
+                from app.services.event_bus import domains_for_http_path, emit_state_changed
+
+                affected = domains_for_http_path(path)
+                if affected:
+                    emit_state_changed(affected, source="rest")
+            except Exception:
+                pass
+
+        # 5. Security headers on all responses
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        if not (settings.is_development and path in {"/docs", "/redoc"}):
+            response.headers.setdefault(
+                "Content-Security-Policy",
+                "default-src 'none'; frame-ancestors 'none'",
+            )
+        return response
 
     @app.middleware("http")
     async def request_diagnostics(request, call_next):
@@ -231,10 +367,43 @@ def create_app() -> FastAPI:
         finally:
             request_id_context.reset(token)
 
+    if cors_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=cors_origins,
+            allow_credentials=True,
+            allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+            allow_headers=["Authorization", "Content-Type", "X-Request-ID", "Accept"],
+        )
+
+    @app.post(f"{settings.api_prefix}/auth/session", tags=["auth"])
+    async def create_auth_session(request: Request):
+        """Exchange a valid owner Bearer token for a signed HttpOnly session cookie."""
+        auth_header = request.headers.get("authorization") or ""
+        parts = auth_header.split(None, 1)
+        token = parts[1].strip() if len(parts) == 2 and parts[0].lower() == "bearer" else ""
+        if not verify_owner_token(token):
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "Invalid credentials.", "error": {"code": "UNAUTHORIZED", "message": "Invalid credentials."}},
+            )
+        session_jwt = create_session_token()
+        resp = JSONResponse(status_code=200, content={"authenticated": True})
+        resp.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=session_jwt,
+            httponly=True,
+            samesite="lax",
+            secure=not settings.is_development,
+            max_age=86400 * 7,
+        )
+        return resp
+
     from app.api.routes import (
         agy,
         ai,
         analytics,
+        approvals,
         assistant,
         brain,
         chat,
@@ -245,6 +414,7 @@ def create_app() -> FastAPI:
         diary,
         drive,
         email,
+        events,
         finance,
         focus,
         goals,
@@ -305,6 +475,8 @@ def create_app() -> FastAPI:
     app.include_router(workouts.router, prefix=api)
     app.include_router(diary.router, prefix=api)
     app.include_router(computer.router, prefix=api)
+    app.include_router(events.router, prefix=api)
+    app.include_router(approvals.router, prefix=api)
 
     from fastapi.responses import HTMLResponse
 

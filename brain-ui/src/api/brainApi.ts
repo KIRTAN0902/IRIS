@@ -7,10 +7,47 @@ import type {
 
 const API_BASE = import.meta.env.VITE_IRIS_API_BASE || "";
 
+let cachedBrainToken: string | null = null;
+
+async function resolveBrainAuthToken(): Promise<string> {
+  if (cachedBrainToken) return cachedBrainToken;
+  const envToken = (import.meta.env.VITE_IRIS_API_TOKEN as string | undefined)?.trim();
+  if (envToken) {
+    cachedBrainToken = envToken;
+    return envToken;
+  }
+  if (typeof window !== "undefined") {
+    const desktopBridge = (window as unknown as { irisDesktop?: { getAuthToken?: () => Promise<string> } }).irisDesktop;
+    if (desktopBridge?.getAuthToken) {
+      try {
+        const tok = (await desktopBridge.getAuthToken())?.trim();
+        if (tok) {
+          cachedBrainToken = tok;
+          return tok;
+        }
+      } catch {
+        // ignore bridge errors
+      }
+    }
+    try {
+      const stored = window.sessionStorage?.getItem("iris_api_token")?.trim();
+      if (stored) {
+        cachedBrainToken = stored;
+        return stored;
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return "";
+}
+
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const token = await resolveBrainAuthToken();
+  const authHeaders: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
   const resp = await fetch(`${API_BASE}${path}`, {
     ...init,
-    headers: { Accept: "application/json", ...(init?.headers || {}) },
+    headers: { Accept: "application/json", ...authHeaders, ...(init?.headers || {}) },
   });
   if (!resp.ok) {
     throw new Error(`HTTP ${resp.status} for ${path}`);

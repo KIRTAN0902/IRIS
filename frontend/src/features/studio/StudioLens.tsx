@@ -2,8 +2,11 @@ import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import {
   ArrowUp,
+  Brain,
+  Check,
   Compass,
   History,
+  Loader2,
   Mic,
   Monitor,
   PanelRightClose,
@@ -26,13 +29,18 @@ import {
   useSendMessage,
 } from "@/hooks/queries";
 import { useVoiceSession } from "@/features/home/VoiceSession";
+import { MemoryActionCard } from "@/features/home/MemoryActionCard";
+import {
+  ApprovalActionCard,
+  type PendingApprovalItem,
+} from "@/features/studio/ApprovalActionCard";
 import { Markdown } from "@/components/ui/Markdown";
 import { Skeleton } from "@/components/ui/Overlay";
 import { cn, fmtTime } from "@/lib/format";
 import type { ChatMessageOut } from "@/types/api";
 import { useLensStore } from "@/stores/lensStore";
 import { api } from "@/api/client";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 interface AttachedImage {
   id: string;
@@ -46,6 +54,33 @@ const SUGGESTIONS = [
   "Check Windows companion and desktop status.",
   "What work are my coworkers currently handling?",
   "Search the knowledge vault for recent decisions.",
+];
+
+const SLASH_COMMANDS = [
+  {
+    cmd: "/memory ",
+    label: "/memory",
+    description: "Curate, update, sleep, or remove facts in IRIS's brain",
+    example: "/memory put nexus on sleep",
+  },
+  {
+    cmd: "/memory sleep ",
+    label: "/memory sleep",
+    description: "Pause a project into cold reference (outer orbit)",
+    example: "/memory sleep nexus",
+  },
+  {
+    cmd: "/memory update ",
+    label: "/memory update",
+    description: "Update a model, decision, or fact in-place with history",
+    example: "/memory switched from gemini 3.8 flash to gemini 4",
+  },
+  {
+    cmd: "/memory remove ",
+    label: "/memory remove",
+    description: "Preview and soft-archive obsolete topic or project data",
+    example: "/memory remove outreach program data",
+  },
 ];
 
 function arrayBufferToBase64(buffer: ArrayBuffer): string {
@@ -70,11 +105,22 @@ export function StudioLens() {
   const setActiveLens = useLensStore((s) => s.setActiveLens);
   const setHorizonTab = useLensStore((s) => s.setHorizonTab);
 
+  const setConversationParam = (id: number | null) => {
+    const next = new URLSearchParams(params);
+    if (id && id > 0) next.set("c", String(id));
+    else next.delete("c");
+    if (!next.get("lens")) next.set("lens", "studio");
+    setParams(next, { replace: true });
+  };
+
   useEffect(() => {
     if (voice.conversationId && !activeId) {
-      setParams({ c: String(voice.conversationId) }, { replace: true });
+      const next = new URLSearchParams(params);
+      next.set("c", String(voice.conversationId));
+      if (!next.get("lens")) next.set("lens", "studio");
+      setParams(next, { replace: true });
     }
-  }, [activeId, setParams, voice.conversationId]);
+  }, [activeId, params, setParams, voice.conversationId]);
 
   return (
     <div className="relative flex h-[calc(100vh-3.5rem)] w-full overflow-hidden">
@@ -94,7 +140,7 @@ export function StudioLens() {
             </button>
             <button
               type="button"
-              onClick={() => setParams({}, { replace: true })}
+              onClick={() => setConversationParam(null)}
               className="flex items-center gap-1.5 rounded-lg border border-ops-line bg-ops-panel px-2.5 py-1 text-ink-dim hover:text-ink hover:bg-ops-raised transition cursor-pointer"
               title="New Conversation"
             >
@@ -129,7 +175,7 @@ export function StudioLens() {
         {/* Conversation Thread */}
         <ConversationArea
           conversationId={activeId}
-          onCreated={(id) => setParams({ c: String(id) }, { replace: true })}
+          onCreated={(id) => setConversationParam(id)}
         />
       </div>
 
@@ -145,7 +191,7 @@ export function StudioLens() {
         <ConversationHistoryDrawer
           activeId={activeId}
           onSelect={(id) => {
-            setParams(id ? { c: String(id) } : {}, { replace: true });
+            setConversationParam(id);
             setHistoryDrawerOpen(false);
           }}
           onClose={() => setHistoryDrawerOpen(false)}
@@ -167,23 +213,88 @@ function ConversationArea({
   const conv = useConversation(conversationId);
   const createConv = useCreateConversation();
   const sendMsg = useSendMessage();
+  const queryClient = useQueryClient();
+
+  const pendingApprovalsQuery = useQuery({
+    queryKey: ["approvals", "pending", conversationId ?? "all"],
+    queryFn: () =>
+      api.get<{ approvals: PendingApprovalItem[]; count: number }>(
+        "/approvals/pending",
+        conversationId ? { conversation_id: conversationId } : undefined,
+      ),
+    staleTime: 10_000,
+    refetchOnWindowFocus: true,
+  });
+  const pendingApprovals = pendingApprovalsQuery.data?.approvals ?? [];
 
   const [input, setInput] = useState("");
   const [images, setImages] = useState<AttachedImage[]>([]);
   const [imageError, setImageError] = useState<string | null>(null);
   const [submissionError, setSubmissionError] = useState<string | null>(null);
   const [capturingScreen, setCapturingScreen] = useState(false);
+  const [slashDismissed, setSlashDismissed] = useState(false);
+  const [slashIndex, setSlashIndex] = useState(0);
 
   const endRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const voice = useVoiceSession();
 
   const messages = conv.data?.messages ?? [];
   const busy = sendMsg.isPending || createConv.isPending;
 
+  const trimmedStart = input.trimStart();
+  const isMemoryMode = /^\/memory(?:\s|$)/i.test(trimmedStart);
+  const slashToken = trimmedStart.startsWith("/") && !trimmedStart.includes("\n") ? trimmedStart : "";
+  const filteredCommands =
+    slashToken && !slashDismissed
+      ? SLASH_COMMANDS.filter((item) => {
+          const low = slashToken.toLowerCase();
+          if (low === "/") return true;
+          if (item.cmd.toLowerCase().startsWith(low)) return true;
+          if (item.label.toLowerCase().startsWith(low)) return true;
+          return false;
+        })
+      : [];
+  const showSlashMenu = filteredCommands.length > 0;
+
+  useEffect(() => {
+    if (!trimmedStart.startsWith("/")) {
+      setSlashDismissed(false);
+      setSlashIndex(0);
+    } else if (slashIndex >= filteredCommands.length) {
+      setSlashIndex(0);
+    }
+  }, [trimmedStart, filteredCommands.length, slashIndex]);
+
+  const applySlashCommand = (cmd: string) => {
+    setInput(cmd);
+    setSlashDismissed(true);
+    setSlashIndex(0);
+    setTimeout(() => textareaRef.current?.focus(), 0);
+  };
+
+  const liveMatchesThread =
+    voice.isLiveTurnActive &&
+    (!conversationId || !voice.conversationId || voice.conversationId === conversationId);
+  const lastMsg = messages[messages.length - 1];
+  const showLiveUser =
+    liveMatchesThread &&
+    Boolean(voice.liveUserText.trim()) &&
+    !(lastMsg?.role === "USER" && lastMsg.content.trim() === voice.liveUserText.trim());
+  const showLiveAssistant =
+    liveMatchesThread &&
+    (Boolean(voice.liveAssistantText.trim()) || voice.liveTools.length > 0);
+
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages.length, busy]);
+  }, [
+    messages.length,
+    busy,
+    voice.liveUserText,
+    voice.liveAssistantText,
+    voice.liveTools.length,
+  ]);
 
   const handleCaptureScreen = async () => {
     try {
@@ -251,7 +362,7 @@ function ConversationArea({
     <div className="flex flex-1 flex-col overflow-hidden relative">
       {/* Messages Scroll Area */}
       <div className="flex-1 overflow-y-auto px-4 py-6 md:px-8 space-y-6">
-        {messages.length === 0 && !busy ? (
+        {messages.length === 0 && !busy && !liveMatchesThread ? (
           <div className="mx-auto max-w-xl py-12 text-center space-y-4">
             <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-ai/10 border border-ai/25 text-ai shadow-sm">
               <Sparkles size={28} />
@@ -282,6 +393,64 @@ function ConversationArea({
           messages.map((m) => <MessageBubble key={m.id} message={m} />)
         )}
 
+        {/* Optimistic In-Flight Live Voice Turn (User Transcript + Inline Tool Chips + Assistant Reply) */}
+        {showLiveUser && (
+          <div className="flex flex-col items-end">
+            <div className="flex items-center gap-1.5 mb-1 px-1">
+              <span className="h-1.5 w-1.5 rounded-full bg-ai animate-pulse" />
+              <span className="text-[11px] font-semibold text-ai uppercase tracking-wider">
+                You · Live
+              </span>
+            </div>
+            <div className="max-w-[88%] md:max-w-[78%] rounded-2xl px-4 py-3 text-sm leading-relaxed bg-ops-raised/85 text-ink border border-ai/30">
+              <p className="whitespace-pre-wrap">{voice.liveUserText}</p>
+            </div>
+          </div>
+        )}
+
+        {showLiveAssistant && (
+          <div className="flex flex-col items-start">
+            <div className="flex items-center gap-1.5 mb-1 px-1">
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />
+              <span className="text-[11px] font-semibold text-emerald-500 uppercase tracking-wider">
+                IRIS · Live
+              </span>
+            </div>
+            <div className="max-w-[88%] md:max-w-[78%] rounded-2xl px-4 py-3 text-sm leading-relaxed bg-ops-panel text-ink border border-ops-line-bright shadow-xs space-y-2.5">
+              {voice.liveTools.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {voice.liveTools.map((t) => (
+                    <span
+                      key={t.callId}
+                      title={t.summary}
+                      className={cn(
+                        "inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 text-[11px] font-mono border",
+                        t.status === "start"
+                          ? "border-ai/30 bg-ai/10 text-ai"
+                          : t.ok === false
+                          ? "border-critical/30 bg-critical/10 text-critical"
+                          : "border-ops-line bg-ops-ground text-ink-dim",
+                      )}
+                    >
+                      {t.status === "start" ? (
+                        <Loader2 size={11} className="animate-spin" />
+                      ) : t.ok === false ? (
+                        <X size={11} />
+                      ) : (
+                        <Check size={11} className="text-emerald-500" />
+                      )}
+                      <span>{t.tool}</span>
+                    </span>
+                  ))}
+                </div>
+              )}
+              {voice.liveAssistantText.trim() && (
+                <Markdown text={voice.liveAssistantText} />
+              )}
+            </div>
+          </div>
+        )}
+
         {busy && (
           <div className="flex items-center gap-3 text-xs text-ink-faint animate-pulse">
             <div className="h-6 w-6 rounded-full bg-ai/10 border border-ai/30 flex items-center justify-center text-ai">
@@ -308,7 +477,72 @@ function ConversationArea({
 
       {/* Floating Bottom Composer */}
       <div className="p-3 md:p-5 bg-gradient-to-t from-ops-ground via-ops-ground/90 to-transparent">
-        <div className="mx-auto max-w-3xl rounded-2xl border border-ops-line-bright bg-ops-panel/95 backdrop-blur-md p-2.5 shadow-lg focus-within:border-ai/60 transition-colors">
+        {pendingApprovals.length > 0 && (
+          <div className="mx-auto max-w-3xl mb-2.5 space-y-2">
+            {pendingApprovals.map((appr) => (
+              <ApprovalActionCard
+                key={appr.approval_id}
+                approval={appr}
+                onResolved={() => {
+                  void queryClient.invalidateQueries({ queryKey: ["approvals", "pending"] });
+                }}
+              />
+            ))}
+          </div>
+        )}
+        <div className="relative mx-auto max-w-3xl rounded-2xl border border-ops-line-bright bg-ops-panel/95 backdrop-blur-md p-2.5 shadow-lg focus-within:border-ai/60 transition-colors">
+          {showSlashMenu && (
+            <div
+              role="listbox"
+              aria-label="Slash commands"
+              className="absolute bottom-full left-0 right-0 mb-2 overflow-hidden rounded-2xl border border-ops-line-bright bg-ops-panel shadow-lg z-20"
+            >
+              <div className="flex items-center justify-between border-b border-ops-line px-3.5 py-2 text-[11px] font-medium text-ink-faint">
+                <span className="inline-flex items-center gap-1.5">
+                  <Brain size={12} className="text-ai" />
+                  IRIS Commands
+                </span>
+                <span>↑↓ navigate · Enter/Tab fill · Esc close</span>
+              </div>
+              <ul className="py-1">
+                {filteredCommands.map((item, idx) => (
+                  <li key={item.cmd}>
+                    <button
+                      type="button"
+                      role="option"
+                      aria-selected={idx === slashIndex}
+                      onMouseEnter={() => setSlashIndex(idx)}
+                      onClick={() => applySlashCommand(item.cmd)}
+                      className={cn(
+                        "flex w-full items-center justify-between gap-3 px-3.5 py-2 text-left transition-colors cursor-pointer",
+                        idx === slashIndex ? "bg-ops-raised text-ink" : "text-ink-dim hover:bg-ops-raised/60",
+                      )}
+                    >
+                      <div className="min-w-0">
+                        <span className="font-mono text-[12.5px] font-semibold text-ai">{item.label}</span>
+                        <p className="text-[12px] text-ink-dim">{item.description}</p>
+                      </div>
+                      <span className="hidden sm:inline shrink-0 font-mono text-[11px] text-ink-faint">
+                        {item.example}
+                      </span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {isMemoryMode && (
+            <div className="mb-1.5 ml-1 flex items-center gap-1.5 text-[11px] text-ai">
+              <span className="inline-flex items-center gap-1 rounded-md border border-ai/30 bg-ai/10 px-1.5 py-0.5 font-mono font-medium">
+                <Brain size={11} />
+                /memory
+              </span>
+              <span className="text-ink-faint">
+                Curate IRIS Brain directly (updates &amp; sleep apply with Undo; removals ask confirmation)
+              </span>
+            </div>
+          )}
           {/* Image Previews */}
           {images.length > 0 && (
             <div className="flex flex-wrap gap-2 pb-2">
@@ -376,15 +610,44 @@ function ConversationArea({
             </button>
 
             <textarea
+              ref={textareaRef}
               value={input}
-              onChange={(e) => setInput(e.target.value)}
+              onChange={(e) => {
+                setSlashDismissed(false);
+                setInput(e.target.value);
+              }}
               onKeyDown={(e) => {
+                if (showSlashMenu) {
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setSlashIndex((i) => (i + 1) % filteredCommands.length);
+                    return;
+                  }
+                  if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setSlashIndex((i) => (i - 1 + filteredCommands.length) % filteredCommands.length);
+                    return;
+                  }
+                  if (
+                    e.key === "Tab" ||
+                    (e.key === "Enter" && !e.shiftKey && trimmedStart === filteredCommands[slashIndex]?.label)
+                  ) {
+                    e.preventDefault();
+                    applySlashCommand(filteredCommands[slashIndex].cmd);
+                    return;
+                  }
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    setSlashDismissed(true);
+                    return;
+                  }
+                }
                 if (e.key === "Enter" && !e.shiftKey) {
                   e.preventDefault();
                   handleSend();
                 }
               }}
-              placeholder="Ask IRIS anything or give an instruction…"
+              placeholder="Ask IRIS anything, or type /memory to curate brain…"
               rows={1}
               className="min-h-[36px] max-h-36 flex-1 resize-none bg-transparent py-2 px-1 text-sm text-ink outline-none placeholder:text-ink-faint leading-relaxed"
             />
@@ -446,7 +709,20 @@ function MessageBubble({ message }: { message: ChatMessageOut }) {
             : "bg-ops-panel text-ink border border-ops-line-bright shadow-xs",
         )}
       >
-        <Markdown text={message.content} />
+        {isUser && message.content.trimStart().toLowerCase().startsWith("/memory") ? (
+          <p className="whitespace-pre-wrap">
+            <span className="mr-1.5 inline-flex items-center gap-1 rounded-md border border-ai/30 bg-ai/10 px-1.5 py-0.5 font-mono text-[12px] font-semibold text-ai align-middle">
+              /memory
+            </span>
+            {message.content.trimStart().slice(7).trim()}
+          </p>
+        ) : (
+          <Markdown text={message.content} />
+        )}
+
+        {!isUser && message.memory_action && (
+          <MemoryActionCard messageId={message.id} initialAction={message.memory_action} />
+        )}
 
         {/* Display actions taken if any */}
         {message.actions_taken && message.actions_taken.length > 0 && (

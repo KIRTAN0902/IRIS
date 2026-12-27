@@ -450,6 +450,14 @@ def capture_browser_chat(
         )
         handoff_id = ho.get("handoff_id")
 
+    from app.services.event_bus import emit_state_changed
+
+    emit_state_changed(
+        ["brain", "memory"],
+        source="extension",
+        summary=f"Captured browser chat ({payload.source_site}) into {payload.project}.",
+    )
+
     return {
         "ok": True,
         "episode_id": episode_id,
@@ -1325,6 +1333,13 @@ def patch_brain_graph_node(
     if updated_node is None:
         raise HTTPException(status_code=404, detail="Knowledge node not found.")
     safe_summary, safe_attrs = _screen_safe_node_fields(updated_node, policy)
+    from app.services.event_bus import emit_state_changed
+
+    emit_state_changed(
+        ["brain", "memory"],
+        source="brain_ui",
+        summary=f"Updated brain node: {updated_node.title}",
+    )
     return {
         "ok": True,
         "action": res.get("action"),
@@ -1371,6 +1386,13 @@ def merge_brain_graph_node(
         if target_node is not None
         else ("", {})
     )
+    from app.services.event_bus import emit_state_changed
+
+    emit_state_changed(
+        ["brain", "memory"],
+        source="brain_ui",
+        summary=f"Merged brain node into {target_node.title if target_node else target_id}",
+    )
     return {
         "ok": True,
         "action": "merge",
@@ -1398,13 +1420,24 @@ def archive_brain_graph_node(node_id: str, db: Session = Depends(get_db)) -> dic
     with begin_immediate_write(db):
         node.status = "archived"
         node.updated_at = utcnow()
+    from app.services.event_bus import emit_state_changed
+
+    emit_state_changed(
+        ["brain", "memory"],
+        source="brain_ui",
+        summary=f"Archived brain node: {node.title}",
+    )
     return {"ok": True, "id": node.id, "status": node.status}
 
 
 @router.post("/graph/reconcile", dependencies=[Depends(_require_loopback)])
 def reconcile_brain_graph_endpoint(db: Session = Depends(get_db)) -> dict[str, Any]:
     """Idempotently reconcile existing graph into the Two-Layer Identity & Concept model."""
-    return reconcile_knowledge_graph(db)
+    res = reconcile_knowledge_graph(db)
+    from app.services.event_bus import emit_state_changed
+
+    emit_state_changed(["brain", "memory"], source="brain_ui", summary="Reconciled knowledge graph.")
+    return res
 
 
 @router.get("/graph/search", dependencies=[Depends(_require_loopback)])
@@ -1637,12 +1670,17 @@ def run_brain_consolidation(
 
     req = payload or ConsolidateRequestIn()
     consolidator = SleepTimeConsolidator()
-    return consolidator.run(
+    res = consolidator.run(
         db,
         dry_run=req.dry_run,
         stale_completed_days=req.stale_completed_days,
         stale_handoff_hours=req.stale_handoff_hours,
     )
+    if not req.dry_run:
+        from app.services.event_bus import emit_state_changed
+
+        emit_state_changed(["brain", "memory"], source="brain_maintenance", summary="Brain consolidation completed.")
+    return res
 
 
 @router.get("/maintenance/alerts", dependencies=[Depends(_require_loopback)])
@@ -1709,9 +1747,13 @@ def acknowledge_proactive_nudge(
 
     req = payload or AckNudgeIn()
     try:
-        return ProactiveBriefingService().acknowledge_notification(db, nudge_id, status=req.status)
+        res = ProactiveBriefingService().acknowledge_notification(db, nudge_id, status=req.status)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    from app.services.event_bus import emit_state_changed
+
+    emit_state_changed(["nudges", "brain"], source="rest", summary=f"Nudge {req.status}.")
+    return res
 
 
 @router.get("/backups", dependencies=[Depends(_require_loopback)])
@@ -1816,7 +1858,7 @@ def create_brain_reminder(
     from app.services.reminders import default_reminder_service
 
     try:
-        return default_reminder_service.create_reminder(
+        res = default_reminder_service.create_reminder(
             db,
             title=payload.title,
             due_at=payload.due_at,
@@ -1828,6 +1870,10 @@ def create_brain_reminder(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    from app.services.event_bus import emit_state_changed
+
+    emit_state_changed(["reminders", "schedule"], source="rest", summary=f"Created reminder: {payload.title}")
+    return res
 
 
 @router.post("/reminders/{reminder_id}/snooze", dependencies=[Depends(_require_loopback)])
@@ -1841,7 +1887,7 @@ def snooze_brain_reminder(
 
     req = payload or SnoozeReminderIn()
     try:
-        return default_reminder_service.snooze_reminder(
+        res = default_reminder_service.snooze_reminder(
             db,
             reminder_id,
             minutes=req.minutes,
@@ -1849,6 +1895,10 @@ def snooze_brain_reminder(
         )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    from app.services.event_bus import emit_state_changed
+
+    emit_state_changed(["reminders", "schedule"], source="rest", summary="Snoozed reminder.")
+    return res
 
 
 @router.post("/reminders/{reminder_id}/complete", dependencies=[Depends(_require_loopback)])
@@ -1860,9 +1910,13 @@ def complete_brain_reminder(
     from app.services.reminders import default_reminder_service
 
     try:
-        return default_reminder_service.complete_reminder(db, reminder_id)
+        res = default_reminder_service.complete_reminder(db, reminder_id)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    from app.services.event_bus import emit_state_changed
+
+    emit_state_changed(["reminders", "schedule"], source="rest", summary="Completed reminder.")
+    return res
 
 
 @router.delete("/reminders/{reminder_id}", dependencies=[Depends(_require_loopback)])
@@ -1874,9 +1928,13 @@ def cancel_brain_reminder(
     from app.services.reminders import default_reminder_service
 
     try:
-        return default_reminder_service.cancel_reminder(db, reminder_id)
+        res = default_reminder_service.cancel_reminder(db, reminder_id)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    from app.services.event_bus import emit_state_changed
+
+    emit_state_changed(["reminders", "schedule"], source="rest", summary="Cancelled reminder.")
+    return res
 
 
 @router.post("/intake", dependencies=[Depends(_require_loopback)])
@@ -1897,6 +1955,10 @@ async def ingest_external_content(
     )
     if res.get("ssrf_blocked"):
         raise HTTPException(status_code=400, detail=str(res.get("error") or "URL blocked by SSRF guard."))
+    if not payload.dry_run:
+        from app.services.event_bus import emit_state_changed
+
+        emit_state_changed(["brain", "memory"], source="intake", summary="Ingested external link.")
     return res
 
 
@@ -1909,7 +1971,12 @@ async def ingest_external_content_batch(
     from app.services.content_intake import default_content_intake_service
 
     raw_items = [item.model_dump() for item in payload.items]
-    return await default_content_intake_service.ingest_batch(db, raw_items, dry_run=payload.dry_run)
+    res = await default_content_intake_service.ingest_batch(db, raw_items, dry_run=payload.dry_run)
+    if not payload.dry_run:
+        from app.services.event_bus import emit_state_changed
+
+        emit_state_changed(["brain", "memory"], source="intake", summary="Batch-ingested external links.")
+    return res
 
 
 @router.get("/intake/recent", dependencies=[Depends(_require_loopback)])

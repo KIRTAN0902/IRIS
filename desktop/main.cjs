@@ -864,6 +864,40 @@ ipcMain.handle('open-external', async (event, rawUrl) => {
   }
 });
 
+const BRAIN_OBSERVATORY_ORIGIN = 'http://127.0.0.1:5179';
+
+ipcMain.handle('iris:open-brain-observatory', async (event, rawFocus) => {
+  if (!isTrustedIpcSender(event)) return false;
+  try {
+    const targetUrl = new URL(BRAIN_OBSERVATORY_ORIGIN);
+    const cleanFocus = typeof rawFocus === 'string' ? rawFocus.trim().slice(0, 120) : '';
+    if (cleanFocus) {
+      targetUrl.searchParams.set('focus', cleanFocus);
+    }
+    if (targetUrl.origin !== BRAIN_OBSERVATORY_ORIGIN) return false;
+    await shell.openExternal(targetUrl.toString());
+    return true;
+  } catch (err) {
+    log(`Brain observatory open failed: ${err.name}`);
+    return false;
+  }
+});
+
+ipcMain.handle('iris:focus-window', async (event) => {
+  if (!isTrustedIpcSender(event)) return false;
+  showWindow();
+  return true;
+});
+
+ipcMain.handle('iris:open-agy-drawer', async (event) => {
+  if (!isTrustedIpcSender(event)) return false;
+  showWindow();
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('open-agy-drawer');
+  }
+  return true;
+});
+
 ipcMain.handle('computer-trigger-kill-switch', async (event, source) => {
   if (!isTrustedIpcSender(event)) return false;
   triggerEmergencyKillSwitch(source || 'renderer_ui');
@@ -874,6 +908,48 @@ ipcMain.handle('computer-reset-kill-switch', async (event) => {
   if (!isTrustedIpcSender(event)) return false;
   resetEmergencyKillSwitch();
   return true;
+});
+
+function readLocalRuntimeAuthToken() {
+  if (process.env.IRIS_API_TOKEN && process.env.IRIS_API_TOKEN.trim()) {
+    return process.env.IRIS_API_TOKEN.trim();
+  }
+  const tokenCandidates = [
+    path.join(REPO_ROOT, 'backend', '.iris_local_token'),
+    path.join(os.homedir(), '.iris', 'local_token'),
+  ];
+  for (const tokenPath of tokenCandidates) {
+    try {
+      if (fs.existsSync(tokenPath)) {
+        const val = fs.readFileSync(tokenPath, 'utf-8').trim();
+        if (val) return val;
+      }
+    } catch (_err) {
+      // ignore unreadable candidate
+    }
+  }
+  const envFile = path.join(REPO_ROOT, 'backend', '.env');
+  try {
+    if (fs.existsSync(envFile)) {
+      const lines = fs.readFileSync(envFile, 'utf-8').split(/\r?\n/);
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith('#')) continue;
+        if (trimmed.startsWith('IRIS_API_TOKEN=')) {
+          const val = trimmed.slice('IRIS_API_TOKEN='.length).trim().replace(/^['"]|['"]$/g, '');
+          if (val) return val;
+        }
+      }
+    }
+  } catch (_err) {
+    // ignore
+  }
+  return '';
+}
+
+ipcMain.handle('iris-get-auth-token', async (event) => {
+  if (!isTrustedIpcSender(event)) return '';
+  return readLocalRuntimeAuthToken();
 });
 
 ipcMain.handle('desktop-get-status', async (event) => {

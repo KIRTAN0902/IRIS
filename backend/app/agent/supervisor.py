@@ -132,9 +132,30 @@ class IrisSupervisor:
         resp, actions = self._try_fast_path_impl(db, user, context, user_message)
         if resp is not None:
             resp.fast_path = True
+            affected_domains: list[str] = []
             for a in actions:
                 if isinstance(a, dict):
                     a["fast_path"] = True
+                    if a.get("success"):
+                        try:
+                            from app.services.event_bus import domains_for_tool
+
+                            tname = str(a.get("tool_name") or "")
+                            if tname and not tname.startswith("fast_"):
+                                affected_domains.extend(domains_for_tool(tname))
+                        except Exception:
+                            pass
+            if affected_domains:
+                try:
+                    from app.services.event_bus import emit_state_changed
+
+                    emit_state_changed(
+                        affected_domains,
+                        source="text_chat",
+                        summary=str(resp.message or "")[:200],
+                    )
+                except Exception:
+                    pass
         return resp, actions
 
     def _try_fast_path_impl(
@@ -144,6 +165,34 @@ class IrisSupervisor:
         context: dict[str, Any],
         user_message: str,
     ) -> tuple[AgentResponseSchema | None, list[dict[str, Any]]]:
+        # 0. Shared ~0.1s zero-LLM local OS fast-path (time, volume, media, brightness, local lock, fast app launch)
+        from app.agent.fast_commands import LocalCommandFastPath
+
+        fp = LocalCommandFastPath.try_match(user_message, db=db, user=user)
+        if fp is not None and fp.handled:
+            if fp.mutates_state and fp.domains:
+                try:
+                    from app.services.event_bus import emit_state_changed
+
+                    emit_state_changed(
+                        fp.domains,
+                        source="text_chat",
+                        summary=fp.message[:200],
+                    )
+                except Exception:
+                    pass
+            return (
+                AgentResponseSchema(
+                    thought=f"LocalCommandFastPath ({fp.command_type}).",
+                    actions=[],
+                    message=fp.message,
+                    actions_summary=[str(a.get("summary") or fp.command_type) for a in fp.actions if isinstance(a, dict)],
+                    evidence=fp.evidence,
+                    fast_path=True,
+                ),
+                fp.actions,
+            )
+
         msg = user_message.strip()
         msg_lower = msg.lower()
         clean_msg = msg_lower.rstrip("?.! ").strip()
@@ -234,6 +283,17 @@ class IrisSupervisor:
                 approval_token=appr_token,
             )
             exec_res = desktop_executor.execute(req)
+            try:
+                from app.services.approval_broker import approval_broker
+
+                approval_broker.mark_resolved_external(
+                    appr_token,
+                    approved=True,
+                    resolved_via="text",
+                    summary=f"Executed approved command {rec['command']}",
+                )
+            except Exception:
+                pass
             status_emoji = "✅" if exec_res.is_success else "❌"
             out = (exec_res.stdout or exec_res.stderr or "Executed with no output.").strip()
             return (
@@ -1017,6 +1077,18 @@ class IrisSupervisor:
                         )
                     if risk == ActionRiskLevel.SENSITIVE:
                         appr_token = comp_security.issue_approval_token(comp_action, reason or "Command requires HITL confirmation")
+                        try:
+                            from app.services.approval_broker import approval_broker
+
+                            approval_broker.register_approval(
+                                kind="desktop_class_cd",
+                                approval_id=appr_token,
+                                summary=reason or f"Sensitive command: {candidate_cmd}",
+                                proposed_actions=[{"action": "shell_execute", "command": candidate_cmd}],
+                                source="text_chat",
+                            )
+                        except Exception:
+                            pass
                         return (
                             AgentResponseSchema(
                                 thought="Sensitive command requires explicit HITL approval before execution.",
@@ -1529,6 +1601,18 @@ class IrisSupervisor:
         if res.status == "approval_required":
             status_icon = "⏸️"
             msg = f"{status_icon} **Approval Required Before Continuing**\n\n{res.summary}"
+            try:
+                from app.services.approval_broker import approval_broker
+
+                tok = str((res.artifacts or {}).get("approval_token") or "").strip() or None
+                approval_broker.register_approval(
+                    kind="desktop_class_cd",
+                    approval_id=tok,
+                    summary=res.summary or f"Desktop action requires approval: {instruction[:120]}",
+                    source="text_chat",
+                )
+            except Exception:
+                pass
         else:
             status_icon = "✅" if res.status == "success" else "❌"
             msg = f"{status_icon} **Desktop Operation Completed**\n\n{res.summary}"

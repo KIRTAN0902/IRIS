@@ -99,9 +99,149 @@ export default function App() {
     }
   }, [includeSuperseded, includeExecution, includeSleeping, expandProjectExecution]);
 
+  const loadAllRef = useRef(loadAll);
+  loadAllRef.current = loadAll;
+
   useEffect(() => {
     loadAll();
   }, [loadAll]);
+
+  // Subscribe to authenticated `WS /api/events` for live Brain v2 / Memory updates
+  useEffect(() => {
+    if (typeof WebSocket === "undefined") return;
+
+    let active = true;
+    let ws: WebSocket | null = null;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+    let backoffMs = 1000;
+
+    const resolveToken = async (): Promise<string> => {
+      const envTok = (import.meta.env.VITE_IRIS_API_TOKEN as string | undefined)?.trim();
+      if (envTok) return envTok;
+      const desktopBridge = (
+        window as unknown as { irisDesktop?: { getAuthToken?: () => Promise<string> } }
+      ).irisDesktop;
+      if (desktopBridge?.getAuthToken) {
+        try {
+          const tok = (await desktopBridge.getAuthToken())?.trim();
+          if (tok) return tok;
+        } catch {
+          // ignore bridge errors
+        }
+      }
+      try {
+        const stored = window.sessionStorage?.getItem("iris_api_token")?.trim();
+        if (stored) return stored;
+      } catch {
+        // ignore storage errors
+      }
+      return "";
+    };
+
+    const getEventsWsUrl = (): string => {
+      const apiBase = (import.meta.env.VITE_IRIS_API_BASE as string | undefined)?.replace(/\/+$/, "");
+      if (apiBase && apiBase.startsWith("http")) {
+        const wsBase = apiBase.replace(/^http/, "ws");
+        return wsBase.endsWith("/api") ? `${wsBase}/events` : `${wsBase}/api/events`;
+      }
+      if (window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost") {
+        return "ws://127.0.0.1:8000/api/events";
+      }
+      const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+      return `${proto}//${window.location.host}/api/events`;
+    };
+
+    const scheduleRefresh = () => {
+      if (refreshTimer) clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null;
+        if (active) void loadAllRef.current();
+      }, 300);
+    };
+
+    const scheduleReconnect = (delayMs?: number) => {
+      if (!active) return;
+      if (retryTimer) clearTimeout(retryTimer);
+      const wait = delayMs ?? backoffMs;
+      backoffMs = Math.min(15_000, Math.round(backoffMs * 1.8));
+      retryTimer = setTimeout(() => {
+        void connect();
+      }, wait);
+    };
+
+    const connect = async () => {
+      if (!active) return;
+      try {
+        const token = await resolveToken();
+        if (!active) return;
+        const protocols = token ? ["iris-auth", token] : undefined;
+        const url = getEventsWsUrl();
+        ws = protocols ? new WebSocket(url, protocols) : new WebSocket(url);
+
+        ws.onopen = () => {
+          backoffMs = 1000;
+        };
+
+        ws.onmessage = (ev) => {
+          try {
+            const msg = JSON.parse(String(ev.data)) as {
+              type?: string;
+              domains?: string[];
+            };
+            if (msg.type === "events_ready") {
+              backoffMs = 1000;
+              return;
+            }
+            if (msg.type === "ping") {
+              if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: "pong" }));
+              }
+              return;
+            }
+            if (msg.type === "iris_state_changed" && Array.isArray(msg.domains)) {
+              const lower = msg.domains.map((d) => String(d).toLowerCase());
+              if (lower.includes("brain") || lower.includes("memory")) {
+                scheduleRefresh();
+              }
+            }
+          } catch {
+            // ignore malformed frames
+          }
+        };
+
+        ws.onclose = (ev) => {
+          ws = null;
+          if (!active) return;
+          scheduleReconnect(ev.code === 4401 ? 15_000 : undefined);
+        };
+
+        ws.onerror = () => {
+          try {
+            ws?.close();
+          } catch {
+            // ignore close errors
+          }
+        };
+      } catch {
+        scheduleReconnect();
+      }
+    };
+
+    void connect();
+
+    return () => {
+      active = false;
+      if (retryTimer) clearTimeout(retryTimer);
+      if (refreshTimer) clearTimeout(refreshTimer);
+      try {
+        ws?.close();
+      } catch {
+        // ignore close errors
+      }
+      ws = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (!selectedNodeId) {

@@ -5,6 +5,7 @@ import { IrisBottomHUD } from "@/components/layout/IrisBottomHUD";
 import { PersistentIrisSphere } from "@/components/layout/PersistentIrisSphere";
 import { AgyDrawer } from "@/features/agy/AgyDrawer";
 import { useFocusSessions } from "@/hooks/queries";
+import { useIrisEvents } from "@/hooks/useIrisEvents";
 import { useUiStore } from "@/stores";
 import { useLensStore } from "@/stores/lensStore";
 import { VoiceSessionProvider } from "@/features/home/VoiceSession";
@@ -33,8 +34,9 @@ export function AppShell() {
     document.documentElement.classList.remove("dark");
   }, []);
 
-  // Hydrate any running focus session once at boot.
+  // Hydrate any running focus session once at boot and subscribe to real-time IRIS state events.
   useFocusSessions();
+  useIrisEvents();
 
   useEffect(() => {
     // Detect Capacitor native shell or Android PWA / mobile standalone mode

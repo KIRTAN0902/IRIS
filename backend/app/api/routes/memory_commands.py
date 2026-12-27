@@ -68,6 +68,7 @@ def run_memory_command(
         db,
         payload.instruction,
         source_client="iris_chat",
+        conversation_id=payload.conversation_id,
     )
 
     message_id: int | None = None
@@ -101,6 +102,15 @@ def run_memory_command(
 
     if message_id is not None:
         res["message_id"] = message_id
+    if res.get("state") in {"applied", "reverted", "cancelled"}:
+        from app.services.event_bus import emit_state_changed
+
+        emit_state_changed(
+            ["brain", "memory"],
+            source="memory_cmd",
+            conversation_id=payload.conversation_id,
+            summary=str(res.get("summary") or "Memory command executed."),
+        )
     return res
 
 
@@ -123,6 +133,20 @@ def confirm_memory_command(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     _update_message_memory_action(db, body.message_id, res)
+    from app.services.approval_broker import approval_broker
+    from app.services.event_bus import emit_state_changed
+
+    approval_broker.mark_resolved_external(
+        plan_id,
+        approved=True,
+        resolved_via="ui",
+        summary=str(res.get("summary") or "Confirmed memory archive plan."),
+    )
+    emit_state_changed(
+        ["brain", "memory"],
+        source="memory_cmd",
+        summary=str(res.get("summary") or "Confirmed memory archive plan."),
+    )
     return res
 
 
@@ -134,8 +158,22 @@ def cancel_memory_command(
 ) -> dict[str, Any]:
     """Discard a pending `/memory` archive confirmation plan cleanly."""
     body = payload or MessageLinkIn()
-    res = default_memory_command_engine.cancel_memory_plan(plan_id)
+    res = default_memory_command_engine.cancel_memory_plan(plan_id, db=db)
     _update_message_memory_action(db, body.message_id, res)
+    from app.services.approval_broker import approval_broker
+    from app.services.event_bus import emit_state_changed
+
+    approval_broker.mark_resolved_external(
+        plan_id,
+        approved=False,
+        resolved_via="ui",
+        summary=str(res.get("summary") or "Cancelled memory archive plan."),
+    )
+    emit_state_changed(
+        ["brain", "memory"],
+        source="memory_cmd",
+        summary=str(res.get("summary") or "Cancelled memory archive plan."),
+    )
     return res
 
 
@@ -153,4 +191,11 @@ def undo_memory_command(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     _update_message_memory_action(db, body.message_id, res)
+    from app.services.event_bus import emit_state_changed
+
+    emit_state_changed(
+        ["brain", "memory"],
+        source="memory_cmd",
+        summary=str(res.get("summary") or "Reverted memory action."),
+    )
     return res

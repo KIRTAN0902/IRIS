@@ -480,24 +480,66 @@ def _resolve_or_create_voice_conversation_sync(
         db.close()
 
 
+def _load_recent_conversation_messages_sync(
+    conversation_id: int | None,
+    *,
+    limit: int = 6,
+    db_factory: Any = None,
+) -> list[dict[str, str]]:
+    """Fetch the most recent messages of an existing conversation in chronological order."""
+    if not conversation_id:
+        return []
+    from app.core.database import SessionLocal
+    from app.models.ai_conversation import AIMessage
+
+    factory = db_factory or SessionLocal
+    db = factory()
+    try:
+        rows = (
+            db.query(AIMessage)
+            .filter(AIMessage.conversation_id == conversation_id)
+            .order_by(AIMessage.id.desc())
+            .limit(max(1, int(limit)))
+            .all()
+        )
+        rows.reverse()
+        return [
+            {
+                "role": m.role.value if hasattr(m.role, "value") else str(m.role),
+                "content": str(m.content or ""),
+            }
+            for m in rows
+            if (m.content or "").strip()
+        ]
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("voice_history_load_skipped error=%s", type(exc).__name__)
+        return []
+    finally:
+        db.close()
+
+
 def schedule_voice_chat_mirror(
     conversation_id: int | None,
     user_text: str,
     assistant_text: str,
     pending_tasks: set[asyncio.Task[Any]],
     *,
+    actions_taken: list[dict[str, Any]] | None = None,
     db_factory: Any = None,
 ) -> asyncio.Task[Any] | None:
     """Mirror finalized Live voice turns into AIConversation/AIMessage asynchronously."""
     u_clean = (user_text or "").strip()
     a_clean = (assistant_text or "").strip()
-    if not conversation_id or (not u_clean and not a_clean):
+    actions_list = list(actions_taken or [])
+    if not conversation_id or (not u_clean and not a_clean and not actions_list):
         return None
 
     def _persist_sync() -> None:
         from app.core.database import SessionLocal
+        from app.core.egress_safety import egress_redact
         from app.models.ai_conversation import AIConversation, AIMessage
         from app.models.enums import AIRole
+        from app.services.event_bus import domains_for_tool, emit_state_changed
 
         factory = db_factory or SessionLocal
         db = factory()
@@ -516,16 +558,28 @@ def schedule_voice_chat_mirror(
                         metadata_json={"source": "iris_voice_live"},
                     )
                 )
-            if a_clean:
+            if a_clean or actions_list:
+                meta: dict[str, Any] = {"source": "iris_voice_live"}
+                if actions_list:
+                    meta["actions_taken"] = egress_redact(actions_list)
                 db.add(
                     AIMessage(
                         conversation_id=conversation_id,
                         role=AIRole.ASSISTANT.value,
                         content=a_clean,
-                        metadata_json={"source": "iris_voice_live"},
+                        metadata_json=meta,
                     )
                 )
             db.commit()
+            touched_domains = ["chat"]
+            for act in actions_list:
+                touched_domains.extend(domains_for_tool(str(act.get("tool_name") or "")))
+            emit_state_changed(
+                touched_domains,
+                conversation_id=conversation_id,
+                source="voice_live",
+                summary=(a_clean or u_clean)[:160],
+            )
         except Exception as exc:  # noqa: BLE001
             logger.debug("voice_chat_mirror_skipped error=%s", type(exc).__name__)
             try:
@@ -757,12 +811,16 @@ async def voice_live_websocket(
     websocket: WebSocket,
 ):
     """Bidirectional full-duplex conversational audio streaming with Gemini 3.8 Live."""
-    await websocket.accept()
+    from app.core.security import accept_authenticated_websocket
+
+    if not await accept_authenticated_websocket(websocket):
+        return
     if not voice.is_live_enabled():
         await websocket.send_json({"type": "error", "message": "Gemini Live is not configured or disabled."})
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
 
+    active_brain_tasks: set[asyncio.Task[Any]] = set()
     try:
         import time as _time
         from google.genai import types
@@ -805,10 +863,11 @@ async def voice_live_websocket(
             "- Today's schedule, pending tasks, reminders, or briefing -> call get_today_overview() in ONE call.\n"
             "- Project plans, tech stacks, past decisions, or memory lookups -> call query_brain(query, project?). Saving/updating memory -> call curate_knowledge(title, summary, node_type, project?).\n"
             "- Explaining what is currently on the Windows screen -> call capture_and_explain_screen(question) on demand.\n"
-            "- Single app launch (e.g. 'open YouTube', 'open Notepad', 'open VS Code') -> call launch_app(app_name) directly (<200ms). Prefer native installed apps/PWAs listed below over browser URLs.\n"
-            "- Deterministic multi-step open+type or open+snap sequences -> call execute_action_batch(actions) in ONE tool call.\n"
+            "- Single app launch (e.g. 'open YouTube', 'open Notepad', 'open VS Code') -> call run_iris_action(domain='device', action='launch_app', params_json='{\"app_name\": \"...\"}') directly.\n"
+            "- Goals, projects, schedule writes, finance, diary, habits, workouts, Gmail, Drive, Brain status/archive preview, or ingest_link -> call run_iris_action(domain, action, params_json) directly with zero extra LLM delay.\n"
+            "- Navigating the IRIS UI (e.g. 'open finance', 'show tasks', 'open 3D brain observatory', 'open agy drawer') -> call navigate_iris_ui(destination, tab?, focus?).\n"
             "- Complex or open-ended Windows laptop/desktop/browser/file work -> call dispatch_autonomous_task(goal, context) asynchronously.\n"
-            "- [IRIS STATUS] approval prompts with approval_token -> ask verbal yes/no confirmation, then call resolve_pending_approval(approval_token, approved).\n"
+            "- [IRIS STATUS] or [Pending approval] prompts -> ask verbal yes/no confirmation, then call resolve_pending_approval(approval_token, approved).\n"
             "- Live web questions or reading a URL -> call web_research(mode='search'|'read_url', query=..., url=...).\n"
             "- Setting, listing, snoozing, or completing reminders -> call manage_reminders(action=..., title=..., in_minutes=... | due_at=...).\n"
             "- Creating, listing, or completing daily tasks -> call manage_daily_tasks(action=..., title=...).\n\n"
@@ -830,6 +889,13 @@ async def voice_live_websocket(
             user.id,
             requested_conv_id,
         )
+        bridge.set_conversation_id(active_conversation_id)
+        try:
+            from app.services.approval_broker import approval_broker
+
+            approval_broker.set_event_loop(asyncio.get_running_loop())
+        except Exception:
+            pass
 
         from contextlib import AsyncExitStack
 
@@ -840,7 +906,6 @@ async def voice_live_websocket(
         }
         tpm_tracker = _RollingTpmTracker(limit=65_000, window_seconds=60.0)
         barge_in_state: dict[str, bool] = {"drop_stale_audio": False}
-        active_brain_tasks: set[asyncio.Task[Any]] = set()
         ready_sent = False
         turn_trace: dict[str, float | int | None] = {
             "last_input_ts": None,
@@ -896,6 +961,27 @@ async def voice_live_websocket(
                     raise last_connect_exc or RuntimeError("Failed to establish Gemini Live session.")
                 ws_connect_ms = round((_time.perf_counter() - ws_start_ts) * 1000.0, 1)
                 bridge.attach_live_session(session)
+                from app.services.live_session_registry import live_session_registry
+
+                live_session_registry.register(
+                    active_conversation_id,
+                    session,
+                    bridge._live_send_lock,
+                    websocket,
+                )
+                if not resumption_state.get("handle") and active_conversation_id and not ready_sent:
+                    prior_msgs = await asyncio.to_thread(
+                        _load_recent_conversation_messages_sync,
+                        active_conversation_id,
+                        limit=6,
+                    )
+                    if prior_msgs:
+                        await live_session_registry.seed_history_turns(
+                            session,
+                            bridge._live_send_lock,
+                            prior_msgs,
+                            max_chars=2000,
+                        )
                 logger.info(
                     "[VOICE_TRACE] mode=LIVE_WS event=ready model=%s voice_name=%s context_load_ms=%s gemini_connect_ms=%s ws_connect_ms=%s input_rate=%s resumed=%s",
                     model_name,
@@ -1037,10 +1123,11 @@ async def voice_live_websocket(
                                     turn_trace["vad_to_audio_end_ms"] = None
                                     turn_trace["tool_call_ms"] = 0.0
                                     turn_trace["pcm_bytes_out"] = 0
-                                    await session.send_client_content(
-                                        turns=[types.Content(role="user", parts=[types.Part.from_text(text=text)])],
-                                        turn_complete=True,
-                                    )
+                                    async with bridge._live_send_lock:
+                                        await session.send_client_content(
+                                            turns=[types.Content(role="user", parts=[types.Part.from_text(text=text)])],
+                                            turn_complete=True,
+                                        )
                             elif p_type == "audio_stream_end":
                                 barge_in_state["drop_stale_audio"] = False
                                 turn_trace["last_input_ts"] = _time.perf_counter()
@@ -1060,11 +1147,13 @@ async def voice_live_websocket(
                                 try:
                                     await session.send_realtime_input(audio_stream_end=True)
                                 except Exception:
-                                    await session.send_client_content(turns=[], turn_complete=True)
+                                    async with bridge._live_send_lock:
+                                        await session.send_client_content(turns=[], turn_complete=True)
                             elif p_type == "end_of_turn":
                                 barge_in_state["drop_stale_audio"] = False
                                 turn_trace["last_input_ts"] = _time.perf_counter()
-                                await session.send_client_content(turns=[], turn_complete=True)
+                                async with bridge._live_send_lock:
+                                    await session.send_client_content(turns=[], turn_complete=True)
                             elif p_type == "screen_capture_response":
                                 screen_perception_service.complete_capture_future(payload)
                             elif p_type == "interrupt":
@@ -1077,9 +1166,27 @@ async def voice_live_websocket(
                 active_tool_tasks: set[asyncio.Task] = set()
                 turn_user_chunks: list[str] = []
                 turn_assistant_chunks: list[str] = []
+                turn_actions: list[dict[str, Any]] = []
+
+                _SILENT_INTERNAL_LIVE_TOOLS = frozenset({"set_screen_watch", "set_handsfree_mode"})
 
                 async def _run_tool_and_respond(fc) -> None:
+                    from app.core.egress_safety import egress_redact
+                    from app.services.event_bus import domains_for_tool, emit_state_changed
+
                     logger.info("Gemini Live tool call received: %s with args: %s", fc.name, fc.args)
+                    emit_tool_chip = fc.name not in _SILENT_INTERNAL_LIVE_TOOLS
+                    call_id = str(getattr(fc, "id", None) or f"{fc.name}_{int(_time.time() * 1000)}")
+                    if emit_tool_chip:
+                        try:
+                            await websocket.send_json({
+                                "type": "tool_event",
+                                "status": "start",
+                                "tool": fc.name,
+                                "call_id": call_id,
+                            })
+                        except Exception:
+                            pass
                     t_tool = _time.perf_counter()
                     is_error = False
                     try:
@@ -1091,6 +1198,44 @@ async def voice_live_websocket(
                     tc_ms = round((_time.perf_counter() - t_tool) * 1000.0, 1)
                     turn_trace["tool_call_ms"] = float(turn_trace.get("tool_call_ms") or 0.0) + tc_ms
                     logger.info("[VOICE_TRACE] mode=LIVE_WS event=tool_call tool=%s tool_call_ms=%s", fc.name, tc_ms)
+
+                    if isinstance(res_val, dict):
+                        raw_summary = (
+                            res_val.get("summary")
+                            or res_val.get("message")
+                            or res_val.get("result")
+                            or res_val.get("error")
+                            or fc.name
+                        )
+                    else:
+                        raw_summary = str(res_val or fc.name)
+                    short_summary = str(egress_redact(str(raw_summary))).strip()[:180]
+                    if emit_tool_chip:
+                        turn_actions.append({
+                            "tool_name": fc.name,
+                            "success": not is_error,
+                            "summary": short_summary,
+                        })
+                        try:
+                            await websocket.send_json({
+                                "type": "tool_event",
+                                "status": "done",
+                                "tool": fc.name,
+                                "call_id": call_id,
+                                "ok": not is_error,
+                                "summary": short_summary,
+                            })
+                        except Exception:
+                            pass
+                    if not is_error:
+                        affected_domains = domains_for_tool(fc.name)
+                        if affected_domains:
+                            emit_state_changed(
+                                affected_domains,
+                                conversation_id=active_conversation_id,
+                                source="voice_live",
+                                summary=short_summary,
+                            )
 
                     fr_kwargs: dict = {
                         "name": fc.name,
@@ -1238,12 +1383,19 @@ async def voice_live_websocket(
                             # Non-blocking post-turn Brain v2 ingest, Voice<->Text mirror, and 3-point Telemetry
                             u_turn = " ".join(turn_user_chunks).strip()
                             a_turn = " ".join(turn_assistant_chunks).strip()
+                            actions_snapshot = list(turn_actions)
                             turn_user_chunks.clear()
                             turn_assistant_chunks.clear()
-                            if u_turn or a_turn:
-                                schedule_voice_turn_ingest(u_turn, a_turn, active_brain_tasks)
+                            turn_actions.clear()
+                            if u_turn or a_turn or actions_snapshot:
+                                if u_turn or a_turn:
+                                    schedule_voice_turn_ingest(u_turn, a_turn, active_brain_tasks)
                                 schedule_voice_chat_mirror(
-                                    active_conversation_id, u_turn, a_turn, active_brain_tasks
+                                    active_conversation_id,
+                                    u_turn,
+                                    a_turn,
+                                    active_brain_tasks,
+                                    actions_taken=actions_snapshot,
                                 )
                             schedule_voice_telemetry(
                                 model_name=model_name,
@@ -1293,14 +1445,12 @@ async def voice_live_websocket(
                         task.cancel()
                     if active_tool_tasks:
                         await asyncio.gather(*active_tool_tasks, return_exceptions=True)
+                    live_session_registry.unregister(active_conversation_id, session)
                     bridge.detach_live_session()
 
             if resumption_state.get("go_away_requested") and resumption_state.get("handle"):
                 continue
             break
-
-        if active_brain_tasks:
-            await asyncio.gather(*list(active_brain_tasks), return_exceptions=True)
     except (WebSocketDisconnect, asyncio.CancelledError) as exc:
         logger.info(
             "[VOICE_TRACE] mode=LIVE_WS event=close reason=client_disconnect code=%s",
@@ -1327,6 +1477,15 @@ async def voice_live_websocket(
             await websocket.close(code=close_code)
         except Exception:
             pass
+    finally:
+        if active_brain_tasks:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*list(active_brain_tasks), return_exceptions=True),
+                    timeout=3.0,
+                )
+            except (Exception, asyncio.CancelledError):
+                pass
 
 
 # --- Local 'HEY IRIS' Wake-Word Endpoints ------------------------------------
@@ -1426,7 +1585,10 @@ async def trigger_wake_word(
 @router.websocket("/wake-word/events")
 async def wake_word_events_ws(websocket: WebSocket) -> None:
     """Stream real-time wake-word detections and state transitions to the UI/Electron shell."""
-    await websocket.accept()
+    from app.core.security import accept_authenticated_websocket
+
+    if not await accept_authenticated_websocket(websocket):
+        return
     loop = asyncio.get_running_loop()
     queue = wake_word_service.subscribe(loop)
     try:
@@ -1582,6 +1744,19 @@ class HandsfreeCommandManager:
             return {"resolved": False, "task_id": task_id}
         box["approved"] = bool(approved)
         box["event"].set()
+        try:
+            from app.services.approval_broker import approval_broker
+
+            tok = str(box.get("token") or "")
+            if tok:
+                approval_broker.mark_resolved_external(
+                    tok,
+                    approved=bool(approved),
+                    resolved_via="voice",
+                    summary=f"{'Approved' if approved else 'Rejected'} handsfree action.",
+                )
+        except Exception:
+            pass
         return {"resolved": True, "task_id": task_id, "approved": bool(approved)}
 
     def start_task(self, *, goal: str, session_id: str) -> dict:
@@ -1610,10 +1785,27 @@ class HandsfreeCommandManager:
             self._emit(task_id, payload)
 
         async def _request_handsfree_approval(prompt: str, approval_token: str) -> bool:
+            from app.services.approval_broker import approval_broker
+
             ev = asyncio.Event()
             approval_box = {"token": approval_token, "prompt": prompt, "event": ev, "approved": False}
             entry["pending_approval"] = approval_box
             short_prompt = (prompt or "this sensitive action").strip()[:140]
+
+            def _resolve_hf_from_broker(approved: bool) -> dict[str, Any]:
+                approval_box["approved"] = bool(approved)
+                ev.set()
+                return {"approved": bool(approved), "summary": short_prompt}
+
+            approval_broker.register_approval(
+                kind="desktop_class_cd",
+                summary=short_prompt,
+                approval_id=approval_token,
+                expires_in_s=120.0,
+                source="voice_live",
+                resolver=_resolve_hf_from_broker,
+            )
+
             self._emit(
                 task_id,
                 {
