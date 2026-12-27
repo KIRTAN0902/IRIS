@@ -192,7 +192,7 @@ export function StudioLens() {
           activeId={activeId}
           onSelect={(id) => {
             setConversationParam(id);
-            setHistoryDrawerOpen(false);
+            if (id !== null) setHistoryDrawerOpen(false);
           }}
           onClose={() => setHistoryDrawerOpen(false)}
         />
@@ -687,6 +687,11 @@ function ConversationArea({
 
 function MessageBubble({ message }: { message: ChatMessageOut }) {
   const isUser = message.role === "USER";
+  const hasMemoryCard = !isUser && Boolean(message.memory_action);
+  const memorySummary = (message.memory_action?.summary ?? "").trim();
+  const contentTrimmed = (message.content ?? "").trim();
+  const hideDuplicateMemoryBody =
+    hasMemoryCard && (!contentTrimmed || contentTrimmed === memorySummary);
 
   return (
     <div className={cn("flex flex-col", isUser ? "items-end" : "items-start")}>
@@ -716,12 +721,14 @@ function MessageBubble({ message }: { message: ChatMessageOut }) {
             </span>
             {message.content.trimStart().slice(7).trim()}
           </p>
-        ) : (
+        ) : hideDuplicateMemoryBody ? null : (
           <Markdown text={message.content} />
         )}
 
-        {!isUser && message.memory_action && (
-          <MemoryActionCard messageId={message.id} initialAction={message.memory_action} />
+        {hasMemoryCard && message.memory_action && (
+          <div className={hideDuplicateMemoryBody ? "[&>div]:mt-0" : undefined}>
+            <MemoryActionCard messageId={message.id} initialAction={message.memory_action} />
+          </div>
         )}
 
         {/* Display actions taken if any */}
@@ -939,6 +946,7 @@ function ConversationHistoryDrawer({
 }) {
   const convs = useConversations();
   const deleteConv = useDeleteConversation();
+  const queryClient = useQueryClient();
   const [search, setSearch] = useState("");
 
   const list = (convs.data ?? []).filter((c) =>
@@ -1011,8 +1019,12 @@ function ConversationHistoryDrawer({
                   onClick={(e) => {
                     e.stopPropagation();
                     if (confirm("Delete this conversation?")) {
+                      if (c.id === activeId) {
+                        void queryClient.cancelQueries({ queryKey: ["chat-conversation", c.id] });
+                        queryClient.removeQueries({ queryKey: ["chat-conversation", c.id] });
+                        onSelect(null);
+                      }
                       deleteConv.mutate(c.id);
-                      if (c.id === activeId) onSelect(null);
                     }
                   }}
                   className="opacity-0 group-hover:opacity-100 p-1 text-ink-faint hover:text-critical transition cursor-pointer"

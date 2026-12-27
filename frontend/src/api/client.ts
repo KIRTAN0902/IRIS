@@ -14,6 +14,60 @@ const BASE = import.meta.env.VITE_API_URL?.replace(/\/+$/, "") || DEFAULT_API_BA
 
 let cachedAuthToken: string | null = null;
 let authTokenPromise: Promise<string> | null = null;
+let authRequiredState = false;
+let authModalOpenState = false;
+const authListeners = new Set<() => void>();
+
+function emitAuthState(): void {
+  for (const fn of authListeners) {
+    try {
+      fn();
+    } catch {
+      /* ignore listener errors */
+    }
+  }
+}
+
+export function isDesktopShell(): boolean {
+  if (typeof window === "undefined") return false;
+  return Boolean((window as unknown as { irisDesktop?: { getAuthToken?: () => Promise<string> } }).irisDesktop?.getAuthToken);
+}
+
+export function isAuthRequired(): boolean {
+  return authRequiredState;
+}
+
+export function isAuthModalOpen(): boolean {
+  return authModalOpenState;
+}
+
+export function markAuthRequired(openModal = true): void {
+  if (isDesktopShell()) return;
+  const changed = !authRequiredState || (openModal && !authModalOpenState);
+  authRequiredState = true;
+  if (openModal) authModalOpenState = true;
+  if (changed) emitAuthState();
+}
+
+export function setAuthModalOpen(open: boolean): void {
+  if (authModalOpenState === open) return;
+  authModalOpenState = open;
+  emitAuthState();
+}
+
+export function clearAuthRequired(): void {
+  const changed = authRequiredState || authModalOpenState;
+  authRequiredState = false;
+  authModalOpenState = false;
+  if (changed) emitAuthState();
+}
+
+export function subscribeAuthState(listener: () => void): () => void {
+  authListeners.add(listener);
+  return () => {
+    authListeners.delete(listener);
+  };
+}
 
 function readSyncAuthToken(): string {
   if (cachedAuthToken) return cachedAuthToken;
@@ -47,6 +101,35 @@ export function setIrisAuthToken(token: string): void {
       // ignore
     }
   }
+  if (clean) {
+    clearAuthRequired();
+  }
+}
+
+export async function establishBrowserSession(token: string): Promise<void> {
+  const clean = (token || "").trim();
+  if (!clean) {
+    throw new ApiError(400, "MISSING_TOKEN", "Please paste your IRIS owner token.");
+  }
+  const resp = await fetch(buildUrl("/auth/session"), {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${clean}`,
+      "Content-Type": "application/json",
+    },
+    credentials: "include",
+    body: JSON.stringify({ token: clean }),
+  });
+  if (!resp.ok) {
+    throw new ApiError(
+      resp.status,
+      "UNAUTHORIZED",
+      resp.status === 401
+        ? "Invalid owner token. Check backend/.iris_local_token or backend/.env."
+        : "Could not establish authenticated session.",
+    );
+  }
+  setIrisAuthToken(clean);
 }
 
 export async function resolveIrisAuthToken(): Promise<string> {
@@ -196,6 +279,9 @@ async function request<T>(
     }
 
     if (!response.ok) {
+      if (response.status === 401 && path !== "/auth/session") {
+        markAuthRequired(true);
+      }
       const envelope = data as Partial<ErrorEnvelope> | null;
       const err = envelope?.error;
       throw new ApiError(

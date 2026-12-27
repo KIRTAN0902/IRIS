@@ -1,8 +1,14 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { useLocation } from "react-router-dom";
-import { getWsAuthProtocols } from "@/api/client";
+import {
+  getWsAuthProtocols,
+  isAuthRequired,
+  isDesktopShell,
+  subscribeAuthState,
+} from "@/api/client";
 import { chatApi, voiceApi, type WakeWordStatus } from "@/api/endpoints";
+import { useWakeWordStatus } from "@/hooks/queries";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   getSavedVoiceName,
@@ -220,6 +226,22 @@ export function VoiceSessionProvider({ children }: { children: ReactNode }) {
   const idRef = useRef<number | null>(null);
   const [conversationId, setConversationId] = useState<number | null>(null);
   const [wakeWord, setWakeWord] = useState<WakeWordStatus | null>(null);
+  const [wakeAuthReady, setWakeAuthReady] = useState(() => !isAuthRequired() || isDesktopShell());
+
+  useEffect(() => {
+    const sync = () => setWakeAuthReady(!isAuthRequired() || isDesktopShell());
+    sync();
+    return subscribeAuthState(sync);
+  }, []);
+
+  const wakeWordQuery = useWakeWordStatus(wakeAuthReady);
+  const wakeWordEnabled = Boolean(wakeWordQuery.data?.enabled);
+
+  useEffect(() => {
+    if (wakeWordQuery.data) {
+      setWakeWord(wakeWordQuery.data);
+    }
+  }, [wakeWordQuery.data]);
   const locationRef = useRef(location);
   locationRef.current = location;
 
@@ -395,7 +417,7 @@ export function VoiceSessionProvider({ children }: { children: ReactNode }) {
       hideHandsfreeOverlay();
       void voiceApi.setWakeWordState("standby", "handsfree_ended").catch(() => undefined);
     }
-  }, [watchHandsfreeTask]);
+  }, [queryClient, wakeWordEnabled, watchHandsfreeTask]);
 
   const enterHandsfreeFromLive = useCallback(() => {
     handsfreeSessionIdRef.current = `hf_${Date.now().toString(36)}`;
@@ -503,12 +525,7 @@ export function VoiceSessionProvider({ children }: { children: ReactNode }) {
     let lastWakeTs = "";
 
     const refreshStatus = async () => {
-      try {
-        const st = await voiceApi.wakeWordStatus();
-        if (active) setWakeWord(st);
-      } catch {
-        // Remote/serverless backend may not run local wake-word worker
-      }
+      await queryClient.invalidateQueries({ queryKey: ["voice", "wake-word-status"] });
     };
 
     const handleWakeDetected = (msg: { timestamp?: string; command_text?: string | null }) => {
@@ -595,16 +612,9 @@ export function VoiceSessionProvider({ children }: { children: ReactNode }) {
       }
     };
 
-    void refreshStatus().then(() => {
-      // Only open wake-word WS if backend explicitly enabled wake-word
-    });
-    void voiceApi.wakeWordStatus().then((st) => {
-      if (!active) return;
-      setWakeWord(st);
-      if (st?.enabled) {
-        connectWs();
-      }
-    }).catch(() => undefined);
+    if (wakeWordEnabled) {
+      void connectWs();
+    }
 
     const irisDesktop = (
       window as unknown as {
@@ -627,7 +637,7 @@ export function VoiceSessionProvider({ children }: { children: ReactNode }) {
         // Ignore close errors
       }
     };
-  }, [watchHandsfreeTask]);
+  }, [queryClient, wakeWordEnabled, watchHandsfreeTask]);
 
   // Electron desktop IPC: Alt+V global voice toggle & tray Morning Briefing trigger (safe no-op in browser)
   useEffect(() => {

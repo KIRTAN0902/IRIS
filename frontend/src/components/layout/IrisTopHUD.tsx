@@ -16,9 +16,15 @@ import {
   Compass,
   Database,
   Calendar,
+  Lock,
 } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
-import { api } from "@/api/client";
+import {
+  api,
+  isAuthRequired,
+  setAuthModalOpen,
+  subscribeAuthState,
+} from "@/api/client";
 import { useAIStatus, useAttentionItems } from "@/hooks/queries";
 import { useUiStore } from "@/stores";
 import { useLensStore, type IrisLens } from "@/stores/lensStore";
@@ -55,6 +61,25 @@ export function IrisTopHUD() {
   };
 
   const [panel, setPanel] = useState<"health" | "notifications" | null>(null);
+  const [authLocked, setAuthLocked] = useState(() => isAuthRequired());
+
+  useEffect(() => {
+    const sync = () => setAuthLocked(isAuthRequired());
+    sync();
+    return subscribeAuthState(sync);
+  }, []);
+
+  // Dismiss Inbox / Health slide-over panels on Escape
+  useEffect(() => {
+    if (!panel) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setPanel(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [panel]);
 
   const health = useQuery({
     queryKey: ["system-health"],
@@ -281,19 +306,39 @@ export function IrisTopHUD() {
           )}
         </button>
 
-        {/* System Health Dropdown */}
+        {/* System Health / Auth Lock Pill */}
         <button
           type="button"
-          onClick={() => setPanel(panel === "health" ? null : "health")}
-          aria-label="System Health"
-          className="flex h-8 items-center gap-1.5 rounded-lg px-2 text-[12px] text-ink-dim hover:bg-ops-raised transition cursor-pointer"
+          onClick={() => {
+            if (connected && authLocked) {
+              setAuthModalOpen(true);
+            } else {
+              setPanel(panel === "health" ? null : "health");
+            }
+          }}
+          aria-label={connected && authLocked ? "Unlock IRIS Session" : "System Health"}
+          className={cn(
+            "flex h-8 items-center gap-1.5 rounded-lg px-2 text-[12px] transition cursor-pointer",
+            connected && authLocked
+              ? "text-amber-500 hover:bg-amber-500/10"
+              : "text-ink-dim hover:bg-ops-raised",
+          )}
+          title={
+            connected && authLocked
+              ? "Backend online — click to unlock browser session"
+              : "System Telemetry & Health"
+          }
         >
-          {connected ? (
+          {connected && authLocked ? (
+            <Lock size={14} className="text-amber-500" />
+          ) : connected ? (
             <Wifi size={14} className="text-emerald-500" />
           ) : (
             <WifiOff size={14} className="text-amber-400" />
           )}
-          <span className="hidden md:inline font-medium">{connected ? "Online" : "Offline"}</span>
+          <span className="hidden md:inline font-medium">
+            {connected && authLocked ? "Locked" : connected ? "Online" : "Offline"}
+          </span>
         </button>
 
         {/* Settings Hub Trigger */}
@@ -343,7 +388,7 @@ export function IrisTopHUD() {
                   ok={connected}
                 />
                 <StatusRow
-                  label="Supabase DB"
+                  label="Local Brain DB"
                   value={health.data?.database ?? (health.isError ? "Offline" : "Checking…")}
                   ok={health.data?.database === "ok"}
                 />

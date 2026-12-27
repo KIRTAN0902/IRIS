@@ -201,19 +201,10 @@ export function MeshPage() {
     }
   };
 
-  useEffect(() => {
-    if (pairingMode === "show_pin" && !invite && !loadingInvite) {
-      handleGeneratePhoneCode();
-    }
-  }, [pairingMode]);
-
   const handleOpenPairModal = (mode: "enter_pin" | "show_pin" = "enter_pin") => {
     setPairingMode(mode);
     setVerifyError("");
     setPairModalOpen(true);
-    if (mode === "show_pin") {
-      handleGeneratePhoneCode();
-    }
   };
 
   const handleUnpairDevice = async (deviceId: string, name: string) => {
@@ -596,10 +587,7 @@ export function MeshPage() {
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  setPairingMode("show_pin");
-                  handleGeneratePhoneCode();
-                }}
+                onClick={() => setPairingMode("show_pin")}
                 className={`flex-1 rounded-md py-1.5 font-medium transition-colors ${
                   pairingMode === "show_pin" ? "bg-ops-panel text-ink shadow-sm" : "text-ink-dim hover:text-ink"
                 }`}
@@ -695,7 +683,16 @@ export function MeshPage() {
                       🔄 Refresh Code
                     </Button>
                   </div>
-                ) : null}
+                ) : (
+                  <div className="py-4 space-y-2">
+                    {verifyError && (
+                      <p className="text-[12px] text-rose-400 font-medium">{verifyError}</p>
+                    )}
+                    <Button onClick={handleGeneratePhoneCode} className="w-full">
+                      Generate Pairing Code
+                    </Button>
+                  </div>
+                )}
               </div>
             )}
 

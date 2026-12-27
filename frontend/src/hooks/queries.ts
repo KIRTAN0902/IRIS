@@ -25,6 +25,7 @@ import {
   tasksApi,
   usersApi,
   visionApi,
+  voiceApi,
   type TaskFilters,
 } from "@/api/endpoints";
 import type {
@@ -1002,3 +1003,14 @@ export const useMigrateMemoryToKnowledge = () => {
   const invalidate = useInvalidateKnowledge();
   return useMutation({ mutationFn: knowledgeApi.migrateMemory, onSuccess: invalidate });
 };
+
+/** Shared single-flight query for local wake-word engine status (avoids duplicate mount bursts). */
+export const useWakeWordStatus = (enabled = true) =>
+  useQuery({
+    queryKey: ["voice", "wake-word-status"],
+    queryFn: voiceApi.wakeWordStatus,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+    retry: 0,
+    enabled,
+  });

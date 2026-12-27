@@ -3,6 +3,7 @@ import { Outlet, useLocation, useNavigate } from "react-router-dom";
 import { IrisTopHUD } from "@/components/layout/IrisTopHUD";
 import { IrisBottomHUD } from "@/components/layout/IrisBottomHUD";
 import { PersistentIrisSphere } from "@/components/layout/PersistentIrisSphere";
+import { AuthUnlockModal } from "@/components/layout/AuthUnlockModal";
 import { AgyDrawer } from "@/features/agy/AgyDrawer";
 import { useFocusSessions } from "@/hooks/queries";
 import { useIrisEvents } from "@/hooks/useIrisEvents";
@@ -172,6 +173,7 @@ export function AppShell() {
           <AskIrisConsole />
         </Suspense>
         <AgyDrawer />
+        <AuthUnlockModal />
       </div>
     </VoiceSessionProvider>
   );

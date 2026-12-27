@@ -132,7 +132,7 @@ export function ProductivityHomePage() {
   const habitsToday = (habits.data ?? []).filter((h) => h.active && h.scheduled_today);
   const habitsDone = habitsToday.filter((h) => h.done_today).length;
   const habitsTotal = habitsToday.length;
-  const routinePct = habitsTotal > 0 ? Math.round((habitsDone / habitsTotal) * 100) : 100;
+  const routinePct = habitsTotal > 0 ? Math.round((habitsDone / habitsTotal) * 100) : 0;
 
   const pendingApprovals = approvalsQuery.data ?? [];
   const coworkerList = (coworkersQuery.data ?? []).filter(
@@ -329,6 +329,15 @@ export function ProductivityHomePage() {
                   <StopCircle size={14} />
                   <span>End Focus Session</span>
                 </button>
+              ) : rec?.decision_type?.toUpperCase() === "WAIT" ? (
+                <button
+                  type="button"
+                  onClick={() => openLens("horizon", "projects")}
+                  className="w-full inline-flex items-center justify-center gap-2 rounded-xl border border-ops-line-bright bg-ops-raised text-ink py-2 px-3 text-xs font-semibold hover:bg-ops-raised/80 shadow-2xs cursor-pointer transition"
+                >
+                  <ArrowRight size={13} />
+                  <span>Review Goals</span>
+                </button>
               ) : (
                 <button
                   type="button"
@@ -458,7 +467,9 @@ export function ProductivityHomePage() {
                 <div>
                   <h3 className="text-base font-bold text-ink">Daily Routines</h3>
                   <p className="text-[11px] text-ink-faint">
-                    {habitsDone} of {habitsTotal} completed ({routinePct}%)
+                    {habitsTotal === 0
+                      ? "0 of 0 scheduled"
+                      : `${habitsDone} of ${habitsTotal} completed (${routinePct}%)`}
                   </p>
                 </div>
               </div>

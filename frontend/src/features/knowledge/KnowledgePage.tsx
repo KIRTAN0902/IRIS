@@ -1118,7 +1118,7 @@ export function KnowledgePage() {
             <div>
               <h1 className="text-2xl font-bold tracking-tight text-ink">Knowledge Vault</h1>
               <p className="mt-0.5 text-xs text-ink-dim">
-                Authoritative Supabase PostgreSQL & pgvector graph, synced with private cloud vault.
+                Local-first SQLite Brain v2 knowledge graph (FTS5 + sqlite-vec).
               </p>
             </div>
           </div>

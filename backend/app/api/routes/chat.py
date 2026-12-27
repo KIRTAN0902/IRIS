@@ -115,6 +115,46 @@ def get_conversation(
     )
 
 
+_GENERIC_CONV_TITLES = frozenset({"", "conversation", "new conversation", "voice conversation"})
+
+
+def _build_conversation_title(prompt: str, max_chars: int = 52) -> str:
+    """Build a crisp, egress-scrubbed conversation title from the first user prompt."""
+    from app.core.egress_safety import egress_redact
+
+    raw = str(egress_redact(prompt or "")).strip()
+    raw = " ".join(raw.split())
+    if not raw:
+        return "Conversation"
+    if len(raw) > max_chars:
+        cut = raw[: max(1, max_chars - 1)].rsplit(" ", 1)[0].rstrip(" ,;:-")
+        raw = f"{cut}…" if cut else f"{raw[: max_chars - 1]}…"
+    return raw[0].upper() + raw[1:] if len(raw) > 1 else raw.upper()
+
+
+def _maybe_auto_title_conversation(
+    db: Session,
+    *,
+    user_id: int,
+    conversation_id: int,
+    prompt: str,
+) -> None:
+    """Auto-title a new conversation whose title is still blank or generic."""
+    conv = (
+        db.query(AIConversation)
+        .filter(AIConversation.id == conversation_id, AIConversation.user_id == user_id)
+        .first()
+    )
+    if conv is None:
+        return
+    if (conv.title or "").strip().lower() not in _GENERIC_CONV_TITLES:
+        return
+    new_title = _build_conversation_title(prompt)
+    if new_title and new_title.lower() not in _GENERIC_CONV_TITLES:
+        conv.title = new_title
+        db.commit()
+
+
 @router.post("/conversations/{conversation_id}/messages", response_model=ChatMessageOut)
 async def send_message(
     conversation_id: int,
@@ -190,6 +230,12 @@ async def send_message(
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         finally:
             images_to_process.clear()
+        _maybe_auto_title_conversation(
+            db,
+            user_id=user.id,
+            conversation_id=conversation_id,
+            prompt=prompt,
+        )
         from app.services.event_bus import emit_state_changed
         from app.services.live_session_registry import live_session_registry
 
@@ -235,6 +281,10 @@ async def send_message(
             },
         )
         conv.updated_at = utcnow()
+        if (conv.title or "").strip().lower() in _GENERIC_CONV_TITLES:
+            new_title = _build_conversation_title(payload.content.strip())
+            if new_title and new_title.lower() not in _GENERIC_CONV_TITLES:
+                conv.title = new_title
         db.add(u_msg)
         db.add(a_msg)
         db.commit()
@@ -272,6 +322,12 @@ async def send_message(
         conversation_id=conversation_id,
         voice=payload.voice,
         defer_memory=payload.defer_memory,
+    )
+    _maybe_auto_title_conversation(
+        db,
+        user_id=user.id,
+        conversation_id=conversation_id,
+        prompt=payload.content,
     )
     from app.services.event_bus import emit_state_changed
     from app.services.live_session_registry import live_session_registry

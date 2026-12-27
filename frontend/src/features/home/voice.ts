@@ -360,20 +360,6 @@ export function useVoiceConversation(
   useEffect(() => {
     const handleUnload = () => {
       end();
-      // In a standard local browser tab (not Electron iris://), signal ephemeral backend shutdown
-      if (
-        typeof window !== "undefined" &&
-        typeof navigator !== "undefined" &&
-        typeof navigator.sendBeacon === "function" &&
-        !window.location.protocol.startsWith("iris") &&
-        (window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost")
-      ) {
-        try {
-          navigator.sendBeacon("http://127.0.0.1:8000/api/system/shutdown");
-        } catch {
-          /* ignore unload beacon errors */
-        }
-      }
     };
     window.addEventListener("pagehide", handleUnload);
     window.addEventListener("beforeunload", handleUnload);

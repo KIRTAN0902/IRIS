@@ -59,6 +59,7 @@ class PairingCodeRequest(BaseModel):
     device_name: str = "Mobile Companion"
     device_id: str | None = None
     device_type: str = "phone_mobile"
+    force_new: bool = False
 
 
 class PairingVerifyRequest(BaseModel):
@@ -117,12 +118,49 @@ def create_pairing_code(
     db: Session = Depends(get_db),
     user: User = Depends(current_user),
 ):
-    """Generates a secure 6-digit numeric PIN code for one-time pairing."""
+    """Generates a secure 6-digit numeric PIN code for one-time pairing (idempotent while active)."""
+    from app.models.mesh_pairing import MeshPairing
+
+    now = datetime.now(UTC)
+    if not req.force_new:
+        existing_pending = (
+            db.query(MeshPairing)
+            .filter(
+                MeshPairing.user_id == user.id,
+                MeshPairing.is_active == False,  # noqa: E712
+            )
+            .first()
+        )
+        if existing_pending and existing_pending.pairing_code and existing_pending.pairing_code_expires_at:
+            exp = existing_pending.pairing_code_expires_at
+            exp_utc = exp.replace(tzinfo=UTC) if exp.tzinfo is None else exp.astimezone(UTC)
+            if exp_utc > now:
+                return {
+                    "pairing_code": existing_pending.pairing_code,
+                    "token": existing_pending.pairing_token,
+                    "expires_at": exp_utc.isoformat(),
+                    "device_id": existing_pending.device_id,
+                }
+
+    # Avoid UNIQUE(device_id) 409 conflict if the requested device_id is already an active paired row
+    safe_device_id = req.device_id
+    if safe_device_id:
+        active_collision = (
+            db.query(MeshPairing)
+            .filter(
+                MeshPairing.device_id == safe_device_id,
+                MeshPairing.is_active == True,  # noqa: E712
+            )
+            .first()
+        )
+        if active_collision is not None:
+            safe_device_id = None
+
     invite = mrs.generate_pairing_invite(
         db=db,
         user_id=user.id,
         device_name=req.device_name,
-        device_id=req.device_id,
+        device_id=safe_device_id,
         device_type=req.device_type,
         expires_minutes=15,
     )
