@@ -5,13 +5,17 @@ a local `.env` file). Nothing here is ever hard-coded elsewhere in the app.
 """
 
 import json
+import os
+import secrets
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from pydantic import PrivateAttr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
+LOCAL_TOKEN_FILE = BASE_DIR / ".iris_local_token"
 
 
 class Settings(BaseSettings):
@@ -32,8 +36,15 @@ class Settings(BaseSettings):
     database_url: str = "sqlite:///./iris.db"
 
     # --- Security & Network ---
-    secret_key: str = "change-me-in-production"
+    secret_key: str | None = None
+    iris_api_token: str | None = None
     cors_origins: list[str] = []
+    allowed_extension_ids: str = ""
+    allowed_hosts: str = ""
+    iris_local_vision_model: str | None = None
+    ollama_base_url: str = "http://127.0.0.1:11434"
+
+    _cached_local_token: str | None = PrivateAttr(default=None)
 
     # --- AI ---
     # Which backend serves the model. Any OpenAI-compatible endpoint works:
@@ -172,7 +183,7 @@ class Settings(BaseSettings):
 
     # --- Remote Coding Companion ---
     remote_companion_url: str = "https://irisforgecode.dpdns.org"
-    iris_companion_secret: str = "iris_colab_secret_2026"
+    iris_companion_secret: str | None = None
 
     # --- Wave 3A: Autonomy Daemon (Backup, Sleep Consolidation, Proactive Briefings) ---
     enable_autonomy_daemon: bool = True
@@ -211,6 +222,84 @@ class Settings(BaseSettings):
     # Optional pgvector. The service checks availability at runtime; it never
     # assumes the extension exists.
     knowledge_pgvector_enabled: bool = True
+
+    @model_validator(mode="after")
+    def _validate_runtime_security(self) -> "Settings":
+        in_test = bool(os.getenv("PYTEST_CURRENT_TEST") or os.getenv("TESTING") == "1")
+        if not self.is_development and not in_test:
+            self.validate_security_posture(strict=True)
+        return self
+
+    def validate_security_posture(self, *, strict: bool = False) -> None:
+        """Fail closed when required secrets are missing outside development."""
+        if not self.is_development or strict:
+            missing: list[str] = []
+            if not (self.secret_key and self.secret_key.strip()):
+                missing.append("SECRET_KEY")
+            if not (self.iris_api_token and self.iris_api_token.strip()):
+                missing.append("IRIS_API_TOKEN")
+            if missing:
+                raise RuntimeError(
+                    f"Missing required security configuration for environment={self.environment!r}: "
+                    f"{', '.join(missing)} must be set."
+                )
+
+    def _load_or_create_local_token(self, token_path: Path | None = None) -> str:
+        """Load or auto-provision a random local development token on disk."""
+        if self._cached_local_token:
+            return self._cached_local_token
+        path = token_path or LOCAL_TOKEN_FILE
+        try:
+            if path.exists():
+                existing = path.read_text(encoding="utf-8").strip()
+                if len(existing) >= 16:
+                    self._cached_local_token = existing
+                    return existing
+        except OSError:
+            pass
+
+        generated = secrets.token_urlsafe(32)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(generated + "\n", encoding="utf-8")
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+        except OSError:
+            pass
+        self._cached_local_token = generated
+        return generated
+
+    def get_effective_api_token(self) -> str | None:
+        """Return configured owner API token, or auto-provisioned local dev token."""
+        if self.iris_api_token and self.iris_api_token.strip():
+            return self.iris_api_token.strip()
+        if self.is_development:
+            return self._load_or_create_local_token()
+        return None
+
+    def get_effective_secret_key(self) -> str | None:
+        """Return configured signing secret key, or local dev fallback derived from local token."""
+        if self.secret_key and self.secret_key.strip():
+            return self.secret_key.strip()
+        if self.is_development:
+            return self._load_or_create_local_token()
+        return None
+
+    @property
+    def parsed_allowed_extension_ids(self) -> list[str]:
+        raw = (self.allowed_extension_ids or "").strip()
+        if not raw:
+            return []
+        return [item.strip() for item in raw.split(",") if item.strip()]
+
+    @property
+    def parsed_allowed_hosts(self) -> list[str]:
+        raw = (self.allowed_hosts or "").strip()
+        if not raw:
+            return []
+        return [item.strip().lower() for item in raw.split(",") if item.strip()]
 
     @property
     def is_development(self) -> bool:

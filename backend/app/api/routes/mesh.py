@@ -401,19 +401,34 @@ async def mesh_websocket_endpoint(
     token: str | None = Query(None, description="Optional pairing token"),
 ):
     """Real-time bi-directional WebSocket gateway between phone and laptop."""
-    # Mesh may still connect for non-coding device features without a token,
-    # but coding-agent control requires an authenticated paired device.
+    from app.core.security import parse_ws_auth_subprotocol, verify_owner_token
+
+    negotiated_subprotocol, ws_token = parse_ws_auth_subprotocol(websocket)
+    owner_authenticated = bool(ws_token and verify_owner_token(ws_token))
+
     paired_user_id = None
-    if token:
+    pairing_token = token or (ws_token if not owner_authenticated else None)
+    if pairing_token:
         from app.core.database import SessionLocal
         auth_db = SessionLocal()
         try:
-            pairing = mrs.authenticate_device(auth_db, token)
+            pairing = mrs.authenticate_device(auth_db, pairing_token)
             if pairing and pairing.device_id == device_id:
                 paired_user_id = pairing.user_id
         finally:
             auth_db.close()
-    await ms.hub.connect(device_id=device_id, device_type=device_type, name=name, websocket=websocket)
+
+    if not owner_authenticated and paired_user_id is None:
+        await websocket.close(code=4401)
+        return
+
+    await ms.hub.connect(
+        device_id=device_id,
+        device_type=device_type,
+        name=name,
+        websocket=websocket,
+        subprotocol=negotiated_subprotocol if owner_authenticated else None,
+    )
 
     try:
         while True:

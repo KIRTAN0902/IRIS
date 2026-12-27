@@ -127,6 +127,19 @@ class ScreenPerceptionService:
         # 1. Resolve Target Device
         resolved_device = self._resolve_target_device(target_device_hint, client_ws)
 
+        # 1b. Sensitive Window Vision Guard on Windows before cloud vision egress
+        from app.computer.native_ops import NativeOps
+        from app.computer.security import (
+            SENSITIVE_VISION_REFUSAL,
+            analyze_image_with_local_ollama,
+            check_sensitive_window,
+        )
+
+        active_win = NativeOps.get_active_window() if resolved_device == DeviceType.WINDOWS_LAPTOP else {}
+        win_title = str(active_win.get("title") or "") if isinstance(active_win, dict) else ""
+        proc_name = str(active_win.get("process_name") or "") if isinstance(active_win, dict) else ""
+        is_sensitive, sensitive_reason = check_sensitive_window(win_title, proc_name)
+
         # 2. Capture Screen Hardware Buffer
         capture_success, raw_bytes, mime, width, height, err_msg = await self._perform_capture(
             device_type=resolved_device,
@@ -141,8 +154,26 @@ class ScreenPerceptionService:
             logger.warning("Screen capture failed on %s: %s", resolved_device.value, error_reason)
             return False, error_reason, None
 
-        # 3. Analyze Ephemeral Image via VisionService (Zero Image Storage Guarantee)
         user_prompt = question.strip() or "Describe what is currently visible on the screen, active windows, code, errors, or forms in detail."
+
+        if is_sensitive:
+            logger.warning(
+                "Sensitive window detected in ScreenPerceptionService (reason=%s); blocking cloud upload.",
+                sensitive_reason,
+            )
+            local_text = await asyncio.to_thread(analyze_image_with_local_ollama, raw_bytes, user_prompt)
+            if local_text:
+                local_res = VisionExtractionResult(
+                    summary=local_text,
+                    extracted_text_or_code="",
+                    detected_domain="OPERATOR",
+                    provider="ollama_local",
+                    model="local_vision",
+                )
+                return True, local_text, local_res
+            return False, SENSITIVE_VISION_REFUSAL, None
+
+        # 3. Analyze Ephemeral Image via VisionService (Zero Image Storage Guarantee)
         try:
             vision_result = await vision_service.analyze_ephemeral_images(
                 images=[(raw_bytes, mime)],

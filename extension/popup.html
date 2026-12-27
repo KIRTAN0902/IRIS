@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>IRIS Context Bridge</title>
+    <style>
+      body { font-family: system-ui, sans-serif; width: 280px; margin: 12px; background: #0f1115; color: #e6e8ec; }
+      h1 { font-size: 13px; margin: 0 0 8px; }
+      label { display: block; font-size: 11px; color: #9ca3af; margin-bottom: 4px; }
+      input { width: 100%; box-sizing: border-box; padding: 6px 8px; border-radius: 6px; border: 1px solid #303642; background: #181c24; color: #f3f4f6; font-size: 12px; }
+      button { margin-top: 8px; width: 100%; padding: 6px 10px; border: 0; border-radius: 6px; background: #2563eb; color: #fff; font-weight: 600; cursor: pointer; font-size: 12px; }
+      #status { margin-top: 6px; font-size: 11px; color: #93c5fd; min-height: 14px; }
+    </style>
+  </head>
+  <body>
+    <h1>IRIS Context Bridge</h1>
+    <label for="token">IRIS API Token (from backend/.iris_local_token or .env)</label>
+    <input id="token" type="password" placeholder="Paste IRIS API token" autocomplete="off" />
+    <button id="save" type="button">Save Token</button>
+    <div id="status"></div>
+    <script src="popup.js"></script>
+  </body>
+</html>

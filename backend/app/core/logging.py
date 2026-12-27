@@ -20,6 +20,7 @@ class RequestContextFilter(logging.Filter):
         return True
 
 from app.core.config import settings
+from app.core.egress_safety import EgressSecretLogFilter
 
 
 def setup_logging() -> None:
@@ -33,6 +34,7 @@ def setup_logging() -> None:
         )
     )
     handler.addFilter(RequestContextFilter())
+    handler.addFilter(EgressSecretLogFilter())
 
     root = logging.getLogger()
     root.setLevel(level)

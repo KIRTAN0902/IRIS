@@ -165,7 +165,10 @@ async def stream_session(websocket: WebSocket, session_key: str) -> None:
         return
     finally:
         db.close()
-    await websocket.accept()
+    from app.core.security import accept_authenticated_websocket
+
+    if not await accept_authenticated_websocket(websocket):
+        return
     await websocket.send_json(
         {
             "type": "session",

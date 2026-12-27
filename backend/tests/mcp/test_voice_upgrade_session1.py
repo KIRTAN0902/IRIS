@@ -113,7 +113,8 @@ def test_v01_upstream_quota_error_not_swallowed_and_emits_voice_status(tmp_path)
             patch("app.core.database.SessionLocal", SessionLocal),
             TestClient(app) as client,
         ):
-            with client.websocket_connect("/api/voice/live") as ws:
+            from app.core.config import settings as _s
+            with client.websocket_connect("/api/voice/live", subprotocols=["iris-auth", _s.get_effective_api_token()]) as ws:
                 ready = ws.receive_json()
                 assert ready["type"] == "ready"
                 msgs = []
@@ -152,7 +153,8 @@ def test_v12_handshake_429_skips_gemini_38_failover(tmp_path):
             patch("app.core.database.SessionLocal", SessionLocal),
             TestClient(app) as client,
         ):
-            with client.websocket_connect("/api/voice/live") as ws:
+            from app.core.config import settings as _s
+            with client.websocket_connect("/api/voice/live", subprotocols=["iris-auth", _s.get_effective_api_token()]) as ws:
                 ev = ws.receive_json()
                 assert ev["type"] == "voice_status"
                 assert ev["status"] == "rate_limited"
@@ -342,7 +344,8 @@ def test_v08_v10_session_resumption_go_away_tpm_warning_and_chat_mirror(tmp_path
             patch("app.core.database.SessionLocal", SessionLocal),
             TestClient(app) as client,
         ):
-            with client.websocket_connect("/api/voice/live") as ws:
+            from app.core.config import settings as _s
+            with client.websocket_connect("/api/voice/live", subprotocols=["iris-auth", _s.get_effective_api_token()]) as ws:
                 received = []
                 for _ in range(11):
                     received.append(ws.receive_json())

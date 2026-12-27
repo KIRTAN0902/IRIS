@@ -74,8 +74,15 @@ class MeshHub:
         self.latest_clipboard_updated_at: datetime | None = None
         self.latest_handoff_state: dict[str, Any] = {}
 
-    async def connect(self, device_id: str, device_type: str, name: str, websocket: WebSocket) -> None:
-        await websocket.accept()
+    async def connect(
+        self,
+        device_id: str,
+        device_type: str,
+        name: str,
+        websocket: WebSocket,
+        subprotocol: str | None = None,
+    ) -> None:
+        await websocket.accept(subprotocol=subprotocol)
         self.active_connections[device_id] = websocket
         self.devices[device_id] = DeviceInfo(
             device_id=device_id,

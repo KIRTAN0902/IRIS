@@ -412,6 +412,14 @@ class GuiOps:
             return {"success": False, "error": "Workstation is locked; keyboard input blocked."}
         if session_manager.is_kill_switch_engaged:
             raise KillSwitchTriggeredError("Typing aborted: Emergency kill-switch engaged.")
+
+        # Non-overridable password-field refusal before synthesizing any keystrokes.
+        from app.computer.screen_perception import ScreenPerception
+        from app.computer.security import assert_not_password_field
+
+        focused = ScreenPerception.get_focused_uia_element()
+        assert_not_password_field(focused, operation="type into")
+
         if not text:
             if press_enter:
                 GuiOps.press_key("enter")

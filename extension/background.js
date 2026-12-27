@@ -6,6 +6,16 @@
 
 const IRIS_BASE = "http://127.0.0.1:8000/api/brain";
 const QUEUE_KEY = "iris_offline_queue";
+const TOKEN_KEY = "iris_api_token";
+
+async function getApiToken() {
+  try {
+    const data = await chrome.storage.local.get(TOKEN_KEY);
+    return typeof data[TOKEN_KEY] === "string" ? data[TOKEN_KEY].trim() : "";
+  } catch {
+    return "";
+  }
+}
 
 async function getQueue() {
   const data = await chrome.storage.local.get(QUEUE_KEY);
@@ -20,10 +30,13 @@ async function fetchJson(path, options = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8000);
   try {
+    const token = await getApiToken();
+    const authHeaders = token ? { Authorization: `Bearer ${token}` } : {};
     const resp = await fetch(`${IRIS_BASE}${path}`, {
       ...options,
       headers: {
         "Content-Type": "application/json",
+        ...authHeaders,
         ...(options.headers || {}),
       },
       signal: controller.signal,

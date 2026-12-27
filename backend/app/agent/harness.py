@@ -51,6 +51,7 @@ from app.ai.provider import (
 )
 from app.ai.structured import compact_schema
 from app.core.config import settings
+from app.core.egress_safety import egress_redact
 from app.core.logging import get_logger
 from app.models.user import User
 
@@ -286,7 +287,17 @@ class AgentHarness:
                 messages.append(ChatMessage(role="user", content=_LAST_STEP_NUDGE))
 
             progress_before = state.progress
-            result = await provider.chat(messages, tools=None if last_step and step > 0 else tools)
+            safe_messages = [
+                ChatMessage(
+                    role=m.role,
+                    content=egress_redact(m.content) if isinstance(m.content, str) else m.content,
+                    tool_calls=m.tool_calls,
+                    tool_call_id=m.tool_call_id,
+                    images=m.images,
+                )
+                for m in messages
+            ]
+            result = await provider.chat(safe_messages, tools=None if last_step and step > 0 else tools)
             state.steps += 1
             if result.reasoning:
                 state.reasoning.append(result.reasoning)
@@ -422,7 +433,9 @@ class AgentHarness:
             step_prompt = f"{prompt}\n\n{_LAST_STEP_NUDGE}" if last_step and step > 0 else prompt
             progress_before = state.progress
             response = await provider.generate_structured(
-                system=system, prompt=step_prompt, schema=AgentResponseSchema
+                system=egress_redact(system),
+                prompt=egress_redact(step_prompt),
+                schema=AgentResponseSchema,
             )
             state.steps += 1
             if response.thought:
@@ -601,9 +614,17 @@ class AgentHarness:
         if not state.messages:
             return None
         try:
-            result = await provider.chat(
-                [*state.messages, ChatMessage(role="user", content=_LAST_STEP_NUDGE)], tools=None
-            )
+            recovery_messages = [
+                ChatMessage(
+                    role=m.role,
+                    content=egress_redact(m.content) if isinstance(m.content, str) else m.content,
+                    tool_calls=m.tool_calls,
+                    tool_call_id=m.tool_call_id,
+                    images=m.images,
+                )
+                for m in [*state.messages, ChatMessage(role="user", content=_LAST_STEP_NUDGE)]
+            ]
+            result = await provider.chat(recovery_messages, tools=None)
         except Exception as exc:  # noqa: BLE001 -- fall back to the salvage summary
             logger.warning("Recovery reply failed too: %s", exc)
             return None

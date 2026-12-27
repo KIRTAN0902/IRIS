@@ -78,7 +78,8 @@ def test_smart_on_turn_vision_sends_ram_jpeg_before_audio_stream_end_and_skips_d
         patch("app.computer.screen_perception.capture_live_frame_jpeg", side_effect=fake_capture),
         TestClient(app) as client,
     ):
-        with client.websocket_connect("/api/voice/live") as ws:
+        from app.core.config import settings as _s
+        with client.websocket_connect("/api/voice/live", subprotocols=["iris-auth", _s.get_effective_api_token()]) as ws:
             ready = ws.receive_json()
             assert ready["type"] == "ready"
 
@@ -129,7 +130,8 @@ def test_set_screen_watch_starts_and_stops_cleanly_on_disconnect():
         patch("app.computer.screen_perception.capture_live_frame_jpeg", side_effect=fake_capture),
         TestClient(app) as client,
     ):
-        with client.websocket_connect("/api/voice/live") as ws:
+        from app.core.config import settings as _s
+        with client.websocket_connect("/api/voice/live", subprotocols=["iris-auth", _s.get_effective_api_token()]) as ws:
             ready = ws.receive_json()
             assert ready["type"] == "ready"
             # Wait briefly for tool calls to fire and watch loop to capture at least 1 frame

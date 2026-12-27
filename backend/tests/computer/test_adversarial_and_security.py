@@ -60,15 +60,18 @@ def get_err_msg(resp) -> str:
 # ==============================================================================
 
 
-def test_unauthenticated_session_activation_rejected(client):
+def test_unauthenticated_session_activation_rejected(unauthenticated_client):
     """Verify that unauthenticated local requests cannot activate a computer control session."""
-    # 1. No token provided
-    resp = client.post("/api/computer/session/start", json={"reason": "Unauthorized start"})
+    from app.core.security import SESSION_COOKIE_NAME, create_session_token
+
+    unauthenticated_client.cookies.set(SESSION_COOKIE_NAME, create_session_token())
+    # 1. No device token provided
+    resp = unauthenticated_client.post("/api/computer/session/start", json={"reason": "Unauthorized start"})
     assert resp.status_code == status.HTTP_401_UNAUTHORIZED
     assert "Missing device authentication token" in get_err_msg(resp)
 
     # 2. Bogus token provided
-    resp_bogus = client.post(
+    resp_bogus = unauthenticated_client.post(
         "/api/computer/session/start",
         json={"reason": "Bogus token"},
         headers={"X-Computer-Auth-Token": "bogus_untrusted_token"},
@@ -77,10 +80,13 @@ def test_unauthenticated_session_activation_rejected(client):
     assert "Invalid or untrusted device token" in get_err_msg(resp_bogus)
 
 
-def test_localhost_origin_alone_is_not_authentication(client):
+def test_localhost_origin_alone_is_not_authentication(unauthenticated_client):
     """Verify that localhost Origin header is not treated as authentication."""
+    from app.core.security import SESSION_COOKIE_NAME, create_session_token
+
+    unauthenticated_client.cookies.set(SESSION_COOKIE_NAME, create_session_token())
     headers = {"Origin": "http://localhost:5173"}
-    resp = client.post("/api/computer/session/start", json={"reason": "Origin without auth"}, headers=headers)
+    resp = unauthenticated_client.post("/api/computer/session/start", json={"reason": "Origin without auth"}, headers=headers)
     assert resp.status_code == status.HTTP_401_UNAUTHORIZED
     assert "Missing device authentication token" in get_err_msg(resp)
 
@@ -107,8 +113,12 @@ def test_telemetry_status_does_not_leak_session_token(client):
     assert resp.json()["session"]["session_token"] is None
 
 
-def test_mandatory_session_token_enforced_across_all_privileged_endpoints(client):
+def test_mandatory_session_token_enforced_across_all_privileged_endpoints(unauthenticated_client):
     """Verify that all privileged endpoints reject requests lacking X-Computer-Session-Token."""
+    from app.core.security import SESSION_COOKIE_NAME, create_session_token
+
+    unauthenticated_client.cookies.set(SESSION_COOKIE_NAME, create_session_token())
+    client = unauthenticated_client
     session_manager.activate_session(reason="Token gate test")
 
     # 1. POST /action

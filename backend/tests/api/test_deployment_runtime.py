@@ -44,8 +44,10 @@ def test_vercel_lifespan_skips_process_local_startup(monkeypatch, db):
     def forbidden_database_session():
         raise AssertionError("Vercel lifespan must not perform startup database recovery")
 
+    from app.core.config import settings
+
     monkeypatch.setattr(database, "SessionLocal", forbidden_database_session)
-    with TestClient(app) as client:
+    with TestClient(app, headers={"Authorization": f"Bearer {settings.get_effective_api_token()}"}) as client:
         response = client.get("/health")
         rejected = client.get("/api/tasks")
 

@@ -493,6 +493,10 @@ class BrowserOperator:
 
     def type_into(self, selector_or_label: str, text: str, submit: bool = False, mode: str = "background") -> dict[str, Any]:
         """Set text into a matching input/textarea by CSS selector, aria-label, placeholder, or name."""
+        from app.computer.security import SecurityPolicyError, assert_not_password_field
+
+        assert_not_password_field(selector=selector_or_label or "", operation="type into")
+
         sess, err = self._get_or_start(mode)
         if not sess:
             return {"success": False, "error": err}
@@ -519,6 +523,22 @@ class BrowserOperator:
         }}) || inputs.find((i) => i.type === 'search' || i.type === 'text');
     }}
     if (!el) return {{ ok: false, error: 'Input element not found: ' + q }};
+    const elType = String(el.type || '').toLowerCase();
+    const ac = String(el.getAttribute('autocomplete') || '').toLowerCase();
+    const sensitiveAc = ['current-password', 'new-password', 'one-time-code', 'cc-number', 'cc-csc'];
+    const metaText = [
+        el.getAttribute('aria-label') || '',
+        el.getAttribute('placeholder') || '',
+        el.getAttribute('name') || '',
+        el.id || '',
+    ].join(' ').toLowerCase();
+    if (
+        elType === 'password' ||
+        sensitiveAc.includes(ac) ||
+        /\\b(password|passwd|passcode|pin|mpin|otp|cvv|cvc|secret)\\b/i.test(metaText)
+    ) {{
+        return {{ ok: false, security_blocked: true, error: 'Security policy refusal: cannot type into password or credential field.' }};
+    }}
     el.focus();
     if (el.isContentEditable) {{
         el.textContent = v;
@@ -537,6 +557,8 @@ class BrowserOperator:
 """
         try:
             res = sess.eval_js(js) or {}
+            if res.get("security_blocked"):
+                raise SecurityPolicyError(res.get("error") or "Refused to type into password or credential field.")
             if not res.get("ok"):
                 return {"success": False, "error": res.get("error", "Input failed")}
             if submit:
@@ -547,6 +569,8 @@ class BrowserOperator:
                 "typed_value": res.get("value"),
                 "submitted": submit,
             }
+        except SecurityPolicyError:
+            raise
         except Exception as exc:
             return {"success": False, "error": f"Browser type failed: {exc}"}
 

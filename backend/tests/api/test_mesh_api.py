@@ -139,8 +139,10 @@ def test_list_devices(client: TestClient):
 
 def test_mesh_websocket_lifecycle(client: TestClient):
     import time
+    from app.core.config import settings as _s
     with client.websocket_connect(
-        "/api/mesh/ws?device_id=phone_test_1&device_type=phone_mobile&name=TesterPhone"
+        "/api/mesh/ws?device_id=phone_test_1&device_type=phone_mobile&name=TesterPhone",
+        subprotocols=["iris-auth", _s.get_effective_api_token()],
     ) as websocket:
         # 1. Device registered in hub
         assert "phone_test_1" in ms.hub.devices

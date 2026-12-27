@@ -395,30 +395,34 @@ try {{
                 $name = [string]$c.Name
                 $aid = [string]$c.AutomationId
                 $ctype = [string]$c.ControlType.ProgrammaticName
+                $isPwd = [bool]$c.IsPassword
+                $isSensitiveName = ($name -match '(?i)\b(password|passcode|pin|otp|cvv|secret)\b') -or ($aid -match '(?i)\b(password|passcode|pin|otp|cvv|secret)\b')
                 $rect = $c.BoundingRectangle
                 if ($rect.IsEmpty -or [double]::IsNaN($rect.Left) -or [double]::IsInfinity($rect.Left) -or [double]::IsNaN($rect.Width) -or [double]::IsInfinity($rect.Width) -or $rect.Width -le 0 -or $rect.Height -le 0) {{ continue }}
                 $val = ""
-                try {{
-                    $tp = $el.GetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern)
-                    if ($tp) {{
-                        $t = [string]$tp.DocumentRange.GetText(4000)
-                        if ($t) {{
-                            $val = $t
-                            $texts.Add($t)
-                        }}
-                    }}
-                }} catch {{}}
-                if (-not $val) {{
+                if (-not $isPwd -and -not $isSensitiveName) {{
                     try {{
-                        $vp = $el.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
-                        if ($vp) {{
-                            $v = [string]$vp.Current.Value
-                            if ($v) {{
-                                $val = $v
-                                $texts.Add($v)
+                        $tp = $el.GetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern)
+                        if ($tp) {{
+                            $t = [string]$tp.DocumentRange.GetText(4000)
+                            if ($t) {{
+                                $val = $t
+                                $texts.Add($t)
                             }}
                         }}
                     }} catch {{}}
+                    if (-not $val) {{
+                        try {{
+                            $vp = $el.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+                            if ($vp) {{
+                                $v = [string]$vp.Current.Value
+                                if ($v) {{
+                                    $val = $v
+                                    $texts.Add($v)
+                                }}
+                            }}
+                        }} catch {{}}
+                    }}
                 }}
                 $q = '{q_filter}'
                 if ($q -and -not ($name.ToLower().Contains($q) -or $aid.ToLower().Contains($q) -or $val.ToLower().Contains($q) -or $ctype.ToLower().Contains($q))) {{
@@ -432,6 +436,7 @@ try {{
                     automation_id = $aid
                     control_type = $ctype
                     is_enabled = [bool]$c.IsEnabled
+                    is_password = $isPwd
                     value = $val
                     rect = @{{
                         left = [int]$rect.Left
@@ -474,6 +479,39 @@ try {{
         except Exception as exc:
             logger.debug("inspect_ui_tree failed: %s", exc)
             return {"success": False, "hwnd": hwnd, "elements": [], "error": str(exc)}
+
+    @staticmethod
+    def get_focused_uia_element() -> dict[str, Any] | None:
+        """Inspect currently focused Windows UIA element metadata (including IsPassword)."""
+        if os.name != "nt" or is_desktop_locked():
+            return None
+        ps_script = """
+$OutputEncoding = [Console]::OutputEncoding = [Text.Encoding]::UTF8
+Add-Type -AssemblyName UIAutomationClient -ErrorAction SilentlyContinue
+Add-Type -AssemblyName UIAutomationTypes -ErrorAction SilentlyContinue
+try {
+    $el = [System.Windows.Automation.AutomationElement]::FocusedElement
+    if ($el) {
+        $c = $el.Current
+        [pscustomobject]@{
+            name = [string]$c.Name
+            automation_id = [string]$c.AutomationId
+            control_type = [string]$c.ControlType.ProgrammaticName
+            is_password = [bool]$c.IsPassword
+        } | ConvertTo-Json -Compress
+    }
+} catch {}
+"""
+        import json
+
+        try:
+            _rc, out, _err = ScreenPerception._run_ps_encoded(ps_script, timeout=3.0)
+            if not out:
+                return None
+            data = json.loads(out)
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
 
     @staticmethod
     def extract_ocr_text(

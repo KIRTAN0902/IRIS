@@ -298,7 +298,8 @@ async def test_gemini_tts_sends_english_language_code(monkeypatch):
 
 def test_voice_live_websocket_disabled_rejects(client, monkeypatch):
     monkeypatch.setattr(voice, "is_live_enabled", lambda: False)
-    with client.websocket_connect("/api/voice/live") as ws:
+    from app.core.config import settings as _s
+    with client.websocket_connect("/api/voice/live", subprotocols=["iris-auth", _s.get_effective_api_token()]) as ws:
         msg = ws.receive_json()
         assert msg["type"] == "error"
         assert "not configured" in msg["message"]
@@ -573,7 +574,8 @@ def test_live_websocket_fails_over_from_gemini_4_live_to_3_8_and_forwards_intera
     )
     monkeypatch.setattr(voice, "get_genai_client", lambda: fake_client)
 
-    with client.websocket_connect("/api/voice/live?input_rate=16000") as ws:
+    from app.core.config import settings as _s
+    with client.websocket_connect("/api/voice/live?input_rate=16000", subprotocols=["iris-auth", _s.get_effective_api_token()]) as ws:
         ready = ws.receive_json()
         assert ready["type"] == "ready"
         assert ready["model"] == "gemini-3.8-live"

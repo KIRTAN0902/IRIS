@@ -13,6 +13,10 @@
     "48": "icons/icon48.png",
     "128": "icons/icon128.png"
   },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "IRIS Context Bridge"
+  },
   "background": {
     "service_worker": "background.js",
     "type": "module"

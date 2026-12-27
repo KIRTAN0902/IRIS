@@ -26,6 +26,10 @@ for _var in ("AI_MODEL", "AI_BASE_URL", "AI_API_KEY", "AI_CAPABILITIES", "AI_EXT
     os.environ[_var] = ""
 os.environ.setdefault("ENVIRONMENT", "development")
 os.environ.setdefault("DEFAULT_TIMEZONE", "Asia/Kolkata")
+os.environ["TESTING"] = "1"
+os.environ["SECRET_KEY"] = "test-only-signing-secret-key-0123456789abcdef"
+os.environ["IRIS_API_TOKEN"] = "test-only-owner-api-token-0123456789abcdef"
+TEST_API_TOKEN = os.environ["IRIS_API_TOKEN"]
 
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
@@ -58,7 +62,16 @@ def db() -> Session:
 
 @pytest.fixture()
 def client(db) -> TestClient:
-    """Test client; lifespan creates the default single user in the test DB."""
+    """Authenticated test client; lifespan creates the default single user in the test DB."""
+    from app.main import app
+
+    with TestClient(app, headers={"Authorization": f"Bearer {TEST_API_TOKEN}"}) as c:
+        yield c
+
+
+@pytest.fixture()
+def unauthenticated_client(db) -> TestClient:
+    """Unauthenticated test client for security tests."""
     from app.main import app
 
     with TestClient(app) as c:

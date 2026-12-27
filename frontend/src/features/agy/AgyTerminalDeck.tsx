@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { Lamp } from "@/components/ui/Panel";
+import { getSyncWsAuthProtocols, getWsAuthProtocols } from "@/api/client";
 import { voiceApi } from "@/api/endpoints";
 import {
   agyApi,
@@ -91,7 +92,11 @@ export function AgyTerminalDeck({
       return;
     }
     setOutput("");
-    const socket = new WebSocket(agyStreamUrl(currentKey));
+    const syncProtocols = getSyncWsAuthProtocols();
+    const socket = syncProtocols
+      ? new WebSocket(agyStreamUrl(currentKey), syncProtocols)
+      : new WebSocket(agyStreamUrl(currentKey));
+    void getWsAuthProtocols();
     socketRef.current = socket;
     socket.onopen = () => setConnected(true);
     socket.onclose = () => setConnected(false);

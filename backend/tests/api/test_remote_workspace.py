@@ -26,7 +26,8 @@ from remote_companion.main import (
 
 
 @pytest.fixture
-def companion_client():
+def companion_client(monkeypatch):
+    monkeypatch.setenv("IRIS_COMPANION_SECRET", "test-companion-secret-123")
     return TestClient(companion_app)
 
 
@@ -73,7 +74,7 @@ def test_companion_workspace_lifecycle_and_git_safety(companion_client, tmp_path
     """Test provisioning, checkpointing patch, restoring, committing, and protected branch push rejection."""
     import remote_companion.main as cm
     monkeypatch.setattr(cm, "WORKSPACES_ROOT", tmp_path / "workspaces")
-    auth_header = {"Authorization": "Bearer dev-secret-token"}
+    auth_header = {"Authorization": "Bearer test-companion-secret-123"}
 
     # 1. Setup a real local bare git repo to act as remote origin
     remote_origin = tmp_path / "origin.git"
@@ -236,20 +237,19 @@ def test_companion_readiness_probe(companion_client):
 
 
 def test_companion_production_secret_enforcement(companion_client, monkeypatch):
-    """Verify that insecure secrets fail closed when running in production."""
+    """Verify that missing/unconfigured secrets fail closed with 503."""
     import remote_companion.main as cm
 
-    monkeypatch.setattr(cm, "is_production_environment", lambda: True)
-    monkeypatch.setattr(cm, "COMPANION_SECRET", "dev-secret-token")
+    monkeypatch.delenv("IRIS_COMPANION_SECRET", raising=False)
+    monkeypatch.setattr(cm, "COMPANION_SECRET", None)
 
-    # In production with default secret, any authorized endpoint raises 500
     resp = companion_client.post(
         "/api/workspaces/provision",
         headers={"Authorization": "Bearer dev-secret-token"},
         json={"workspace_id": "ws-sec", "repo_url": "https://github.com/test/repo"},
     )
-    assert resp.status_code == 500
-    assert "Insecure companion secret" in resp.json()["detail"]
+    assert resp.status_code == 503
+    assert "not configured" in resp.json()["detail"].lower()
 
 
 def test_companion_concurrency_lock(companion_client, tmp_path: Path, monkeypatch):
@@ -263,7 +263,7 @@ def test_companion_concurrency_lock(companion_client, tmp_path: Path, monkeypatc
     ws_dir = tmp_path / "workspaces" / ws_id
     ws_dir.mkdir(parents=True, exist_ok=True)
 
-    auth_header = {"Authorization": "Bearer dev-secret-token"}
+    auth_header = {"Authorization": "Bearer test-companion-secret-123"}
 
     # Mock an active running process in the workspace
     dummy_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
@@ -291,7 +291,7 @@ def test_companion_git_pat_sanitized_from_disk(companion_client, tmp_path: Path,
     import remote_companion.main as cm
 
     monkeypatch.setattr(cm, "WORKSPACES_ROOT", tmp_path / "workspaces")
-    auth_header = {"Authorization": "Bearer dev-secret-token"}
+    auth_header = {"Authorization": "Bearer test-companion-secret-123"}
 
     # Create a bare repo
     bare_repo = tmp_path / "origin.git"
@@ -339,7 +339,7 @@ def test_companion_checkpoint_hash_and_dry_run_restore(companion_client, tmp_pat
     import remote_companion.main as cm
 
     monkeypatch.setattr(cm, "WORKSPACES_ROOT", tmp_path / "workspaces")
-    auth_header = {"Authorization": "Bearer dev-secret-token"}
+    auth_header = {"Authorization": "Bearer test-companion-secret-123"}
 
     # Setup repo
     remote_origin = tmp_path / "hash_origin.git"

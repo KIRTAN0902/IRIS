@@ -19,11 +19,32 @@ from fastapi import FastAPI, Header, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-app = FastAPI(title="IRIS Remote Coding Companion", version="1.1.0")
+from contextlib import asynccontextmanager
 
-COMPANION_SECRET = os.getenv("IRIS_COMPANION_SECRET", "dev-secret-token")
+COMPANION_SECRET: str | None = (os.getenv("IRIS_COMPANION_SECRET") or "").strip() or None
 WORKSPACES_ROOT = Path(os.getenv("WORKSPACES_ROOT", "/tmp/iris_workspaces"))
 WORKSPACES_ROOT.mkdir(parents=True, exist_ok=True)
+
+
+def get_companion_secret() -> str | None:
+    """Resolve the active companion secret from env or module override (fail-closed if unset)."""
+    env_val = (os.getenv("IRIS_COMPANION_SECRET") or "").strip()
+    if env_val:
+        return env_val
+    return (COMPANION_SECRET or "").strip() or None
+
+
+@asynccontextmanager
+async def _companion_lifespan(_app: FastAPI):
+    in_test = bool(os.getenv("PYTEST_CURRENT_TEST") or os.getenv("TESTING") == "1")
+    if not get_companion_secret() and not in_test:
+        raise RuntimeError(
+            "IRIS_COMPANION_SECRET is not set. Refusing to start IRIS Remote Coding Companion without authentication."
+        )
+    yield
+
+
+app = FastAPI(title="IRIS Remote Coding Companion", version="1.1.0", lifespan=_companion_lifespan)
 
 PROTECTED_BRANCHES = {"main", "master", "develop", "dev", "trunk", "production", "staging", "release"}
 ACTIVE_PROCESSES: dict[str, subprocess.Popen] = {}
@@ -127,11 +148,12 @@ def run_git_safe(
 
 
 def verify_bearer_auth(authorization: str | None = Header(None)) -> None:
-    """Constant-time token verification with fail-closed production check."""
-    if is_production_environment() and (not COMPANION_SECRET or COMPANION_SECRET == "dev-secret-token"):
+    """Constant-time token verification with fail-closed secret check."""
+    secret = get_companion_secret()
+    if not secret:
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Insecure companion secret configured in production environment. Set a strong IRIS_COMPANION_SECRET.",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="IRIS_COMPANION_SECRET is not configured. Companion is failing closed.",
         )
     if not authorization:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing authorization header.")
@@ -140,7 +162,7 @@ def verify_bearer_auth(authorization: str | None = Header(None)) -> None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid authorization header format.")
 
     provided = parts[1].encode("utf-8")
-    expected = COMPANION_SECRET.encode("utf-8")
+    expected = secret.encode("utf-8")
     if not hmac.compare_digest(provided, expected):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid companion authorization token.")
 

@@ -21,7 +21,7 @@ def api(db: Session, monkeypatch, tmp_path):
     )
     from app.main import app
 
-    with TestClient(app) as client:
+    with TestClient(app, headers={"Authorization": f"Bearer {settings.get_effective_api_token()}"}) as client:
         yield client
 
 

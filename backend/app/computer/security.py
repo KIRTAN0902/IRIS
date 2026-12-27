@@ -2,15 +2,164 @@
 
 from __future__ import annotations
 
+import base64
+import os
 import re
 import secrets
 import time
 from typing import Any
 
+import httpx
+
 from app.computer.contracts import ActionRiskLevel, ComputerAction, ComputerActionType
+from app.core.config import settings
 from app.core.logging import get_logger
 
 logger = get_logger("iris.computer.security")
+
+
+class SecurityPolicyError(PermissionError):
+    """Non-overridable security policy violation (e.g. password-field access)."""
+
+
+PASSWORD_FIELD_PATTERNS = re.compile(
+    r"(?i)(?:^|[\s._\-/#:\[\]'\"=])(password|passwd|passcode|pin|mpin|otp|cvv|cvc|secret|"
+    r"current-password|new-password|one-time-code|cc-number|cc-csc)(?:$|[\s._\-/#:\[\]'\"=])"
+)
+
+SENSITIVE_AUTOCOMPLETE_VALUES: frozenset[str] = frozenset({
+    "current-password",
+    "new-password",
+    "one-time-code",
+    "cc-number",
+    "cc-csc",
+})
+
+SENSITIVE_VISION_REFUSAL = (
+    "Blocked screen capture: active window appears sensitive and no local vision model is available."
+)
+
+SENSITIVE_WINDOW_TITLE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "password_manager",
+        re.compile(r"(?i)\b(1password|bitwarden|keepass|keepassxc|lastpass|dashlane|nordpass|enpass|proton\s*pass)\b"),
+    ),
+    (
+        "banking_finance",
+        re.compile(
+            r"(?i)\b(netbanking|hdfc|icici|sbi\s+online|axis\s+bank|kotak|upi\s+pin|"
+            r"bank\s+login|credit\s+card|razorpay|paytm|phonepe|paypal|chase\s+bank|wells\s+fargo)\b"
+        ),
+    ),
+    (
+        "secret_file",
+        re.compile(r"(?i)(?:^|[\s\\/(\[])(\.env(?:\.[a-z0-9_-]+)?|id_rsa|id_ed25519|secrets?\.(?:json|ya?ml|toml|txt)|credentials\.json|token\.json)(?:$|[\s\\/\])\-])"),
+    ),
+    (
+        "private_browser",
+        re.compile(r"(?i)\b(inprivate|incognito|private\s+browsing)\b"),
+    ),
+)
+
+SENSITIVE_PROCESS_NAMES: frozenset[str] = frozenset({
+    "1password.exe",
+    "bitwarden.exe",
+    "keepass.exe",
+    "keepassxc.exe",
+    "lastpass.exe",
+    "dashlane.exe",
+    "enpass.exe",
+})
+
+
+def is_password_element(element: dict[str, Any] | None) -> bool:
+    """Return True if a UIA or DOM element represents a password/auth/credential field."""
+    if not element or not isinstance(element, dict):
+        return False
+    if element.get("is_password") is True or element.get("IsPassword") is True:
+        return True
+    el_type = str(element.get("type") or "").strip().lower()
+    if el_type == "password":
+        return True
+    autocomplete = str(element.get("autocomplete") or "").strip().lower()
+    if autocomplete in SENSITIVE_AUTOCOMPLETE_VALUES:
+        return True
+    for key in ("name", "automation_id", "aria_label", "placeholder", "id", "selector", "label"):
+        val = str(element.get(key) or "")
+        if val and PASSWORD_FIELD_PATTERNS.search(val):
+            return True
+    return False
+
+
+def assert_not_password_field(
+    element: dict[str, Any] | None = None,
+    *,
+    selector: str = "",
+    operation: str = "interact with",
+) -> None:
+    """Raise non-overridable SecurityPolicyError if target is a password/credential field."""
+    if is_password_element(element):
+        raise SecurityPolicyError(
+            f"Security policy refusal: cannot {operation} a password or credential input field."
+        )
+    if selector and (
+        'type="password"' in selector.lower()
+        or "type='password'" in selector.lower()
+        or "type=password" in selector.lower()
+        or PASSWORD_FIELD_PATTERNS.search(selector)
+    ):
+        raise SecurityPolicyError(
+            f"Security policy refusal: cannot {operation} a password or credential selector."
+        )
+
+
+def check_sensitive_window(window_title: str = "", process_name: str = "") -> tuple[bool, str | None]:
+    """Check if the active foreground window is sensitive (password manager, banking, .env, incognito)."""
+    title = (window_title or "").strip()
+    proc = (process_name or "").strip().lower()
+    if proc in SENSITIVE_PROCESS_NAMES:
+        return True, f"sensitive_process:{proc}"
+    for label, pattern in SENSITIVE_WINDOW_TITLE_PATTERNS:
+        if title and pattern.search(title):
+            return True, label
+    extra_raw = (os.getenv("IRIS_SENSITIVE_WINDOW_PATTERNS") or "").strip()
+    if extra_raw and title:
+        for pat in [p.strip() for p in extra_raw.split(",") if p.strip()]:
+            if pat.lower() in title.lower():
+                return True, f"custom:{pat}"
+    return False, None
+
+
+def analyze_image_with_local_ollama(image_bytes: bytes, prompt: str) -> str | None:
+    """Route sensitive screenshots strictly to a local Ollama vision model on localhost.
+
+    Returns extracted text if local Ollama succeeds, or ``None`` if unconfigured/unreachable.
+    Never falls back to any cloud API.
+    """
+    model = (getattr(settings, "iris_local_vision_model", None) or os.getenv("IRIS_LOCAL_VISION_MODEL") or "").strip()
+    if not model:
+        return None
+    base_url = (getattr(settings, "ollama_base_url", None) or "http://127.0.0.1:11434").rstrip("/")
+    b64_img = base64.b64encode(image_bytes).decode("ascii")
+    try:
+        resp = httpx.post(
+            f"{base_url}/api/generate",
+            json={
+                "model": model,
+                "prompt": prompt,
+                "images": [b64_img],
+                "stream": False,
+            },
+            timeout=15.0,
+        )
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        text = str(data.get("response") or "").strip()
+        return text or None
+    except Exception as exc:
+        logger.warning("Local Ollama vision unavailable (%s); failing closed.", type(exc).__name__)
+        return None
 
 # Sensitive commands and destructive patterns
 DESTRUCTIVE_PATTERNS = [

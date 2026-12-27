@@ -535,6 +535,11 @@ class AutonomousLaptopLoop:
             return await asyncio.to_thread(GuiOps.hotkey, *key_list)
 
         if operation in {"click", "type"}:
+            from app.computer.security import assert_not_password_field
+
+            if target_id:
+                assert_not_password_field(selector=target_id, operation=f"UIA {operation}")
+
             gate = await self._gate_sensitive_computer_action(
                 ComputerAction(
                     action_type=(
@@ -549,12 +554,15 @@ class AutonomousLaptopLoop:
 
             if target_id:
                 node = get_cached_uia_node(target_id)
+                if node:
+                    assert_not_password_field(node, operation=f"UIA {operation}")
                 cx = node.get("center_x") if node else None
                 cy = node.get("center_y") if node else None
                 if cx is None or cy is None:
                     tree = await asyncio.to_thread(ScreenPerception.inspect_ui_tree, None, 60, target_id)
                     elements = tree.get("elements") or []
                     if elements:
+                        assert_not_password_field(elements[0], operation=f"UIA {operation}")
                         rect = elements[0].get("rect") or {}
                         cx, cy = rect.get("center_x"), rect.get("center_y")
                 if cx is None or cy is None:

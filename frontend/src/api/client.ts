@@ -12,6 +12,78 @@ const isCapacitor = typeof window !== "undefined" && Boolean((window as unknown 
 const DEFAULT_API_BASE = isCapacitor ? "https://irisai.runs-on.dev/api" : "/api";
 const BASE = import.meta.env.VITE_API_URL?.replace(/\/+$/, "") || DEFAULT_API_BASE;
 
+let cachedAuthToken: string | null = null;
+let authTokenPromise: Promise<string> | null = null;
+
+function readSyncAuthToken(): string {
+  if (cachedAuthToken) return cachedAuthToken;
+  const envToken = (import.meta.env.VITE_IRIS_API_TOKEN as string | undefined)?.trim();
+  if (envToken) {
+    cachedAuthToken = envToken;
+    return envToken;
+  }
+  if (typeof window !== "undefined") {
+    try {
+      const stored = window.sessionStorage?.getItem("iris_api_token")?.trim();
+      if (stored) {
+        cachedAuthToken = stored;
+        return stored;
+      }
+    } catch {
+      // storage unavailable
+    }
+  }
+  return "";
+}
+
+export function setIrisAuthToken(token: string): void {
+  const clean = (token || "").trim();
+  cachedAuthToken = clean || null;
+  if (typeof window !== "undefined") {
+    try {
+      if (clean) window.sessionStorage?.setItem("iris_api_token", clean);
+      else window.sessionStorage?.removeItem("iris_api_token");
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export async function resolveIrisAuthToken(): Promise<string> {
+  const syncToken = readSyncAuthToken();
+  if (syncToken) return syncToken;
+  if (authTokenPromise) return authTokenPromise;
+  const desktopBridge =
+    typeof window !== "undefined"
+      ? (window as unknown as { irisDesktop?: { getAuthToken?: () => Promise<string> } }).irisDesktop
+      : undefined;
+  if (desktopBridge?.getAuthToken) {
+    authTokenPromise = desktopBridge
+      .getAuthToken()
+      .then((tok) => {
+        const clean = (tok || "").trim();
+        if (clean) cachedAuthToken = clean;
+        return clean;
+      })
+      .catch(() => "")
+      .finally(() => {
+        authTokenPromise = null;
+      });
+    return authTokenPromise;
+  }
+  return "";
+}
+
+export async function getWsAuthProtocols(): Promise<string[] | undefined> {
+  const token = await resolveIrisAuthToken();
+  return token ? ["iris-auth", token] : undefined;
+}
+
+export function getSyncWsAuthProtocols(): string[] | undefined {
+  const token = readSyncAuthToken();
+  return token ? ["iris-auth", token] : undefined;
+}
+
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
@@ -77,6 +149,10 @@ async function request<T>(
   try {
     const json = opts.body !== undefined;
     const baseHeaders: Record<string, string> = {};
+    const authToken = await resolveIrisAuthToken();
+    if (authToken) {
+      baseHeaders["Authorization"] = `Bearer ${authToken}`;
+    }
     if (json) {
       baseHeaders["Content-Type"] = "application/json";
     } else if (opts.blob) {
