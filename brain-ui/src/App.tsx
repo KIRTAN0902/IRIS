@@ -131,7 +131,7 @@ export default function App() {
         }
       }
       try {
-        const stored = window.sessionStorage?.getItem("iris_api_token")?.trim();
+        const stored = window.localStorage?.getItem("iris_api_token")?.trim();
         if (stored) return stored;
       } catch {
         // ignore storage errors
@@ -213,7 +213,10 @@ export default function App() {
         ws.onclose = (ev) => {
           ws = null;
           if (!active) return;
-          scheduleReconnect(ev.code === 4401 ? 15_000 : undefined);
+          if (ev.code === 4401 || ev.code === 4403) {
+            return;
+          }
+          scheduleReconnect();
         };
 
         ws.onerror = () => {

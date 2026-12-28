@@ -68,6 +68,12 @@ type IrisBusEvent =
   | IrisApprovalEvent
   | { type: "events_ready" | "ping" | "pong"; ts?: number };
 
+function isLocalhostHost(): boolean {
+  if (typeof window === "undefined") return false;
+  const h = window.location.hostname;
+  return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+}
+
 function getIrisEventsWsUrl(): string {
   const base = import.meta.env.VITE_API_URL?.replace(/\/+$/, "");
   if (base && base.startsWith("http")) {
@@ -240,8 +246,9 @@ export function useIrisEvents(): void {
       try {
         const authProtocols = await getWsAuthProtocols();
         if (!active) return;
-        // In plain browser mode without a token, wait until owner unlocks via AuthUnlockModal
-        if (!authProtocols && !isDesktopShell()) {
+        // On remote/non-loopback browser origins without a token, wait until owner unlocks via AuthUnlockModal.
+        // On localhost or desktop shell, connect directly so trusted-loopback + Origin guard can authenticate.
+        if (!authProtocols && !isDesktopShell() && !isLocalhostHost()) {
           markAuthRequired(false);
           return;
         }
@@ -358,6 +365,9 @@ export function useIrisEvents(): void {
           if (!active) return;
           if (ev.code === 4401) {
             markAuthRequired(true);
+            return;
+          }
+          if (ev.code === 4403) {
             return;
           }
           scheduleReconnect();

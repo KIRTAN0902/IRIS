@@ -78,7 +78,7 @@ function readSyncAuthToken(): string {
   }
   if (typeof window !== "undefined") {
     try {
-      const stored = window.sessionStorage?.getItem("iris_api_token")?.trim();
+      const stored = window.localStorage?.getItem("iris_api_token")?.trim();
       if (stored) {
         cachedAuthToken = stored;
         return stored;
@@ -95,8 +95,8 @@ export function setIrisAuthToken(token: string): void {
   cachedAuthToken = clean || null;
   if (typeof window !== "undefined") {
     try {
-      if (clean) window.sessionStorage?.setItem("iris_api_token", clean);
-      else window.sessionStorage?.removeItem("iris_api_token");
+      if (clean) window.localStorage?.setItem("iris_api_token", clean);
+      else window.localStorage?.removeItem("iris_api_token");
     } catch {
       // ignore
     }

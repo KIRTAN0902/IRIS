@@ -10,6 +10,7 @@ import base64
 import hashlib
 import hmac
 import json
+import os
 import re
 import time
 from typing import Any
@@ -40,6 +41,104 @@ DEV_DOC_PATHS: frozenset[str] = frozenset({
     "/openapi.json",
     "/docs/oauth2-redirect",
 })
+
+TRUSTED_LOOPBACK_HOSTS: frozenset[str] = frozenset({
+    "127.0.0.1",
+    "::1",
+    "localhost",
+    "testclient",
+})
+
+LOCAL_HOSTS: frozenset[str] = frozenset({
+    "127.0.0.1",
+    "localhost",
+    "[::1]",
+    "::1",
+})
+
+_APP_LOCAL_ORIGINS: tuple[str, ...] = (
+    "https://localhost",
+    "capacitor://localhost",
+    "iris://app",
+)
+
+_DEV_LOCAL_ORIGINS: tuple[str, ...] = (
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:5179",
+    "http://127.0.0.1:5179",
+)
+
+
+def extract_host_without_port(raw_host: str) -> str:
+    """Extract lowercase hostname (preserving bracketed IPv6) without port."""
+    host = (raw_host or "").strip().lower()
+    if not host:
+        return ""
+    if host.startswith("["):
+        end = host.find("]")
+        return host[: end + 1] if end != -1 else host
+    return host.split(":", 1)[0]
+
+
+def get_allowed_origins() -> set[str]:
+    """Build the exact set of trusted CORS/CSRF/WebSocket origins."""
+    allowed: set[str] = {o.strip() for o in settings.cors_origins if o and o.strip()}
+    allowed.update(_APP_LOCAL_ORIGINS)
+    for ext_id in settings.parsed_allowed_extension_ids:
+        for scheme in ("chrome-extension", "edge-extension"):
+            allowed.add(f"{scheme}://{ext_id}")
+    if settings.is_development:
+        allowed.update(_DEV_LOCAL_ORIGINS)
+    return allowed
+
+
+def is_allowed_origin(origin_header: str | None) -> bool:
+    """Return True if Origin is absent (non-browser/same-origin) or explicitly allowlisted."""
+    origin = (origin_header or "").strip()
+    if not origin:
+        return True
+    return origin in get_allowed_origins()
+
+
+def is_trusted_local_dev_request(
+    client_host: str | None,
+    host_header: str | None,
+    origin_header: str | None,
+) -> bool:
+    """Allow tokenless local dev auth strictly for trusted loopback origins.
+
+    Security invariants:
+    1. Hard-disabled outside ``development`` or when ``local_dev_auto_auth`` is False.
+    2. Disabled by default under pytest (``PYTEST_CURRENT_TEST``) unless
+       ``IRIS_LOCAL_AUTO_AUTH`` is explicitly set truthy by the test.
+    3. ``client_host`` must be a loopback address (or ``testclient``).
+    4. ``Host`` header must be a local loopback host (or ``testserver`` under tests).
+    5. If ``Origin`` is present, it must match ``get_allowed_origins()`` exactly.
+    """
+    if not settings.is_development or not settings.local_dev_auto_auth:
+        return False
+
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        override = os.getenv("IRIS_LOCAL_AUTO_AUTH")
+        if override is None or override.strip().lower() not in {"1", "true", "yes", "on"}:
+            return False
+
+    norm_client = (client_host or "").strip().lower()
+    if norm_client not in TRUSTED_LOOPBACK_HOSTS:
+        return False
+
+    host_only = extract_host_without_port(host_header or "")
+    allowed_local_hosts = set(LOCAL_HOSTS)
+    if os.getenv("PYTEST_CURRENT_TEST") or os.getenv("TESTING") == "1":
+        allowed_local_hosts.add("testserver")
+    if not host_only or host_only not in allowed_local_hosts:
+        return False
+
+    if not is_allowed_origin(origin_header):
+        return False
+
+    return True
 
 
 def _b64url_encode(data: bytes) -> str:
@@ -123,7 +222,7 @@ def is_public_http_path(path: str) -> bool:
 
 
 def verify_http_request(request: Request) -> bool:
-    """Verify Authorization: Bearer <token> or signed HttpOnly session cookie."""
+    """Verify Authorization: Bearer <token>, signed session cookie, or trusted loopback dev request."""
     auth_header = request.headers.get("authorization") or ""
     if auth_header:
         parts = auth_header.split(None, 1)
@@ -134,6 +233,16 @@ def verify_http_request(request: Request) -> bool:
     cookie_token = request.cookies.get(SESSION_COOKIE_NAME)
     if cookie_token and verify_session_token(cookie_token) is not None:
         return True
+
+    # Only fall back to loopback dev auto-auth when no credentials were supplied.
+    if not auth_header and not cookie_token:
+        client_host = request.client.host if request.client else None
+        if is_trusted_local_dev_request(
+            client_host=client_host,
+            host_header=request.headers.get("host"),
+            origin_header=request.headers.get("origin"),
+        ):
+            return True
 
     return False
 
@@ -187,12 +296,20 @@ def parse_ws_auth_subprotocol(websocket: WebSocket) -> tuple[str | None, str | N
 
 
 async def verify_ws_auth(websocket: WebSocket) -> str | None:
-    """Verify WebSocket authentication via ``Sec-WebSocket-Protocol`` (or signed session cookie).
+    """Verify WebSocket Origin and authentication before accepting.
 
-    Closes the socket with code ``4401`` before accepting if unauthorized.
+    Closes the socket with code ``4403`` for untrusted Origin or ``4401`` if unauthorized.
     Returns the subprotocol string to pass to ``await websocket.accept(subprotocol=...)``,
-    or ``None`` if rejected.
+    or ``None`` if rejected (or cookie/loopback accepted without subprotocol).
     """
+    if not is_allowed_origin(websocket.headers.get("origin")):
+        await websocket.close(code=4403)
+        return None
+
+    if "token" in websocket.query_params:
+        await websocket.close(code=4401)
+        return None
+
     negotiated, token = parse_ws_auth_subprotocol(websocket)
     if token and verify_owner_token(token):
         return negotiated or WS_AUTH_SUBPROTOCOL
@@ -207,18 +324,40 @@ async def verify_ws_auth(websocket: WebSocket) -> str | None:
 
 
 async def accept_authenticated_websocket(websocket: WebSocket) -> bool:
-    """Authenticate a WebSocket connection via ``Sec-WebSocket-Protocol`` and accept it.
+    """Validate Origin and authenticate a WebSocket connection before accepting.
 
-    Rejects query-string tokens (``?token=...``) and closes unauthorized connections
-    with code ``4401`` before accepting.
+    - Always validates ``Origin`` against ``get_allowed_origins()`` (anti-CSWSH, closes ``4403``).
+    - Always rejects query-string tokens (``?token=...``) with code ``4401``.
+    - Accepts valid ``Sec-WebSocket-Protocol`` tokens (negotiating ``iris-auth``) or signed cookies.
+    - When no credentials are supplied, permits trusted loopback dev requests (closes ``4401`` otherwise).
     """
+    if not is_allowed_origin(websocket.headers.get("origin")):
+        await websocket.close(code=4403)
+        return False
+
+    if "token" in websocket.query_params:
+        await websocket.close(code=4401)
+        return False
+
     negotiated, token = parse_ws_auth_subprotocol(websocket)
-    if token and verify_owner_token(token):
-        await websocket.accept(subprotocol=negotiated)
-        return True
+    if token:
+        if verify_owner_token(token):
+            await websocket.accept(subprotocol=negotiated)
+            return True
+        await websocket.close(code=4401)
+        return False
 
     cookie_token = websocket.cookies.get(SESSION_COOKIE_NAME)
     if cookie_token and verify_session_token(cookie_token) is not None:
+        await websocket.accept()
+        return True
+
+    client_host = websocket.client.host if websocket.client else None
+    if is_trusted_local_dev_request(
+        client_host=client_host,
+        host_header=websocket.headers.get("host"),
+        origin_header=websocket.headers.get("origin"),
+    ):
         await websocket.accept()
         return True
 
@@ -268,16 +407,22 @@ def require_user(db: Session) -> User:
 
 __all__ = [
     "DEFAULT_USER_EMAIL",
+    "LOCAL_HOSTS",
     "PUBLIC_HTTP_PATHS",
     "SESSION_COOKIE_NAME",
+    "TRUSTED_LOOPBACK_HOSTS",
     "WS_AUTH_PREFIX",
     "WS_AUTH_SUBPROTOCOL",
     "accept_authenticated_websocket",
     "create_session_token",
+    "extract_host_without_port",
+    "get_allowed_origins",
     "get_authenticated_user",
     "get_current_user",
     "get_db",
+    "is_allowed_origin",
     "is_public_http_path",
+    "is_trusted_local_dev_request",
     "parse_ws_auth_subprotocol",
     "require_auth",
     "require_user",

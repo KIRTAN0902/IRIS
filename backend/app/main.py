@@ -159,16 +159,6 @@ async def lifespan(app: FastAPI):
         pass
 
 
-def _extract_host_without_port(raw_host: str) -> str:
-    host = (raw_host or "").strip().lower()
-    if not host:
-        return ""
-    if host.startswith("["):
-        end = host.find("]")
-        return host[: end + 1] if end != -1 else host
-    return host.split(":", 1)[0]
-
-
 _UPLOAD_ENDPOINT_MARKERS: tuple[str, ...] = (
     "/transcribe",
     "/voice/",
@@ -205,55 +195,37 @@ def create_app() -> FastAPI:
         openapi_url="/openapi.json" if settings.is_development else None,
     )
 
-    cors_origins = list(settings.cors_origins)
-    # App-local origins for Capacitor WebView and Electron desktop renderer.
-    for app_origin in ["https://localhost", "capacitor://localhost", "iris://app"]:
-        if app_origin not in cors_origins:
-            cors_origins.append(app_origin)
+    from app.core.security import (
+        LOCAL_HOSTS,
+        SESSION_COOKIE_NAME,
+        create_session_token,
+        extract_host_without_port,
+        get_allowed_origins,
+        is_public_http_path,
+        verify_http_request,
+        verify_owner_token,
+    )
 
-    # Pin browser extensions strictly by explicit ALLOWED_EXTENSION_IDS env var.
-    ext_ids = settings.parsed_allowed_extension_ids
-    if ext_ids:
-        for ext_id in ext_ids:
-            for scheme in ("chrome-extension", "edge-extension"):
-                ext_origin = f"{scheme}://{ext_id}"
-                if ext_origin not in cors_origins:
-                    cors_origins.append(ext_origin)
-    else:
+    if not settings.parsed_allowed_extension_ids:
         logging.getLogger("iris.security").info(
             "ALLOWED_EXTENSION_IDS is unset; browser extension CORS origins are disabled."
         )
 
-    if settings.is_development:
-        for dev_origin in [
-            "http://localhost:5173",
-            "http://127.0.0.1:5173",
-            "http://localhost:5179",
-            "http://127.0.0.1:5179",
-        ]:
-            if dev_origin not in cors_origins:
-                cors_origins.append(dev_origin)
+    allowed_origins_set = get_allowed_origins()
+    cors_origins = sorted(allowed_origins_set)
 
-    allowed_origins_set = set(cors_origins)
-    allowed_hosts_set = {"127.0.0.1", "localhost", "[::1]", "::1"}
+    allowed_hosts_set = set(LOCAL_HOSTS)
     allowed_hosts_set.update(settings.parsed_allowed_hosts)
     for env_host_key in ("VERCEL_URL", "RENDER_EXTERNAL_HOSTNAME"):
         env_host = (os.getenv(env_host_key) or "").strip().lower()
         if env_host:
-            allowed_hosts_set.add(_extract_host_without_port(env_host))
+            allowed_hosts_set.add(extract_host_without_port(env_host))
     if os.getenv("PYTEST_CURRENT_TEST") or os.getenv("TESTING") == "1":
         allowed_hosts_set.add("testserver")
 
     register_exception_handlers(app)
 
     from fastapi.responses import JSONResponse
-    from app.core.security import (
-        SESSION_COOKIE_NAME,
-        create_session_token,
-        is_public_http_path,
-        verify_http_request,
-        verify_owner_token,
-    )
 
     @app.middleware("http")
     async def auth_and_csrf_guard(request, call_next):
@@ -262,7 +234,7 @@ def create_app() -> FastAPI:
 
         # 1. DNS-rebinding Host header validation
         raw_host = request.headers.get("host", "")
-        host_only = _extract_host_without_port(raw_host)
+        host_only = extract_host_without_port(raw_host)
         if host_only and host_only not in allowed_hosts_set:
             return JSONResponse(
                 status_code=403,
@@ -276,17 +248,19 @@ def create_app() -> FastAPI:
         if method == "OPTIONS":
             return await call_next(request)
 
-        # 3. Localhost CSRF defense on mutating HTTP requests
+        # 3. Cross-origin defense on all non-OPTIONS HTTP requests (anti-CSRF & anti-exfiltration)
+        origin = (request.headers.get("origin") or "").strip()
+        if origin and origin not in allowed_origins_set:
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "detail": "Cross-origin request rejected.",
+                    "error": {"code": "CSRF_ORIGIN_FORBIDDEN", "message": "Untrusted origin rejected."},
+                },
+            )
+
+        # 3b. Localhost CSRF Content-Type defense on mutating HTTP requests
         if method in {"POST", "PUT", "PATCH", "DELETE"}:
-            origin = (request.headers.get("origin") or "").strip()
-            if origin and origin not in allowed_origins_set:
-                return JSONResponse(
-                    status_code=403,
-                    content={
-                        "detail": "Cross-origin mutating request rejected.",
-                        "error": {"code": "CSRF_ORIGIN_FORBIDDEN", "message": "Untrusted origin rejected."},
-                    },
-                )
             content_type = (request.headers.get("content-type") or "").strip().lower()
             media_type = content_type.split(";", 1)[0].strip() if content_type else ""
             if media_type:

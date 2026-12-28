@@ -11,7 +11,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from pydantic import PrivateAttr, model_validator
+from pydantic import AliasChoices, Field, PrivateAttr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
@@ -38,6 +38,10 @@ class Settings(BaseSettings):
     # --- Security & Network ---
     secret_key: str | None = None
     iris_api_token: str | None = None
+    local_dev_auto_auth: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("IRIS_LOCAL_AUTO_AUTH", "LOCAL_DEV_AUTO_AUTH", "local_dev_auto_auth"),
+    )
     cors_origins: list[str] = []
     allowed_extension_ids: str = ""
     allowed_hosts: str = ""

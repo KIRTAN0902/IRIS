@@ -70,10 +70,10 @@ export function AuthUnlockModal() {
             </div>
             <div>
               <h2 id="iris-auth-unlock-title" className="text-sm font-semibold text-ink">
-                Unlock Local IRIS Session
+                Unlock IRIS Session
               </h2>
               <p className="text-xs text-ink-dim">
-                Paste your local owner token to authenticate this browser tab.
+                Paste your owner token to authenticate this browser.
               </p>
             </div>
           </div>
@@ -108,7 +108,7 @@ export function AuthUnlockModal() {
             <p className="text-[11px] text-ink-faint">
               Found in <code className="font-mono text-ink-dim">backend/.iris_local_token</code> or{" "}
               <code className="font-mono text-ink-dim">IRIS_API_TOKEN</code> in{" "}
-              <code className="font-mono text-ink-dim">backend/.env</code>. Stored only for this tab session.
+              <code className="font-mono text-ink-dim">backend/.env</code>. Saved in this browser so you won&apos;t need to re-enter it.
             </p>
           </div>
 

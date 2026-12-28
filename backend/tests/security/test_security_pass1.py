@@ -345,3 +345,126 @@ async def test_sensitive_vision_guard_blocks_cloud_and_routes_local_ollama(monke
         assert "Local Ollama sees a password vault" in out
         assert mock_post.called
         assert cloud_called is False
+
+
+# ---------------------------------------------------------------------------
+# 8. Trusted Loopback Dev Auto-Auth & Anti-CSWSH Origin Guard
+# ---------------------------------------------------------------------------
+
+
+def test_local_dev_auto_auth_allows_trusted_loopback_http_and_ws(
+    unauthenticated_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "environment", "development")
+    monkeypatch.setattr(settings, "local_dev_auto_auth", True)
+    monkeypatch.setenv("IRIS_LOCAL_AUTO_AUTH", "true")
+
+    # Loopback HTTP from allowed dev origins succeeds without a token
+    resp = unauthenticated_client.get(
+        "/api/brain/graph",
+        headers={"Origin": "http://127.0.0.1:5173"},
+    )
+    assert resp.status_code == 200
+
+    resp_host = unauthenticated_client.get(
+        "/api/brain/graph",
+        headers={"Host": "127.0.0.1:8000", "Origin": "http://localhost:5179"},
+    )
+    assert resp_host.status_code == 200
+
+    # Explicit invalid Bearer token is STILL rejected even under local dev auto-auth
+    bad_tok = unauthenticated_client.get(
+        "/api/brain/graph",
+        headers={"Authorization": "Bearer wrong-token-value", "Origin": "http://127.0.0.1:5173"},
+    )
+    assert bad_tok.status_code == 401
+
+    # Loopback WS /api/events from allowed Origin connects without subprotocol token
+    with unauthenticated_client.websocket_connect(
+        "/api/events",
+        headers={"Origin": "http://127.0.0.1:5173"},
+    ) as ws:
+        msg = ws.receive_json()
+        assert msg.get("type") == "events_ready"
+
+    # Query-string ?token=... is STILL rejected even under local dev auto-auth
+    token = settings.get_effective_api_token()
+    with pytest.raises(WebSocketDisconnect) as exc_qs:
+        with unauthenticated_client.websocket_connect(
+            f"/api/events?token={token}",
+            headers={"Origin": "http://127.0.0.1:5173"},
+        ):
+            pass
+    assert exc_qs.value.code == 4401
+
+
+def test_local_dev_auto_auth_blocks_evil_origin_http_and_ws(
+    unauthenticated_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.core.security import is_trusted_local_dev_request
+
+    monkeypatch.setattr(settings, "environment", "development")
+    monkeypatch.setattr(settings, "local_dev_auto_auth", True)
+    monkeypatch.setenv("IRIS_LOCAL_AUTO_AUTH", "true")
+
+    # Direct helper invariants
+    assert is_trusted_local_dev_request("127.0.0.1", "127.0.0.1:8000", "http://127.0.0.1:5173") is True
+    assert is_trusted_local_dev_request("127.0.0.1", "127.0.0.1:8000", "https://evil.com") is False
+    assert is_trusted_local_dev_request("192.168.1.50", "127.0.0.1:8000", "http://127.0.0.1:5173") is False
+    assert is_trusted_local_dev_request("127.0.0.1", "evil.com", "http://127.0.0.1:5173") is False
+
+    # HTTP GET from evil Origin -> 403
+    http_evil = unauthenticated_client.get(
+        "/api/brain/graph",
+        headers={"Origin": "https://evil.com"},
+    )
+    assert http_evil.status_code == 403
+
+    # WS /api/events from evil Origin -> 4403 before accept
+    with pytest.raises(WebSocketDisconnect) as exc_events:
+        with unauthenticated_client.websocket_connect(
+            "/api/events",
+            headers={"Origin": "https://evil.com"},
+        ):
+            pass
+    assert exc_events.value.code == 4403
+
+    # WS /api/voice/live from evil Origin -> 4403 before accept
+    with pytest.raises(WebSocketDisconnect) as exc_voice:
+        with unauthenticated_client.websocket_connect(
+            "/api/voice/live",
+            headers={"Origin": "https://evil.com"},
+        ):
+            pass
+    assert exc_voice.value.code == 4403
+
+
+def test_production_ignores_local_dev_auto_auth(monkeypatch: pytest.MonkeyPatch, db) -> None:
+    from app.core.security import is_trusted_local_dev_request
+
+    monkeypatch.setattr(settings, "environment", "production")
+    monkeypatch.setattr(settings, "local_dev_auto_auth", True)
+    monkeypatch.setenv("IRIS_LOCAL_AUTO_AUTH", "true")
+
+    assert is_trusted_local_dev_request("127.0.0.1", "127.0.0.1:8000", None) is False
+
+    prod_app = create_app()
+    with TestClient(prod_app) as c:
+        assert c.get("/api/brain/graph").status_code == 401
+        assert (
+            c.get("/api/brain/graph", headers={"Origin": "http://127.0.0.1:5173"}).status_code == 403
+        )
+        with pytest.raises(WebSocketDisconnect) as exc_ws:
+            with c.websocket_connect("/api/events"):
+                pass
+        assert exc_ws.value.code == 4401
+
+        with pytest.raises(WebSocketDisconnect) as exc_dev_origin:
+            with c.websocket_connect(
+                "/api/events",
+                headers={"Origin": "http://127.0.0.1:5173"},
+            ):
+                pass
+        assert exc_dev_origin.value.code == 4403

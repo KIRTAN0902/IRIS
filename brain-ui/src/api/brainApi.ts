@@ -30,7 +30,7 @@ async function resolveBrainAuthToken(): Promise<string> {
       }
     }
     try {
-      const stored = window.sessionStorage?.getItem("iris_api_token")?.trim();
+      const stored = window.localStorage?.getItem("iris_api_token")?.trim();
       if (stored) {
         cachedBrainToken = stored;
         return stored;
